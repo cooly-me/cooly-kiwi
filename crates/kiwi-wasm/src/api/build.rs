@@ -1,5 +1,4 @@
-//! The build-side engine calls with byte and JSON boundaries, as the wasm bindings
-//! expose them. Plain Rust, so they are tested natively.
+//! The build-side calls: plan, compile, passages, assemble, backfill and merge.
 //!
 //! Byte formats:
 //!
@@ -7,32 +6,28 @@
 //! - a **segment** and a **manifest** are the containers of `kiwi_core::segment` and
 //!   `kiwi_core::manifest`, addressed by the BLAKE3 hash of their bytes (hex);
 //! - **vectors** are records of `[passage hash: 32 bytes][dims: u32 LE][dims × f32 LE]`,
-//!   one per embedded passage (see [`passages`]).
+//!   one per embedded passage (see [`passages`] and [`kept_passages`]).
 //!
 //! JSON inputs name governance files by path with their text, e.g.
-//! `{".kiwi/kiwi.toml": "...", "KIWIOWNERS": "..."}`.
+//! `{".kiwi/kiwi.toml": "...", "KIWIOWNERS": "..."}`, and the embedder as
+//! `{"name": "embed", "model": "...", "dims": 256, "network": true}`.
 
 use std::collections::BTreeMap;
 
 use kiwi_compile::{CompiledDoc, compile_key as key_of};
 use kiwi_core::codec::Reader;
 use kiwi_core::manifest::{Manifest, MergePolicy, SourceKind};
-use kiwi_core::model::{AccessDecl, Finding};
-use kiwi_engine::governance::{Governance, compile_revision};
+use kiwi_core::model::AccessDecl;
+use kiwi_engine::governance::EmbedderSpec;
 use kiwi_engine::{
-    AssembleInput, AssembleReport, BlockSource, CompiledInput, EngineError, KeyConflict, LintDelta,
-    RecordRules, TreeEntry, assemble as assemble_snapshot, merge as merge_snapshot, plan as plan_build,
+    AssembleInput, AssembleReport, Assembled, BlockSource, CompiledInput, EngineError, KeyConflict,
+    LintDelta, RecordRules, TreeEntry, assemble as assemble_snapshot, backfill as backfill_snapshot,
+    merge as merge_snapshot, plan as plan_build,
 };
-use kiwi_index::{passage, passage_hash};
 use kiwi_policy::PathDefaults;
 use serde::{Deserialize, Serialize};
 
-/// An error crossing the boundary, as text.
-pub type ApiResult<T> = Result<T, String>;
-
-fn text(error: impl std::fmt::Display) -> String {
-    error.to_string()
-}
+use super::{ApiResult, governance, text};
 
 /// `KIWIOWNERS` defaults as JSON: `{"label": "internal", "groups": [], "owner": null}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,11 +67,7 @@ pub struct CompileKeyInput {
     pub kiwi_toml: Option<String>,
 }
 
-fn governance(files: BTreeMap<String, String>) -> ApiResult<Governance> {
-    Governance::parse(files.into_iter().map(|(p, t)| (p, t.into_bytes())).collect()).map_err(text)
-}
-
-fn toml_governance(kiwi_toml: Option<String>) -> ApiResult<Governance> {
+fn toml_governance(kiwi_toml: Option<String>) -> ApiResult<kiwi_engine::Governance> {
     let mut files = BTreeMap::new();
     if let Some(toml) = kiwi_toml {
         files.insert(kiwi_engine::governance::KIWI_TOML.to_owned(), toml);
@@ -104,10 +95,14 @@ pub struct PlanInput {
     pub tree: Vec<(String, String)>,
     /// The governance files' text by path.
     pub governance: BTreeMap<String, String>,
+    /// The corpus's embedder, if any.
+    #[serde(default)]
+    pub embedder: Option<EmbedderSpec>,
 }
 
 /// Plans a build: the JSON of a `BuildPlan` (`full`, `compile` with each document's
-/// file, blob, compile key and defaults, `reuse`, `removed`, `files`).
+/// file, blob, compile key and defaults, `reuse`, `removed`, `files`, and `refresh`,
+/// the kept documents whose vectors are written again: embed their [`kept_passages`]).
 pub fn plan(previous: Option<&[u8]>, input: &str) -> ApiResult<String> {
     let input: PlanInput = serde_json::from_str(input).map_err(text)?;
     let previous = previous.map(Manifest::decode).transpose().map_err(text)?;
@@ -117,7 +112,7 @@ pub fn plan(previous: Option<&[u8]>, input: &str) -> ApiResult<String> {
         .into_iter()
         .map(|(path, blob)| TreeEntry { path, blob })
         .collect();
-    let plan = plan_build(previous.as_ref(), &tree, &governance).map_err(text)?;
+    let plan = plan_build(previous.as_ref(), &tree, &governance, input.embedder.as_ref()).map_err(text)?;
     serde_json::to_string(&plan).map_err(text)
 }
 
@@ -129,35 +124,28 @@ pub fn compile(path: &str, bytes: &[u8], defaults: &str, kiwi_toml: Option<Strin
     Ok(doc.encode())
 }
 
-/// One passage an embedder may receive.
-#[derive(Debug, Clone, Serialize)]
-pub struct Passage {
-    /// The atom's id.
-    pub atom: String,
-    /// The access chain of the atom (embed only what the embedder's policy allows).
-    pub chain: Vec<AccessDecl>,
-    /// BLAKE3 of the text, hex: the key its vector is supplied under.
-    pub hash: String,
-    /// The text.
-    pub text: String,
+/// The passages of a compiled document that the embedder's policy lets it read, as JSON
+/// `[{"atom", "hash", "text"}]`: embed these and nothing else.
+pub fn passages(doc: &[u8], governance_files: &str, embedder: &str) -> ApiResult<String> {
+    let doc = CompiledDoc::decode(doc).map_err(text)?;
+    let governance = governance(serde_json::from_str(governance_files).map_err(text)?)?;
+    let embedder: EmbedderSpec = serde_json::from_str(embedder).map_err(text)?;
+    serde_json::to_string(&kiwi_engine::passages(&doc, &governance, &embedder)).map_err(text)
 }
 
-/// The passages of a compiled document, as JSON.
-pub fn passages(doc: &[u8]) -> ApiResult<String> {
-    let doc = CompiledDoc::decode(doc).map_err(text)?;
-    let out: Vec<Passage> = doc
-        .atoms
-        .iter()
-        .map(|atom| {
-            let text = passage(&atom.l0, &atom.plain);
-            Passage {
-                atom: atom.id.clone(),
-                chain: atom.chain.clone(),
-                hash: kiwi_core::ids::hex(&passage_hash(&text)),
-                text,
-            }
-        })
-        .collect();
+/// The passages of kept documents (a plan's `refresh`) that the embedder may read, from
+/// the served manifest's segments, as JSON like [`passages`].
+pub fn kept_passages(
+    manifest: &[u8],
+    paths: &str,
+    embedder: &str,
+    blocks: &dyn BlockSource,
+) -> ApiResult<String> {
+    let manifest = Manifest::decode(manifest).map_err(text)?;
+    let paths: Vec<String> = serde_json::from_str(paths).map_err(text)?;
+    let embedder: EmbedderSpec = serde_json::from_str(embedder).map_err(text)?;
+    let governance = kiwi_engine::Governance::parse(manifest.governance.clone()).map_err(text)?;
+    let out = kiwi_engine::kept_passages(&manifest, blocks, &governance, &embedder, &paths).map_err(text)?;
     serde_json::to_string(&out).map_err(text)
 }
 
@@ -216,6 +204,9 @@ pub struct AssembleRequest {
     /// For a record corpus, its path prefixes.
     #[serde(default)]
     pub record_prefixes: Option<Vec<String>>,
+    /// The corpus's embedder, if any.
+    #[serde(default)]
+    pub embedder: Option<EmbedderSpec>,
     /// The merge policy (default 8 deltas, 300 ‰ dead).
     #[serde(default)]
     pub max_deltas: Option<u32>,
@@ -292,6 +283,7 @@ pub fn assemble(
         files: request.files,
         docs: inputs,
         removed: request.removed,
+        embedder: request.embedder,
         vectors: &vectors,
         records: request.record_prefixes.map(|prefixes| RecordRules { prefixes }),
         merge: MergePolicy {
@@ -299,6 +291,10 @@ pub fn assemble(
             max_dead_permille: request.max_dead_permille.unwrap_or(defaults.max_dead_permille),
         },
     });
+    output(result)
+}
+
+fn output(result: Result<Assembled, EngineError>) -> ApiResult<AssembleOutput> {
     match result {
         Ok(assembled) => {
             let (segment_id, segment) = match assembled.segment {
@@ -337,6 +333,22 @@ pub fn assemble(
     }
 }
 
+/// Writes again the vectors of the kept documents that need them (the plan's
+/// `refresh`, after the embedder was unavailable, its policy changed or its model
+/// changed), with no compile: `embedder` is the JSON of the embedder (or `null`),
+/// `vectors` the vectors of their [`kept_passages`]. Answers like [`assemble`].
+pub fn backfill(
+    manifest: &[u8],
+    embedder: &str,
+    vectors: &[u8],
+    blocks: &dyn BlockSource,
+) -> ApiResult<AssembleOutput> {
+    let manifest = Manifest::decode(manifest).map_err(text)?;
+    let embedder: Option<EmbedderSpec> = serde_json::from_str(embedder).map_err(text)?;
+    let vectors = parse_vectors(vectors)?;
+    output(backfill_snapshot(&manifest, blocks, embedder, &vectors))
+}
+
 /// The output of [`merge`].
 #[derive(Debug, Clone)]
 pub struct MergeOutput {
@@ -368,64 +380,6 @@ pub fn merge(manifest: &[u8], blocks: &dyn BlockSource) -> ApiResult<MergeOutput
     })
 }
 
-/// What a host needs of a manifest without reading it itself.
-#[derive(Debug, Clone, Serialize)]
-pub struct ManifestSummary {
-    /// The commit.
-    pub commit: String,
-    /// Its parent.
-    pub parent: Option<String>,
-    /// The snapshot date.
-    pub as_of: String,
-    /// The compile revision.
-    pub compile_revision: String,
-    /// The governance hash, hex.
-    pub governance_hash: String,
-    /// The segments: `{id, bytes, tier}`.
-    pub segments: Vec<serde_json::Value>,
-    /// Live documents.
-    pub docs: usize,
-    /// Live atoms.
-    pub atoms: u64,
-    /// Lint findings.
-    pub lint: Vec<Finding>,
-}
-
-/// A manifest's summary, as JSON.
-pub fn manifest_summary(manifest: &[u8]) -> ApiResult<String> {
-    let manifest = Manifest::decode(manifest).map_err(text)?;
-    let summary = ManifestSummary {
-        commit: manifest.commit.clone(),
-        parent: manifest.parent.clone(),
-        as_of: manifest.as_of.clone(),
-        compile_revision: manifest.compile_revision.clone(),
-        governance_hash: kiwi_core::ids::hex(&manifest.governance_hash()),
-        segments: manifest
-            .segments
-            .iter()
-            .map(|s| {
-                serde_json::json!({
-                    "id": s.id.to_hex(),
-                    "bytes": s.bytes,
-                    "tier": match s.tier {
-                        kiwi_core::manifest::Tier::Base => "base",
-                        kiwi_core::manifest::Tier::Delta => "delta",
-                    },
-                })
-            })
-            .collect(),
-        docs: manifest.docs.len(),
-        atoms: manifest.atoms(),
-        lint: manifest.lint.clone(),
-    };
-    serde_json::to_string(&summary).map_err(text)
-}
-
-/// The engine's compile revision.
-pub fn revision() -> String {
-    compile_revision()
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -435,6 +389,7 @@ mod tests {
     use kiwi_core::{ContentId, KiwiError};
 
     use super::*;
+    use crate::api::{embedder_classes, manifest_summary, revision, view};
 
     struct Blobs(RefCell<BTreeMap<String, Vec<u8>>>);
 
@@ -453,7 +408,23 @@ mod tests {
     #[test]
     fn the_calls_build_merge_and_report_as_a_host_would_use_them() {
         let owners = "* label=internal owner=@docs\n";
-        let governance = BTreeMap::from([("KIWIOWNERS".to_owned(), owners.to_owned())]);
+        let policy = "permit (principal in Kiwi::Group::\"staff\", action == Kiwi::Action::\"read\", resource);\n\
+                      permit (principal, action == Kiwi::Action::\"read\", resource) when { context.client == \"plugin\" };\n";
+        let principals = "principals:\n  - id: alice\n    groups: [staff]\nclients:\n  - id: cli\n";
+        let governance = BTreeMap::from([
+            ("KIWIOWNERS".to_owned(), owners.to_owned()),
+            (".kiwi/policy.cedar".to_owned(), policy.to_owned()),
+            (".kiwi/principals.yaml".to_owned(), principals.to_owned()),
+        ]);
+        let embedder = serde_json::json!({ "name": "embed", "model": "m", "dims": 3, "network": true });
+        let governance_json = serde_json::to_string(&governance).unwrap();
+        let vector = |hash: &str, out: &mut Vec<u8>| {
+            out.extend_from_slice(&kiwi_core::ids::unhex::<32>(hash).unwrap());
+            out.extend_from_slice(&3u32.to_le_bytes());
+            for v in [0.5f32, -1.0, 2.0] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        };
         let docs = [
             ("a.md", "---\nid: A-1\nsummary: S.\n---\n# A\n\nSee [b](b.md).\n"),
             ("b.md", "---\nid: B-1\nsummary: S.\n---\n# B\n\nText.\n"),
@@ -466,14 +437,24 @@ mod tests {
                 .map(|(p, t)| {
                     (
                         (*p).to_owned(),
-                        format!("{}-{}", blake3::hash(t.as_bytes()).to_hex(), round.min(1)),
+                        // `a.md` changes once; `b.md` never does.
+                        format!(
+                            "{}-{}",
+                            blake3::hash(t.as_bytes()).to_hex(),
+                            if *p == "a.md" { round.min(1) } else { 0 }
+                        ),
                     )
                 })
-                .chain([("KIWIOWNERS".to_owned(), "o1".to_owned())])
+                .chain([
+                    ("KIWIOWNERS".to_owned(), "o1".to_owned()),
+                    (".kiwi/policy.cedar".to_owned(), "p1".to_owned()),
+                    (".kiwi/principals.yaml".to_owned(), "u1".to_owned()),
+                ])
                 .collect();
             let plan_json = plan(
                 manifest.as_deref(),
-                &serde_json::json!({ "tree": tree, "governance": governance }).to_string(),
+                &serde_json::json!({ "tree": tree, "governance": governance, "embedder": embedder })
+                    .to_string(),
             )
             .unwrap();
             let plan: serde_json::Value = serde_json::from_str(&plan_json).unwrap();
@@ -498,15 +479,14 @@ mod tests {
                     "the plan's key is the compile key"
                 );
                 let doc = compile(file, text.as_bytes(), &entry["defaults"].to_string(), None).unwrap();
-                let passages: serde_json::Value =
-                    serde_json::from_str(&super::passages(&doc).unwrap()).unwrap();
+                let passages: serde_json::Value = serde_json::from_str(
+                    &super::passages(&doc, &governance_json, &embedder.to_string()).unwrap(),
+                )
+                .unwrap();
+                // The embedder is down in the first round: its vectors are backfilled.
                 for p in passages.as_array().unwrap() {
-                    vectors.extend_from_slice(
-                        &kiwi_core::ids::unhex::<32>(p["hash"].as_str().unwrap()).unwrap(),
-                    );
-                    vectors.extend_from_slice(&3u32.to_le_bytes());
-                    for v in [0.5f32, -1.0, 2.0] {
-                        vectors.extend_from_slice(&v.to_le_bytes());
+                    if round > 0 {
+                        vector(p["hash"].as_str().unwrap(), &mut vectors);
                     }
                 }
                 bytes.push(doc);
@@ -522,6 +502,7 @@ mod tests {
                 "docs": refs,
                 "removed": plan["removed"],
                 "max_deltas": 1,
+                "embedder": embedder,
             });
             let out = assemble(
                 &request.to_string(),
@@ -549,9 +530,68 @@ mod tests {
         }
         let summary: serde_json::Value =
             serde_json::from_str(&manifest_summary(manifest.as_deref().unwrap()).unwrap()).unwrap();
+        assert_eq!(
+            summary["vectors_missing"], 1,
+            "b.md kept its place and lacks its vector"
+        );
+        // The backfill: the kept document's passages, embedded, then written again.
+        let plan: serde_json::Value = serde_json::from_str(
+            &plan(
+                manifest.as_deref(),
+                &serde_json::json!({ "tree": [], "governance": governance, "embedder": embedder })
+                    .to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            plan["removed"].as_array().unwrap().len() == 2,
+            "an empty tree removes both"
+        );
+        let kept = kept_passages(
+            manifest.as_deref().unwrap(),
+            "[\"b\"]",
+            &embedder.to_string(),
+            &blobs,
+        )
+        .unwrap();
+        let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        let mut vectors = Vec::new();
+        for p in kept.as_array().unwrap() {
+            vector(p["hash"].as_str().unwrap(), &mut vectors);
+        }
+        let out = backfill(
+            manifest.as_deref().unwrap(),
+            &embedder.to_string(),
+            &vectors,
+            &blobs,
+        )
+        .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&out.json).unwrap();
+        assert_eq!(result["report"]["refreshed"], 1);
+        assert_eq!(result["report"]["vectors_missing"], 0);
+        let manifest = out.manifest.unwrap();
+        let view: serde_json::Value = serde_json::from_str(
+            &view(
+                &manifest,
+                r#"{"principal":"alice","client":"cli","channel":"http"}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(view["classes"].as_array().unwrap().len(), 1);
+        let classes: serde_json::Value =
+            serde_json::from_str(&embedder_classes(&manifest, &embedder.to_string()).unwrap()).unwrap();
+        assert_eq!(classes["classes"], view["classes"]);
+        let summary: serde_json::Value = serde_json::from_str(&manifest_summary(&manifest).unwrap()).unwrap();
         assert_eq!(summary["commit"], "c2");
         assert_eq!(summary["docs"], 2);
-        assert_eq!(summary["segments"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            summary["segments"].as_array().unwrap().len(),
+            2,
+            "the base and the backfill's delta"
+        );
+        assert_eq!(summary["vectors_missing"], 0);
         assert!(revision().starts_with("compile-"));
         assert!(parse_vectors(&[1, 2, 3]).is_err());
     }
