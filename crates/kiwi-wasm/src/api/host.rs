@@ -327,3 +327,16 @@ permit (principal, action, resource) when { resource.label in ["finance", "hr"] 
         );
     }
 }
+
+/// The ids documents written over a snapshot (`manifest`, or none) would share with other
+/// documents, as JSON `[{doc, key, holder}]`: refuse those documents.
+pub fn claims(manifest: Option<&[u8]>, docs: &[Vec<u8>], blocks: &dyn BlockSource) -> ApiResult<String> {
+    let manifest = manifest.map(Manifest::decode).transpose().map_err(text)?;
+    let docs: Vec<CompiledDoc> = docs
+        .iter()
+        .map(|d| CompiledDoc::decode(d))
+        .collect::<Result<_, _>>()
+        .map_err(text)?;
+    let claims = propose::claims(manifest.as_ref(), blocks, &docs).map_err(text)?;
+    serde_json::to_string(&claims).map_err(text)
+}

@@ -861,6 +861,18 @@ pub fn plan(input: &ProposeInput<'_>) -> Planned<Proposal> {
             if !judge.decide(Action::Propose, &section.chain)? {
                 return refused(format!("you may not propose changes to `{}`", section.id));
             }
+            // A section that brings an access chain the file did not have is a change of
+            // access: it needs the merge right there, and review.
+            let new_chain = old.is_some() && !old_outline.iter().any(|o| o.chain == section.chain);
+            if new_chain {
+                if !judge.decide(Action::Merge, &section.chain)? {
+                    return refused(format!(
+                        "adding `{}` with its own access needs the right to merge content with that access",
+                        section.id
+                    ));
+                }
+                review = true;
+            }
             if !judge.decide(Action::Merge, &section.chain)? {
                 review = true;
             }
@@ -993,12 +1005,13 @@ pub fn plan(input: &ProposeInput<'_>) -> Planned<Proposal> {
                         return refused(format!("`{key}` is already used by `{}`", row.id));
                     }
                     notes.push(format!("`{id}` claims `{key}`, which `{}` already holds", row.id));
-                    if let Some(o) = doc
-                        .meta
-                        .owner
-                        .clone()
-                        .or_else(|| owners.owner(&format!("{}.md", doc.path)).map(str::to_owned))
-                    {
+                    // The owner of the document that holds the id is asked: its frontmatter
+                    // owner, else its `KIWIOWNERS` owner.
+                    if let Some(o) = holder_doc.meta.owner.clone().or_else(|| {
+                        owners
+                            .owner(&format!("{}.md", holder_doc.path))
+                            .map(str::to_owned)
+                    }) {
                         owners_to_ask.insert(o);
                     }
                 }
@@ -1170,4 +1183,71 @@ mod tests {
         .unwrap();
         assert_eq!(out, "# A\n");
     }
+}
+
+/// An id a document of a batch claims that another live document, or an earlier document
+/// of the batch, already holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Claim {
+    /// The index of the claiming document in the batch.
+    pub doc: usize,
+    /// The folded key.
+    pub key: String,
+    /// The atom that holds it.
+    pub holder: String,
+}
+
+/// The ids documents written over a snapshot would share with other documents: each
+/// document's ids, aliases, path and frontmatter `id` against the live atoms of every
+/// document the batch does not replace, and against the batch's earlier documents. A
+/// record corpus refuses the claiming documents and keeps the rest.
+pub fn claims(
+    manifest: Option<&Manifest>,
+    blocks: &dyn BlockSource,
+    docs: &[CompiledDoc],
+) -> kiwi_core::Result<Vec<Claim>> {
+    let snapshot = manifest.map(|m| SnapshotView::open(m, blocks)).transpose()?;
+    let replaced: BTreeSet<&str> = docs.iter().map(|d| d.path.as_str()).collect();
+    let mut taken: BTreeMap<String, String> = BTreeMap::new();
+    let mut out = Vec::new();
+    for (index, doc) in docs.iter().enumerate() {
+        let mut mine = Vec::new();
+        let mut clash: Option<(String, String)> = None;
+        for (key, atoms) in proposed(doc).keys {
+            let Some((atom, _)) = atoms.iter().find(|(_, kinds)| **kinds & key_kind::IDS != 0) else {
+                continue;
+            };
+            let id = doc
+                .atoms
+                .get(*atom as usize)
+                .map(|a| a.id.clone())
+                .unwrap_or_default();
+            if let Some(holder) = taken.get(&key) {
+                clash.get_or_insert((key.clone(), holder.clone()));
+                continue;
+            }
+            if let Some(snapshot) = &snapshot {
+                for holder in snapshot.holders(&key)? {
+                    if holder.kinds & key_kind::IDS == 0 {
+                        continue;
+                    }
+                    let row = snapshot.atom_row(holder.segment, holder.local)?;
+                    let path = snapshot.doc_row(holder.segment, row.doc)?.path;
+                    if !replaced.contains(path.as_str()) {
+                        clash.get_or_insert((key.clone(), row.id));
+                    }
+                }
+            }
+            mine.push((key, id));
+        }
+        match clash {
+            Some((key, holder)) => out.push(Claim {
+                doc: index,
+                key,
+                holder,
+            }),
+            None => taken.extend(mine),
+        }
+    }
+    Ok(out)
 }

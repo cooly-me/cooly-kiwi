@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 use kiwi_core::{ContentId, KiwiError};
 use kiwi_engine::BlockSource;
 use kiwi_wasm::api::host::{
-    doc_facts, governance_info, governance_view, manifest_info, policy_tests, propose, propose_targets,
+    claims, doc_facts, governance_info, governance_view, manifest_info, policy_tests, propose,
+    propose_targets,
 };
 use kiwi_wasm::api::{assemble, compile, plan};
 use serde_json::{Value, json};
@@ -203,6 +204,9 @@ fn conflicts_with_hidden_content_ask_an_owner() {
     assert_eq!(plan["owner_review"], true);
     assert_eq!(plan["merge"], "review", "a new file needs review");
 
+    // The owner asked is the hidden holder's, not the proposed document's.
+    assert_eq!(plan["review_owners"], json!(["@security"]), "{plan}");
+
     // A new file claiming a visible document's id is refused.
     let plan = ask(
         "bob",
@@ -230,6 +234,25 @@ fn lint_runs_on_the_authors_view() {
         json!([{ "path": "c.md", "content": "---\nid: C-1\nsummary: C.\n---\n# C\n\nSee [money](a.md#money) and [S](secret/s.md).\n" }]),
     );
     assert!(alice["lint"].as_array().unwrap().is_empty(), "{alice}");
+}
+
+#[test]
+fn a_section_with_its_own_access_is_an_access_change() {
+    // Bob may merge internal content, but a new section with an access chain the file did
+    // not have needs review.
+    let body = "Plain text.\n\n## Staff only {label=internal groups=staff}\n\nFor staff.";
+    let plan = ask("bob", json!([{ "section": "b", "content": body }]));
+    assert_eq!(plan["status"], "planned", "{plan}");
+    assert_eq!(plan["merge"], "review", "{plan}");
+    // Without the merge right on the new chain, it is refused.
+    let plan = ask("carol", json!([{ "section": "b", "content": body }]));
+    assert_eq!(plan["status"], "refused", "{plan}");
+    // A plain section under the same access merges directly.
+    let plan = ask(
+        "bob",
+        json!([{ "section": "b", "content": "Plain text.\n\n## More\n\nMore text." }]),
+    );
+    assert_eq!(plan["merge"], "direct", "{plan}");
 }
 
 #[test]
@@ -299,4 +322,28 @@ fn governance_manifest_and_document_facts() {
     let facts: Value = serde_json::from_str(&doc_facts(&doc).unwrap()).unwrap();
     assert_eq!(facts["declares_access"], true);
     assert_eq!(facts["path"], "r/x");
+}
+
+#[test]
+fn claims_name_the_documents_that_would_share_an_id() {
+    let (manifest, blobs) = snapshot();
+    let doc =
+        |path: &str, text: &str| compile(path, text.as_bytes(), r#"{"label":"internal"}"#, None).unwrap();
+    let docs = vec![
+        doc("r/1.md", "---\nid: R-1\n---\n# One\n"),
+        doc("r/2.md", "---\nid: B-1\n---\n# Two\n"),
+        doc("r/3.md", "---\nid: R-1\n---\n# Three\n"),
+        doc("b.md", "---\nid: B-1\n---\n# B again\n"),
+    ];
+    let found: Value = serde_json::from_str(&claims(Some(&manifest), &docs, &blobs).unwrap()).unwrap();
+    let docs_found: Vec<u64> = found
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["doc"].as_u64().unwrap())
+        .collect();
+    // b.md is replaced by the batch, so B-1 is free for r/2; r/3 then claims r/1's R-1 and
+    // the new b.md claims r/2's B-1.
+    assert_eq!(docs_found, [2, 3], "{found}");
+    assert!(claims(None, &docs[..1], &blobs).unwrap().contains("[]"));
 }

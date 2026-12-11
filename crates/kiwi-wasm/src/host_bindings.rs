@@ -1,7 +1,7 @@
 //! The `#[wasm_bindgen]` layer of [`crate::api::host`]: governance and manifest facts,
 //! document facts, policy tests and proposals, for the build module.
 
-use js_sys::Function;
+use js_sys::{Array, Function, Uint8Array};
 use wasm_bindgen::prelude::*;
 
 use crate::api::host;
@@ -52,4 +52,18 @@ pub fn propose_targets(manifest: &[u8], request: &str, read_block: &Function) ->
 #[wasm_bindgen]
 pub fn propose(manifest: &[u8], request: &str, read_block: &Function) -> Result<String, JsError> {
     host::propose(manifest, request, &JsBlocks(read_block)).map_err(error)
+}
+
+/// The ids documents written over a snapshot would share with other documents.
+#[wasm_bindgen]
+pub fn claims(manifest: Option<Vec<u8>>, docs: Array, read_block: &Function) -> Result<String, JsError> {
+    let docs: Vec<Vec<u8>> = docs
+        .iter()
+        .map(|d| {
+            d.dyn_into::<Uint8Array>()
+                .map(|a| a.to_vec())
+                .map_err(|_| JsError::new("documents must be Uint8Arrays"))
+        })
+        .collect::<Result<_, _>>()?;
+    host::claims(manifest.as_deref(), &docs, &JsBlocks(read_block)).map_err(error)
 }
