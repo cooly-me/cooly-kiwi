@@ -497,3 +497,49 @@ fn a_named_namespace_qualifies_a_corpus_sharing_its_governance() {
     assert!(answer.json.contains("\"tickets:"), "{}", answer.json);
     assert!(answer.json.contains("\"big:"), "{}", answer.json);
 }
+
+#[test]
+fn a_match_larger_than_the_budget_ends_its_page() {
+    // Each section is one long line holding the needle: a match alone passes the least
+    // budget, so every page holds one match and ends with a cursor to the next.
+    let mut repo = Repo::default();
+    repo.set(".kiwi/principals.yaml", PRINCIPALS);
+    repo.set("KIWIOWNERS", "*  label=public\n");
+    repo.set(".kiwi/policy.cedar", POLICY);
+    let mut text = String::from("# Long\n");
+    for i in 0..3 {
+        text.push_str(&format!(
+            "\n## Part {i}\n\n{}\n",
+            format!("Step {i} of the long procedure explains the rollout. ").repeat(12)
+        ));
+    }
+    repo.set("long.md", text);
+    let served = serve_layered(&repo, "c1", &Layering::default());
+    let view = served.view("alice", "cli", "stdio");
+    let page = |after: Option<String>| -> serde_json::Value {
+        let answer = ask(
+            &[&served],
+            std::slice::from_ref(&view),
+            &Tool::Search(SearchRequest {
+                literal: Some("Step".into()),
+                budget: Some(50),
+                after,
+                ..SearchRequest::default()
+            }),
+        );
+        serde_json::from_str(&answer).unwrap()
+    };
+    let mut after = None;
+    let mut lines = Vec::new();
+    for _ in 0..4 {
+        let value = page(after.clone());
+        for found in value["matches"].as_array().unwrap() {
+            lines.push(found["id"].as_str().unwrap().to_owned());
+        }
+        after = value["next"]["after"].as_str().map(str::to_owned);
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(lines, ["long#part-0", "long#part-1", "long#part-2"]);
+}
