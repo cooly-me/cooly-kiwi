@@ -33,8 +33,11 @@ pub const ROW_CACHE_BYTES: usize = 4 * 1024 * 1024;
 /// once full.
 pub struct CachedBlocks {
     inner: Box<dyn BlockSource>,
+    /// A segment held in memory (a memtable's), served before `inner`.
+    memory: RefCell<Option<(ContentId, Rc<Vec<u8>>)>>,
     blocks: RefCell<BlockMap>,
     reads: std::cell::Cell<u64>,
+    requested: std::cell::Cell<u64>,
 }
 
 #[derive(Default)]
@@ -57,8 +60,10 @@ impl CachedBlocks {
     pub fn new(inner: Box<dyn BlockSource>) -> Self {
         Self {
             inner,
+            memory: RefCell::default(),
             blocks: RefCell::default(),
             reads: std::cell::Cell::new(0),
+            requested: std::cell::Cell::new(0),
         }
     }
 
@@ -67,12 +72,36 @@ impl CachedBlocks {
         self.reads.get()
     }
 
+    /// Bytes the engine asked for so far, whether the cache or the host served them:
+    /// what reading costs, apart from block rounding and the cache.
+    pub fn bytes_requested(&self) -> u64 {
+        self.requested.get()
+    }
+
     /// Bytes of blocks held now.
     pub fn held(&self) -> usize {
         self.blocks.borrow().bytes
     }
 
+    /// Serves segment `id` from `bytes` in memory from now on, in place of the one held
+    /// before.
+    pub fn set_memory(&self, id: ContentId, bytes: Rc<Vec<u8>>) {
+        *self.memory.borrow_mut() = Some((id, bytes));
+    }
+
     fn fetch(&self, segment: &ContentId, offset: u64, len: u64) -> Result<Vec<u8>> {
+        if let Some((id, bytes)) = self.memory.borrow().as_ref()
+            && id == segment
+        {
+            let start = usize::try_from(offset).map_err(|_| KiwiError::Corrupt("an offset".into()))?;
+            let end = start
+                .checked_add(usize::try_from(len).map_err(|_| KiwiError::Corrupt("a length".into()))?)
+                .ok_or_else(|| KiwiError::Corrupt("a range".into()))?;
+            return bytes
+                .get(start..end)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| KiwiError::Corrupt("a read past the memtable's end".into()));
+        }
         let bytes = self.inner.read(segment, offset, len)?;
         if bytes.len() as u64 != len {
             return Err(KiwiError::Corrupt(format!(
@@ -87,6 +116,7 @@ impl CachedBlocks {
     /// `len` bytes at `offset` read straight from the host, not kept: for scattered
     /// reads that would each pull a whole block into the cache.
     pub fn read_direct(&self, segment: &ContentId, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.requested.set(self.requested.get() + len);
         self.fetch(segment, offset, len)
     }
 
@@ -119,6 +149,7 @@ impl CachedBlocks {
             .checked_add(len)
             .filter(|end| *end <= size)
             .ok_or_else(|| KiwiError::Corrupt(format!("range {offset}+{len} is past the segment's end")))?;
+        self.requested.set(self.requested.get() + len);
         if len >= BYPASS_BYTES {
             return self.fetch(segment, offset, len);
         }
@@ -185,6 +216,12 @@ impl RowCache {
             self.atoms.clear();
             self.bytes = 0;
         }
+    }
+
+    /// Drops every row of `segment` (its bytes changed).
+    pub fn forget_segment(&mut self, segment: u32) {
+        self.docs.retain(|key, _| key.0 != segment);
+        self.atoms.retain(|key, _| key.0 != segment);
     }
 
     /// A cached document row.

@@ -107,7 +107,7 @@ pub(crate) fn read(ctx: &mut Ctx<'_, '_>, req: &ReadRequest) -> Flow<Answer> {
             docs.entry(*corpus).or_default().insert(range);
         }
     }
-    let mut batch = Batch::default();
+    let mut batch = ctx.batch();
     let mut handles = Vec::new();
     for (c, ranges) in &docs {
         let ranges: Vec<(u32, u32)> = ranges.iter().copied().collect();
@@ -130,9 +130,9 @@ pub(crate) fn read(ctx: &mut Ctx<'_, '_>, req: &ReadRequest) -> Flow<Answer> {
     for (c, handle) in handles {
         atoms[c].extend(handle.merge(&replies)?);
     }
-    let corpora = ctx.corpora;
+    let docs_of = Rc::clone(&ctx.docs);
     let doc_atoms = |c: usize, ord: u32| -> Vec<&AtomInfo> {
-        match corpora[c].snapshot.doc_range(ord) {
+        match docs_of[c].range(ord) {
             Some((start, end)) => (start..end).filter_map(|o| atoms[c].get(o)).collect(),
             None => Vec::new(),
         }
@@ -298,7 +298,7 @@ pub(crate) fn read(ctx: &mut Ctx<'_, '_>, req: &ReadRequest) -> Flow<Answer> {
     }
 
     // The text and edges of what fits.
-    let mut batch = Batch::default();
+    let mut batch = ctx.batch();
     let mut handles = Vec::new();
     let mut wanted: BTreeMap<usize, Vec<(u32, u32)>> = BTreeMap::new();
     for g in &given {
@@ -351,7 +351,7 @@ pub(crate) fn read(ctx: &mut Ctx<'_, '_>, req: &ReadRequest) -> Flow<Answer> {
             in_keys[g.corpus].push((section, atom_keys(&fields.id, &fields.aliases, doc_key)));
         }
     }
-    let mut batch = Batch::default();
+    let mut batch = ctx.batch();
     let mut handles = Vec::new();
     for c in 0..ctx.corpora.len() {
         if in_keys[c].is_empty() {
@@ -362,7 +362,8 @@ pub(crate) fn read(ctx: &mut Ctx<'_, '_>, req: &ReadRequest) -> Flow<Answer> {
             .iter()
             .flat_map(|(_, keys)| keys.iter().map(|(k, _)| k.clone()))
             .collect();
-        let lookup = ctx.add_lookup(&mut batch, c, keys.clone(), None, false)?;
+        let kinds = vec![key_kind::IDS; keys.len()];
+        let lookup = ctx.add_lookup(&mut batch, c, keys.clone(), kinds, None, false)?;
         let incoming = ctx.add_incoming(&mut batch, c, all_in, None)?;
         handles.push((c, keys, lookup, incoming));
     }

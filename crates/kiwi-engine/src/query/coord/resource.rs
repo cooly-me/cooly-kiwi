@@ -90,7 +90,7 @@ pub(crate) fn resource(
             view: ctx.view_hex(c),
             hashes: hashes.clone(),
         };
-        let mut batch = Batch::default();
+        let mut batch = ctx.batch();
         let calls: Vec<usize> = (0..ctx.shards(c))
             .map(|shard| batch.push(Target::Shard { corpus: c, shard }, op::PARAGRAPHS, &request))
             .collect::<Flow<_>>()?;
@@ -117,15 +117,17 @@ pub(crate) fn resource(
 
 /// The text of the atom `canonical` at a pinned snapshot, in the caller's view of it.
 fn pinned_text(ctx: &mut Ctx<'_, '_>, pinned: &Pinned<'_>, canonical: &str) -> Flow<Option<String>> {
+    ctx.set_pinned(pinned.snapshot.id.to_hex());
     let view = pinned.view.to_hex();
     let request = LookupRequest {
         view: view.clone(),
         filters: None,
         keys: vec![text::key(canonical)],
+        kinds: vec![key_kind::IDS],
         stub: false,
         probe: false,
     };
-    let mut batch = Batch::default();
+    let mut batch = ctx.batch();
     let calls: Vec<usize> = (0..pinned.layout.shards.len())
         .map(|shard| batch.push(Target::Pinned { shard }, op::LOOKUP, &request))
         .collect::<Flow<_>>()?;
@@ -141,7 +143,7 @@ fn pinned_text(ctx: &mut Ctx<'_, '_>, pinned: &Pinned<'_>, canonical: &str) -> F
     let Some(shard) = pinned.layout.shard_of(pinned.snapshot, holder.ord) else {
         return Ok(None);
     };
-    let mut batch = Batch::default();
+    let mut batch = ctx.batch();
     let call = batch.push(
         Target::Pinned { shard },
         op::ATOMS,

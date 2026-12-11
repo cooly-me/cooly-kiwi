@@ -14,48 +14,104 @@ pub enum Step {
     Done(Answer),
     /// The request is invalid; the message is the caller's.
     Invalid(String),
+    /// A shard serves another snapshot or its memtable changed: run the call again on
+    /// the snapshot now served.
+    Stale(String),
     /// Something failed.
     Failed(EngineError),
 }
 
-/// A cluster that replays the replies of the rounds already run and stops at the first
-/// round without them.
-struct Replay<'r> {
-    replies: &'r [Reply],
-    used: usize,
+/// The rounds of a stepped run: the replies of each round run so far, and the answers
+/// decoded from them, kept between steps so a replay decodes nothing twice.
+#[derive(Debug, Default)]
+pub struct Replay {
+    rounds: Vec<Vec<Reply>>,
+    cache: Rc<DecodeCache>,
+    /// The number of calls of the round the last step asked for.
+    pending: Option<usize>,
 }
 
-impl Cluster for Replay<'_> {
-    fn round(&mut self, calls: Vec<Call>) -> Flow<Vec<Reply>> {
-        let rest = &self.replies[self.used..];
-        if rest.is_empty() {
-            return Err(Stop::Suspend(calls));
+impl Replay {
+    /// A run with no round yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds the replies of the round the last step asked for; their number must be that
+    /// round's.
+    pub fn reply(&mut self, replies: Vec<Reply>) -> std::result::Result<(), String> {
+        match self.pending.take() {
+            Some(expected) if expected == replies.len() => {
+                self.rounds.push(replies);
+                Ok(())
+            }
+            Some(expected) => {
+                self.pending = Some(expected);
+                Err(format!(
+                    "the round asked for {expected} replies, not {}",
+                    replies.len()
+                ))
+            }
+            None => Err("no round is waiting for replies".into()),
         }
-        if rest.len() < calls.len() {
-            return Err(Stop::Fail(EngineError::Invalid(format!(
-                "a round of {} calls got {} replies",
-                calls.len(),
-                rest.len()
-            ))));
-        }
-        self.used += calls.len();
-        Ok(rest[..calls.len()].to_vec())
+    }
+
+    /// Rounds answered so far.
+    pub fn rounds(&self) -> usize {
+        self.rounds.len()
     }
 }
 
-/// Runs `tool` as far as `replies` (every reply given so far, round after round) take
-/// it.
-pub fn step(corpora: &[Corpus<'_>], tool: &Tool<'_>, replies: &[Reply]) -> Step {
-    let mut replay = Replay { replies, used: 0 };
-    match run(corpora, tool, &mut replay) {
-        Ok(answer) if replay.used == replies.len() => Step::Done(answer),
+/// A cluster serving the recorded rounds in order.
+struct Replaying<'r> {
+    rounds: &'r [Vec<Reply>],
+    cache: Rc<DecodeCache>,
+    next: usize,
+}
+
+impl Cluster for Replaying<'_> {
+    fn round(&mut self, calls: Vec<Call>) -> Flow<Vec<Reply>> {
+        let Some(replies) = self.rounds.get(self.next) else {
+            return Err(Stop::Suspend(calls));
+        };
+        if replies.len() != calls.len() {
+            return Err(Stop::Fail(EngineError::Invalid(format!(
+                "round {} has {} calls but {} replies were given",
+                self.next,
+                calls.len(),
+                replies.len()
+            ))));
+        }
+        self.next += 1;
+        Ok(replies.clone())
+    }
+
+    fn cache(&self) -> Option<Rc<DecodeCache>> {
+        Some(Rc::clone(&self.cache))
+    }
+}
+
+/// Runs `tool` as far as the rounds `replay` holds take it.
+pub fn step(corpora: &[Corpus<'_>], tool: &Tool<'_>, replay: &mut Replay) -> Step {
+    let mut cluster = Replaying {
+        rounds: &replay.rounds,
+        cache: Rc::clone(&replay.cache),
+        next: 0,
+    };
+    let outcome = run(corpora, tool, &mut cluster);
+    let used = cluster.next;
+    match outcome {
+        Ok(answer) if used == replay.rounds.len() => Step::Done(answer),
         Ok(_) => Step::Failed(EngineError::Invalid(format!(
-            "{} replies were given for {} calls",
-            replies.len(),
-            replay.used
+            "{} rounds were given for {used}",
+            replay.rounds.len()
         ))),
-        Err(Stop::Suspend(calls)) => Step::Calls(calls),
+        Err(Stop::Suspend(calls)) => {
+            replay.pending = Some(calls.len());
+            Step::Calls(calls)
+        }
         Err(Stop::Invalid(message)) => Step::Invalid(message),
+        Err(Stop::Stale(message)) => Step::Stale(message),
         Err(Stop::Fail(error)) => Step::Failed(error),
     }
 }

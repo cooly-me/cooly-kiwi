@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 
 use kiwi_core::manifest::Manifest;
+use kiwi_core::model::AccessDecl;
 use kiwi_core::{ClassId, ContentId, KiwiError, Result};
 
 /// The global order of a snapshot's atoms. The atom at position `p` of the manifest's
@@ -52,6 +53,8 @@ impl Ords {
 /// A decoded snapshot with its ordinals.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    /// The manifest's content id: every shard request names it.
+    pub id: ContentId,
     /// The manifest.
     pub manifest: Manifest,
     /// Its ordinals.
@@ -61,13 +64,23 @@ pub struct Snapshot {
 impl Snapshot {
     /// Decodes a manifest.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        Self::new(Manifest::decode(bytes)?)
+        let manifest = Manifest::decode(bytes)?;
+        let ords = Ords::new(&manifest)?;
+        Ok(Self {
+            id: ContentId::of(bytes),
+            manifest,
+            ords,
+        })
     }
 
     /// A manifest with its ordinals.
     pub fn new(manifest: Manifest) -> Result<Self> {
         let ords = Ords::new(&manifest)?;
-        Ok(Self { manifest, ords })
+        Ok(Self {
+            id: ContentId::of(&manifest.encode()?),
+            manifest,
+            ords,
+        })
     }
 
     /// The document `ord` belongs to and the ordinal of its root.
@@ -157,10 +170,43 @@ impl Layout {
     }
 }
 
-/// The classes a caller may read: the result of the policy gate for one identity.
+/// Who a view was judged for, so that classes its snapshot does not list (a memtable's
+/// records) are judged the same way during a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Judge {
+    /// A caller, by the policy gate.
+    Reader(kiwi_policy::Identity),
+    /// A plugin (an embedder or a reranker), by the embedder policy.
+    Plugin(crate::EmbedderSpec),
+}
+
+impl Judge {
+    /// Whether the judged party may read content behind `chain` under `governance`. No
+    /// policy reads nothing.
+    pub fn allows(
+        &self,
+        governance: &crate::Governance,
+        chain: &[AccessDecl],
+    ) -> std::result::Result<bool, crate::EngineError> {
+        match self {
+            Judge::Reader(identity) => match &governance.gate {
+                Some(gate) => gate
+                    .allows_chain(identity, chain)
+                    .map_err(|e| crate::EngineError::Governance(e.to_string())),
+                None => Ok(false),
+            },
+            Judge::Plugin(spec) => Ok(governance.embedder_allows(spec, chain)),
+        }
+    }
+}
+
+/// The classes a caller may read: the result of the policy gate for one identity. A
+/// view that knows its [`Judge`] also reads the classes of a memtable it allows; one
+/// that does not reads only the classes it lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct View {
     classes: BTreeSet<ClassId>,
+    judge: Option<Judge>,
 }
 
 impl View {
@@ -168,7 +214,38 @@ impl View {
     pub fn new(classes: impl IntoIterator<Item = ClassId>) -> Self {
         Self {
             classes: classes.into_iter().collect(),
+            judge: None,
         }
+    }
+
+    /// The view, judging classes it does not list for `judge`.
+    #[must_use]
+    pub fn judged_by(mut self, judge: Judge) -> Self {
+        self.judge = Some(judge);
+        self
+    }
+
+    /// Who the view judges for, if it knows.
+    pub fn judge(&self) -> Option<&Judge> {
+        self.judge.as_ref()
+    }
+
+    /// The view with each of `classes` it does not list added when its judge allows it
+    /// under `governance`.
+    pub fn with_classes(
+        &self,
+        governance: &crate::Governance,
+        classes: &[(ClassId, Vec<AccessDecl>)],
+    ) -> std::result::Result<View, crate::EngineError> {
+        let mut view = self.clone();
+        if let Some(judge) = &self.judge {
+            for (class, chain) in classes {
+                if !view.classes.contains(class) && judge.allows(governance, chain)? {
+                    view.classes.insert(*class);
+                }
+            }
+        }
+        Ok(view)
     }
 
     /// Parses hexadecimal class ids.
@@ -179,6 +256,11 @@ impl View {
                 .map(|c| ClassId::from_hex(c.as_ref()))
                 .collect::<Result<Vec<_>>>()?,
         ))
+    }
+
+    /// The classes, in order.
+    pub fn classes(&self) -> impl Iterator<Item = ClassId> + '_ {
+        self.classes.iter().copied()
     }
 
     /// The classes, hexadecimal and sorted.
@@ -198,9 +280,7 @@ impl View {
 
     /// The view narrowed to `other`'s classes too.
     pub fn intersect(&self, other: &View) -> View {
-        View {
-            classes: self.classes.intersection(&other.classes).copied().collect(),
-        }
+        View::new(self.classes.intersection(&other.classes).copied())
     }
 }
 
@@ -219,7 +299,8 @@ pub fn view_of(
     Ok(View::new(
         gate.allowed_classes(&manifest.classes, identity)
             .map_err(|e| crate::EngineError::Governance(e.to_string()))?,
-    ))
+    )
+    .judged_by(Judge::Reader(identity.clone())))
 }
 
 /// The classes of `manifest` an embedder's policy lets it read: the only ones whose
@@ -235,5 +316,6 @@ pub fn embedder_view(
             .iter()
             .filter(|(_, chain)| governance.embedder_allows(embedder, chain))
             .map(|(id, _)| *id),
-    ))
+    )
+    .judged_by(Judge::Plugin(embedder.clone())))
 }

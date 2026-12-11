@@ -22,13 +22,16 @@ mod resource;
 mod search;
 mod trace;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::any::Any;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use kiwi_core::model::{EdgeKind, ResolveMode, key_kind};
 use kiwi_core::text;
 use serde::{Deserialize, Serialize};
 
-pub use driver::{LocalCluster, Step, step};
+pub use driver::{LocalCluster, Replay, Step, step};
 
 use super::api::*;
 use super::config::QueryConfig;
@@ -84,6 +87,8 @@ pub enum Stop {
     Suspend(Vec<Call>),
     /// The request is invalid; the message is the caller's.
     Invalid(String),
+    /// A shard serves another snapshot, or its memtable changed: the call may run again.
+    Stale(String),
     /// Something failed.
     Fail(EngineError),
 }
@@ -107,10 +112,18 @@ fn invalid<T>(message: impl Into<String>) -> Flow<T> {
     Err(Stop::Invalid(message.into()))
 }
 
+/// Decoded shard answers kept between the steps of one run, by `(round, call)`.
+pub type DecodeCache = RefCell<HashMap<(usize, usize), Rc<dyn Any>>>;
+
 /// Runs rounds of calls.
 pub trait Cluster {
     /// Answers every call of one round, in order.
     fn round(&mut self, calls: Vec<Call>) -> Flow<Vec<Reply>>;
+
+    /// Where decoded answers are kept between steps, if anywhere.
+    fn cache(&self) -> Option<Rc<DecodeCache>> {
+        None
+    }
 }
 
 /// One corpus a call reads.
@@ -128,6 +141,8 @@ pub struct Corpus<'a> {
     pub embedder: Option<View>,
     /// When a reranker is configured: the classes it may read.
     pub reranker: Option<View>,
+    /// For a record corpus: the shard holding its memtable.
+    pub memtable: Option<usize>,
 }
 
 /// The pinned snapshot of an atom resource call.
@@ -212,6 +227,7 @@ pub fn run(corpora: &[Corpus<'_>], tool: &Tool<'_>, cluster: &mut dyn Cluster) -
         return invalid("a call reads at least one corpus");
     }
     let mut ctx = Ctx::new(corpora, cluster);
+    ctx.load_overlays()?;
     match tool {
         Tool::Map(req) => map::map(&mut ctx, req),
         Tool::Search(req) if req.literal.is_some() => literal::literal(&mut ctx, req),
@@ -229,17 +245,110 @@ pub(crate) struct Ctx<'c, 'a> {
     audit: Vec<AuditPart>,
     /// Notices collected across corpora.
     warnings: BTreeSet<Warning>,
+    /// Each corpus's documents: its snapshot's and its memtable's.
+    docs: Rc<Vec<Docs<'a>>>,
+    /// What every shard request carries.
+    heads: Rc<Heads>,
+    /// Rounds run.
+    round: usize,
+    /// Each corpus's views, with the memtable classes they allow.
+    views: Vec<Views>,
+}
+
+/// The views of one corpus during a run.
+#[derive(Debug, Clone)]
+pub(crate) struct Views {
+    /// The caller's.
+    pub view: View,
+    /// The embedder's, when queries can be embedded.
+    pub embedder: Option<View>,
+    /// The reranker's, when one is configured.
+    pub reranker: Option<View>,
+    /// The memtable's classes the snapshot does not list.
+    pub fresh: View,
+}
+
+/// A record corpus's memtable as a run reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct Overlay {
+    shard: usize,
+    answer: OverlayResponse,
+}
+
+/// The documents of one corpus: its snapshot's, then its memtable's after every
+/// snapshot atom.
+#[derive(Debug, Clone)]
+pub(crate) struct Docs<'a> {
+    snapshot: &'a Snapshot,
+    layout: &'a Layout,
+    overlay: Option<Overlay>,
+}
+
+impl Docs<'_> {
+    /// The ordinals `start..end` of the document `ord` belongs to.
+    fn range(&self, ord: u32) -> Option<(u32, u32)> {
+        if ord < self.snapshot.ords.total() {
+            return self.snapshot.doc_range(ord);
+        }
+        let docs = &self.overlay.as_ref()?.answer.docs;
+        let doc = &docs[docs.partition_point(|d| d.ord <= ord).checked_sub(1)?];
+        (ord < doc.ord + doc.atoms).then_some((doc.ord, doc.ord + doc.atoms))
+    }
+
+    /// The path of the document `ord` belongs to.
+    fn path(&self, ord: u32) -> &str {
+        if ord < self.snapshot.ords.total() {
+            return self.snapshot.path_of(ord).unwrap_or_default();
+        }
+        self.overlay
+            .as_ref()
+            .and_then(|o| {
+                let docs = &o.answer.docs;
+                docs.get(docs.partition_point(|d| d.ord <= ord).checked_sub(1)?)
+            })
+            .map_or("", |d| d.path.as_str())
+    }
+
+    /// The shard holding the document of `ord`.
+    fn shard(&self, ord: u32) -> Option<usize> {
+        if ord < self.snapshot.ords.total() {
+            return self.layout.shard_of(self.snapshot, ord);
+        }
+        self.overlay.as_ref().map(|o| o.shard)
+    }
+}
+
+/// What every shard request carries: each corpus's manifest and memtable state, and a
+/// resource call's pinned manifest.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Heads {
+    manifests: Vec<String>,
+    overlays: Vec<Option<OverlayRef>>,
+    pinned: Option<String>,
 }
 
 /// A round being put together.
-#[derive(Default)]
 pub(crate) struct Batch {
     calls: Vec<Call>,
+    heads: Rc<Heads>,
 }
 
 impl Batch {
     fn push<T: Serialize>(&mut self, target: Target, op: &str, request: &T) -> Flow<usize> {
-        let request = serde_json::to_vec(request).map_err(|e| EngineError::Invalid(e.to_string()))?;
+        let to_json = |value: &dyn erased::Json| value.json();
+        let request = match target {
+            Target::Shard { corpus, .. } => to_json(&Envelope {
+                manifest: self.heads.manifests.get(corpus).cloned().unwrap_or_default(),
+                overlay: self.heads.overlays.get(corpus).cloned().flatten(),
+                request,
+            }),
+            Target::Pinned { .. } => to_json(&Envelope {
+                manifest: self.heads.pinned.clone().unwrap_or_default(),
+                overlay: None,
+                request,
+            }),
+            Target::Embed { .. } | Target::Rerank => to_json(&request),
+        }?;
         self.calls.push(Call {
             target,
             op: op.to_owned(),
@@ -253,27 +362,71 @@ impl Batch {
     }
 }
 
+mod erased {
+    //! Serialising through a trait object, so one closure serialises envelopes of any
+    //! request.
+    use super::{EngineError, Flow};
+
+    pub trait Json {
+        fn json(&self) -> Flow<Vec<u8>>;
+    }
+
+    impl<T: serde::Serialize> Json for T {
+        fn json(&self) -> Flow<Vec<u8>> {
+            serde_json::to_vec(self).map_err(|e| EngineError::Invalid(e.to_string()).into())
+        }
+    }
+}
+
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Flow<T> {
     serde_json::from_slice(bytes)
         .map_err(|e| Stop::Fail(EngineError::Invalid(format!("a shard answer: {e}"))))
 }
 
+fn malformed<T>(what: &str) -> Flow<T> {
+    Err(Stop::Fail(EngineError::Invalid(format!(
+        "a shard answer: {what}"
+    ))))
+}
+
 /// The replies of a round, by call index.
-pub(crate) struct Replies(Vec<Reply>);
+pub(crate) struct Replies {
+    replies: Vec<Reply>,
+    round: usize,
+    cache: Option<Rc<DecodeCache>>,
+}
 
 impl Replies {
-    fn shard<T: serde::de::DeserializeOwned>(&self, index: usize) -> Flow<T> {
-        match self.0.get(index) {
-            Some(Ok(bytes)) => decode(bytes),
-            Some(Err(message)) => Err(Stop::Fail(EngineError::Invalid(format!(
-                "a shard failed: {message}"
-            )))),
-            None => Err(Stop::Fail(EngineError::Invalid("a round lost a reply".into()))),
+    fn shard<T: serde::de::DeserializeOwned + Clone + 'static>(&self, index: usize) -> Flow<T> {
+        if let Some(cache) = &self.cache
+            && let Some(value) = cache.borrow().get(&(self.round, index))
+            && let Some(value) = value.downcast_ref::<T>()
+        {
+            return Ok(value.clone());
         }
+        let value: T = match self.replies.get(index) {
+            Some(Ok(bytes)) => decode(bytes)?,
+            Some(Err(message)) if message.starts_with(STALE) => return Err(Stop::Stale(message.clone())),
+            Some(Err(message)) => {
+                return Err(Stop::Fail(EngineError::Invalid(format!(
+                    "a shard failed: {message}"
+                ))));
+            }
+            None => return Err(Stop::Fail(EngineError::Invalid("a round lost a reply".into()))),
+        };
+        if let Some(cache) = &self.cache {
+            cache
+                .borrow_mut()
+                .insert((self.round, index), Rc::new(value.clone()));
+        }
+        Ok(value)
     }
 
     fn port(&self, index: usize) -> Option<&[u8]> {
-        self.0.get(index).and_then(|r| r.as_ref().ok()).map(Vec::as_slice)
+        self.replies
+            .get(index)
+            .and_then(|r| r.as_ref().ok())
+            .map(Vec::as_slice)
     }
 }
 
@@ -289,6 +442,9 @@ impl LookupHandle {
         let mut any = false;
         for &call in &self.calls {
             let answer: LookupResponse = replies.shard(call)?;
+            if answer.keys.len() != self.keys {
+                return malformed("a lookup answered another number of keys");
+            }
             any |= answer.any_candidate;
             for (slot, hits) in merged.iter_mut().zip(answer.keys) {
                 slot.holders.extend(hits.holders);
@@ -317,6 +473,9 @@ impl IncomingHandle {
         let mut merged = vec![Vec::new(); self.keys];
         for &call in &self.calls {
             let answer: IncomingResponse = replies.shard(call)?;
+            if answer.keys.len() != self.keys {
+                return malformed("an edge lookup answered another number of keys");
+            }
             for (slot, edges) in merged.iter_mut().zip(answer.keys) {
                 slot.extend(edges);
             }
@@ -479,12 +638,147 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 ..AuditPart::default()
             })
             .collect();
+        let heads = Heads {
+            manifests: corpora.iter().map(|c| c.snapshot.id.to_hex()).collect(),
+            overlays: vec![None; corpora.len()],
+            pinned: None,
+        };
+        let docs = corpora
+            .iter()
+            .map(|c| Docs {
+                snapshot: c.snapshot,
+                layout: c.layout,
+                overlay: None,
+            })
+            .collect();
         Self {
             corpora,
             cluster,
             audit,
             warnings: BTreeSet::new(),
+            docs: Rc::new(docs),
+            heads: Rc::new(heads),
+            round: 0,
+            views: corpora
+                .iter()
+                .map(|c| Views {
+                    view: c.view.clone(),
+                    embedder: c.embedder.clone(),
+                    reranker: c.reranker.clone(),
+                    fresh: View::default(),
+                })
+                .collect(),
         }
+    }
+
+    /// Names the pinned snapshot a resource call's pinned requests are for.
+    fn set_pinned(&mut self, manifest: String) {
+        let mut heads = (*self.heads).clone();
+        heads.pinned = Some(manifest);
+        self.heads = Rc::new(heads);
+    }
+
+    /// A new round.
+    fn batch(&self) -> Batch {
+        Batch {
+            calls: Vec::new(),
+            heads: Rc::clone(&self.heads),
+        }
+    }
+
+    /// Reads the memtables of the record corpora: a round to each memtable's shard,
+    /// whose answer every later request names.
+    fn load_overlays(&mut self) -> Flow<()> {
+        let mut batch = self.batch();
+        let mut calls = Vec::new();
+        for (c, corpus) in self.corpora.iter().enumerate() {
+            if let Some(shard) = corpus.memtable {
+                if shard >= corpus.layout.shards.len() {
+                    return Err(Stop::Fail(EngineError::Invalid(format!(
+                        "corpus {c} names memtable shard {shard} of {}",
+                        corpus.layout.shards.len()
+                    ))));
+                }
+                calls.push((
+                    c,
+                    shard,
+                    batch.push(Target::Shard { corpus: c, shard }, op::OVERLAY, &())?,
+                ));
+            }
+        }
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let replies = self.run(batch)?;
+        let mut heads = (*self.heads).clone();
+        let mut docs = (*self.docs).clone();
+        for (c, shard, call) in calls {
+            let answer: OverlayResponse = replies.shard(call)?;
+            let total = self.corpora[c].snapshot.ords.total();
+            let mut next = total;
+            for doc in &answer.docs {
+                if doc.ord != next {
+                    return malformed("a memtable's documents are out of order");
+                }
+                next = next
+                    .checked_add(doc.atoms)
+                    .ok_or(Stop::Fail(EngineError::Invalid(
+                        "a memtable overflows the ordinals".into(),
+                    )))?;
+            }
+            heads.overlays[c] = Some(OverlayRef {
+                version: answer.version.clone(),
+                excluded: answer.excluded.clone(),
+            });
+            self.judge_fresh(c, &answer.classes)?;
+            docs[c].overlay = Some(Overlay { shard, answer });
+        }
+        self.heads = Rc::new(heads);
+        self.docs = Rc::new(docs);
+        Ok(())
+    }
+
+    /// Judges the memtable classes of corpus `c` its snapshot does not list, for every
+    /// view of the corpus that knows its judge.
+    fn judge_fresh(&mut self, c: usize, classes: &[OverlayClass]) -> Flow<()> {
+        if classes.is_empty() {
+            return Ok(());
+        }
+        let manifest = &self.corpora[c].snapshot.manifest;
+        let mut chains = Vec::with_capacity(classes.len());
+        for class in classes {
+            let Ok(id) = kiwi_core::ClassId::from_hex(&class.class) else {
+                return malformed("a memtable class is not a class id");
+            };
+            if id != kiwi_core::ClassId::of_chain(&class.chain) {
+                return malformed("a memtable class does not match its chain");
+            }
+            if !manifest.classes.iter().any(|(known, _)| *known == id) {
+                chains.push((id, class.chain.clone()));
+            }
+        }
+        if chains.is_empty() {
+            return Ok(());
+        }
+        let governance = crate::Governance::parse(manifest.governance.clone()).map_err(Stop::Fail)?;
+        let views = &mut self.views[c];
+        views.view = views
+            .view
+            .with_classes(&governance, &chains)
+            .map_err(Stop::Fail)?;
+        if let Some(embedder) = &views.embedder {
+            views.embedder = Some(embedder.with_classes(&governance, &chains).map_err(Stop::Fail)?);
+        }
+        if let Some(reranker) = &views.reranker {
+            views.reranker = Some(reranker.with_classes(&governance, &chains).map_err(Stop::Fail)?);
+        }
+        views.fresh = View::new(chains.iter().map(|(id, _)| *id));
+        Ok(())
+    }
+
+    /// Corpus `c`'s views for this run.
+    fn views(&self, c: usize) -> &Views {
+        &self.views[c]
     }
 
     fn federated(&self) -> bool {
@@ -502,7 +796,14 @@ impl<'c, 'a> Ctx<'c, 'a> {
     /// Whether the caller can see anything of corpus `c`.
     fn visible(&self, c: usize) -> bool {
         let corpus = &self.corpora[c];
-        corpus.view.sees_any(&corpus.snapshot.manifest)
+        let view = &self.views[c].view;
+        view.sees_any(&corpus.snapshot.manifest)
+            || self.docs[c].overlay.as_ref().is_some_and(|o| {
+                o.answer
+                    .stats
+                    .iter()
+                    .any(|s| kiwi_core::ClassId::from_hex(&s.class).is_ok_and(|class| view.allows(&class)))
+            })
     }
 
     /// The corpus whose settings shape a federated answer: the first one the caller can
@@ -568,7 +869,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
     }
 
     fn view_hex(&self, c: usize) -> Vec<String> {
-        self.corpora[c].view.to_hex()
+        self.views[c].view.to_hex()
     }
 
     fn shards(&self, c: usize) -> usize {
@@ -578,7 +879,11 @@ impl<'c, 'a> Ctx<'c, 'a> {
     /// Runs a round.
     fn run(&mut self, batch: Batch) -> Flow<Replies> {
         if batch.is_empty() {
-            return Ok(Replies(Vec::new()));
+            return Ok(Replies {
+                replies: Vec::new(),
+                round: usize::MAX,
+                cache: None,
+            });
         }
         let expected = batch.calls.len();
         let replies = self.cluster.round(batch.calls)?;
@@ -588,7 +893,13 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 replies.len()
             ))));
         }
-        Ok(Replies(replies))
+        let round = self.round;
+        self.round += 1;
+        Ok(Replies {
+            replies,
+            round,
+            cache: self.cluster.cache(),
+        })
     }
 
     fn add_lookup(
@@ -596,6 +907,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
         batch: &mut Batch,
         c: usize,
         keys: Vec<String>,
+        kinds: Vec<u8>,
         filters: Option<&Filters>,
         probe: bool,
     ) -> Flow<LookupHandle> {
@@ -604,6 +916,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             view: self.view_hex(c),
             filters: filters.cloned(),
             keys,
+            kinds,
             stub: self.corpora[c].config.stub(),
             probe,
         };
@@ -635,13 +948,12 @@ impl<'c, 'a> Ctx<'c, 'a> {
     }
 
     fn add_atoms(&self, batch: &mut Batch, c: usize, ranges: &[(u32, u32)], want: Want) -> Flow<AtomsHandle> {
-        let corpus = &self.corpora[c];
         let mut by_shard: BTreeMap<usize, Vec<(u32, u32)>> = BTreeMap::new();
         for &(start, count) in ranges {
             if count == 0 {
                 continue;
             }
-            if let Some(shard) = corpus.layout.shard_of(corpus.snapshot, start) {
+            if let Some(shard) = self.docs[c].shard(start) {
                 by_shard.entry(shard).or_default().push((start, count));
             }
         }
@@ -661,7 +973,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
 
     /// Fetches atoms of one corpus in a round of its own.
     fn atoms(&mut self, c: usize, ranges: &[(u32, u32)], want: Want) -> Flow<Atoms> {
-        let mut batch = Batch::default();
+        let mut batch = self.batch();
         let handle = self.add_atoms(&mut batch, c, ranges, want)?;
         let replies = self.run(batch)?;
         handle.merge(&replies)
@@ -669,21 +981,15 @@ impl<'c, 'a> Ctx<'c, 'a> {
 
     /// The ordinal range of the document `ord` belongs to, as an atoms range.
     fn doc_range(&self, c: usize, ord: u32) -> Option<(u32, u32)> {
-        self.corpora[c]
-            .snapshot
-            .doc_range(ord)
-            .map(|(start, end)| (start, end - start))
+        self.docs[c].range(ord).map(|(start, end)| (start, end - start))
     }
 
     fn root_of(&self, c: usize, ord: u32) -> u32 {
-        self.corpora[c]
-            .snapshot
-            .doc_and_root(ord)
-            .map_or(ord, |(_, root)| root)
+        self.docs[c].range(ord).map_or(ord, |(start, _)| start)
     }
 
     fn path_of(&self, c: usize, ord: u32) -> &str {
-        self.corpora[c].snapshot.path_of(ord).unwrap_or_default()
+        self.docs[c].path(ord)
     }
 
     /// How each id resolves in its corpus. Ids are resolved in one round: `ns:id`
@@ -724,11 +1030,12 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 }
             }
         }
-        let mut batch = Batch::default();
+        let mut batch = self.batch();
         let mut handles = Vec::new();
         for (c, list) in keys {
             let list: Vec<String> = list.into_iter().collect();
-            let handle = self.add_lookup(&mut batch, c, list.clone(), None, false)?;
+            let kinds = vec![key_kind::IDS; list.len()];
+            let handle = self.add_lookup(&mut batch, c, list.clone(), kinds, None, false)?;
             handles.push((c, list, handle));
         }
         let replies = self.run(batch)?;

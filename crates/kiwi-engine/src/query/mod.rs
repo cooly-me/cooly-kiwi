@@ -26,8 +26,8 @@ pub mod shard;
 
 pub use config::{HiddenMode, QueryConfig};
 pub use coord::{
-    Answer, AuditPart, Call, Cluster, Corpus, Cursor, LocalCluster, Pinned, Reply, Step, Stop, Target, Tool,
-    run, step,
+    Answer, AuditPart, Call, Cluster, Corpus, Cursor, DecodeCache, LocalCluster, Pinned, Replay, Reply, Step,
+    Stop, Target, Tool, run, step,
 };
-pub use layout::{Layout, Ords, Snapshot, View, embedder_view, view_of};
+pub use layout::{Judge, Layout, Ords, Snapshot, View, embedder_view, view_of};
 pub use shard::ShardEngine;

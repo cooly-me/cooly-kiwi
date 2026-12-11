@@ -83,10 +83,36 @@ pub(crate) fn trace(ctx: &mut Ctx<'_, '_>, req: &TraceRequest) -> Flow<Answer> {
             };
             plan.push(LevelNode { ord, hops, sources });
         }
-        // Round 2: where the level's edges lead, and the edges into it.
+        // Which nodes will expand: the walk's node cap counts the code nodes earlier
+        // nodes of the level add, which round 1 already holds.
+        let mut expands = Vec::with_capacity(plan.len());
+        let mut count = nodes.len();
+        let mut codes_seen = code_nodes.clone();
+        for node in &plan {
+            if atoms.fields(node.ord).is_none() {
+                expands.push(false);
+                continue;
+            }
+            count += 1;
+            let expand = node.hops < depth && count < MAX_TRACE_NODES;
+            expands.push(expand);
+            if expand && out {
+                for fields in node.sources.iter().filter_map(|s| atoms.fields(*s)) {
+                    for edge in fields.edges.iter().flatten() {
+                        if wants(edge.kind)
+                            && edge.kind == EdgeKind::Code.as_u8()
+                            && codes_seen.insert(format!("code:{}", edge.target))
+                        {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Round 2, for the nodes that expand: where their edges lead, and the edges in.
         let mut out_keys: BTreeSet<String> = BTreeSet::new();
         let mut in_keys: Vec<(u32, Vec<(String, u8)>)> = Vec::new();
-        for node in &plan {
+        for (node, _) in plan.iter().zip(&expands).filter(|(_, e)| **e) {
             for &source in &node.sources {
                 let Some(fields) = atoms.fields(source) else {
                     continue;
@@ -115,8 +141,9 @@ pub(crate) fn trace(ctx: &mut Ctx<'_, '_>, req: &TraceRequest) -> Flow<Answer> {
             .iter()
             .flat_map(|(_, keys)| keys.iter().map(|(k, _)| k.clone()))
             .collect();
-        let mut batch = Batch::default();
-        let lookups = ctx.add_lookup(&mut batch, c, out_keys.clone(), None, false)?;
+        let mut batch = ctx.batch();
+        let kinds = vec![key_kind::IDS; out_keys.len()];
+        let lookups = ctx.add_lookup(&mut batch, c, out_keys.clone(), kinds, None, false)?;
         let incoming = ctx.add_incoming(&mut batch, c, all_in, None)?;
         let replies = ctx.run(batch)?;
         let (targets, _) = lookups.merge(&replies)?;

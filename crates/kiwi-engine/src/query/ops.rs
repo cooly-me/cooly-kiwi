@@ -12,6 +12,12 @@
 //! | `map` | the visible tree of a scope to a depth, with node costs and counts |
 //! | `literal` | the lines holding a string, from a cursor, up to a page's budget |
 //! | `paragraphs` | whether visible or hidden atoms hold each paragraph hash |
+//! | `overlay` | the shard's memtable: its version, the snapshot documents it replaces, its documents and statistics |
+//!
+//! Every request travels in an [`Envelope`] naming the snapshot it is for (and the
+//! memtable version the run saw): a shard serving another snapshot, or whose memtable
+//! changed, refuses it with an error starting with [`STALE`], so a run never mixes
+//! snapshots; the server runs the call again.
 
 use std::collections::BTreeMap;
 
@@ -19,6 +25,33 @@ use kiwi_core::model::{Meta, Tokens};
 use serde::{Deserialize, Serialize};
 
 use super::api::Filters;
+
+/// The start of a shard's refusal of a request for another snapshot or memtable.
+pub const STALE: &str = "stale_manifest";
+
+/// The memtable state a run saw, and the snapshot documents it replaces.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverlayRef {
+    /// The memtable's version, from `overlay`.
+    pub version: String,
+    /// The snapshot's documents (manifest indexes) the memtable replaces or deletes.
+    pub excluded: Vec<u32>,
+}
+
+/// A request as it travels: the snapshot it is for, the memtable state, the operation's
+/// own request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Envelope<T> {
+    /// The manifest's content id, hex.
+    pub manifest: String,
+    /// The memtable state, for a corpus with one.
+    #[serde(default)]
+    pub overlay: Option<OverlayRef>,
+    /// The operation's request.
+    pub request: T,
+}
 
 /// A shard operation's name.
 pub mod op {
@@ -38,6 +71,56 @@ pub mod op {
     pub const LITERAL: &str = "literal";
     /// See [`super::ParagraphsRequest`].
     pub const PARAGRAPHS: &str = "paragraphs";
+    /// See [`super::OverlayResponse`].
+    pub const OVERLAY: &str = "overlay";
+}
+
+/// A memtable document as the overlay lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayDoc {
+    /// Its path.
+    pub path: String,
+    /// The ordinal of its root (after every snapshot atom).
+    pub ord: u32,
+    /// Its atoms.
+    pub atoms: u32,
+}
+
+/// One class's live statistics among memtable documents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayStats {
+    /// The class, hex.
+    pub class: String,
+    /// Live atoms.
+    pub live: u64,
+    /// Total field lengths.
+    pub lengths: [u64; 4],
+}
+
+/// The answer to `overlay`: the memtable a run will read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayResponse {
+    /// Its version.
+    pub version: String,
+    /// The snapshot documents (manifest indexes) it replaces or deletes.
+    pub excluded: Vec<u32>,
+    /// Its documents, by path (their ordinals follow every snapshot atom).
+    pub docs: Vec<OverlayDoc>,
+    /// Its live statistics per class.
+    pub stats: Vec<OverlayStats>,
+    /// The classes of its records the snapshot does not list, with their chains, for
+    /// views to judge.
+    #[serde(default)]
+    pub classes: Vec<OverlayClass>,
+}
+
+/// A memtable class the snapshot does not list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayClass {
+    /// The class, hex.
+    pub class: String,
+    /// Its access chain.
+    pub chain: Vec<kiwi_core::model::AccessDecl>,
 }
 
 /// Exact-key lookups.
@@ -51,6 +134,10 @@ pub struct LookupRequest {
     pub filters: Option<Filters>,
     /// Folded keys.
     pub keys: Vec<String>,
+    /// Per key, the kinds wanted (`key_kind` bits): holders with none of them are
+    /// skipped unread. Absent, every kind.
+    #[serde(default)]
+    pub kinds: Vec<u8>,
     /// Whether the owner of a hidden atom an id names is wanted (hidden stubs).
     #[serde(default)]
     pub stub: bool,
@@ -361,7 +448,8 @@ pub enum MapScope {
     Atom(u32),
 }
 
-/// A map of a scope.
+/// One step of a map: a chunk of the scope's nodes at one depth, in breadth-first
+/// order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MapOpRequest {
@@ -371,6 +459,21 @@ pub struct MapOpRequest {
     pub scope: MapScope,
     /// The depth below the scope's roots.
     pub depth: u8,
+    /// The level asked for: 0 for the scope's roots.
+    pub level: u8,
+    /// For a level below 0: the ordinals of the included nodes of the level above, in
+    /// breadth-first order.
+    #[serde(default)]
+    pub parents: Vec<u32>,
+    /// Continue after this `(parent index, ordinal)`.
+    #[serde(default)]
+    pub after: Option<(u32, u32)>,
+    /// The most nodes answered.
+    pub limit: u32,
+    /// Whether to count the scope (its visible atoms at every depth, the hidden children
+    /// of its nodes above the depth).
+    #[serde(default)]
+    pub count: bool,
 }
 
 /// A node of a map, before the budget.
@@ -380,6 +483,8 @@ pub struct MapCandidate {
     pub ord: u32,
     /// Its parent's ordinal; `None` for a root of the scope.
     pub parent: Option<u32>,
+    /// The index of its parent among the request's `parents` (0 at level 0).
+    pub at: u32,
     /// Its depth below the scope's roots.
     pub rel: u8,
     /// Tokens of listing it.
@@ -391,15 +496,17 @@ pub struct MapCandidate {
 /// The answer to a [`MapOpRequest`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MapOpResponse {
-    /// Visible atoms of the scope, at every depth.
+    /// With `count`: visible atoms of the scope, at every depth.
     pub total: u32,
-    /// Hidden children of the nodes above the depth.
+    /// With `count`: hidden children of the nodes above the depth.
     pub hidden: u32,
-    /// The nodes above the depth, by ordinal.
+    /// The chunk, in `(parent index, ordinal)` order.
     pub nodes: Vec<MapCandidate>,
+    /// Where the next chunk starts, when there is one.
+    pub more: Option<(u32, u32)>,
 }
 
-/// A page of a literal search.
+/// A step of a literal search: this shard's next matches.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiteralOpRequest {
@@ -414,10 +521,12 @@ pub struct LiteralOpRequest {
     pub ignore_case: bool,
     /// Start after this line (1-based) of this ordinal; `(ord, 0)` starts at `ord`.
     pub from: Option<(u32, u32)>,
-    /// The page's budget.
+    /// The page's budget: the shard stops once its matches cost more.
     pub budget: u32,
     /// Tokens added to each id (a namespace).
     pub extra_id: u32,
+    /// The most atoms whose text this step reads.
+    pub scan: u32,
 }
 
 /// A matching line.
@@ -435,12 +544,16 @@ pub struct LiteralHit {
     pub cost: u32,
 }
 
-/// The answer to a [`LiteralOpRequest`]: this shard's matches in order until their
-/// cost passes the budget (that match included), or all of them.
+/// The answer to a [`LiteralOpRequest`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LiteralOpResponse {
-    /// The matches.
+    /// The matches, in order.
     pub matches: Vec<LiteralHit>,
+    /// The visible atoms whose text this step read, `(ordinal, id)` in order.
+    pub scanned: Vec<(u32, String)>,
+    /// Where this shard stopped, `(ordinal, line)` read through; `None` once it read to
+    /// its end.
+    pub frontier: Option<(u32, u32)>,
 }
 
 /// Paragraph hashes to check.

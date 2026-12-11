@@ -169,13 +169,47 @@ fn query_terms(analyzer: &mut Analyzer, text: &str, config: &QueryConfig) -> Vec
 }
 
 /// The live statistics of a view summed over every segment, from the manifest.
-fn view_stats(corpus: &Corpus<'_>) -> GlobalStats {
+/// The live statistics of a view summed over every segment, from the manifest: less the
+/// documents a memtable replaces, plus the memtable's own.
+fn view_stats(corpus: &Corpus<'_>, view: &View, docs: &Docs<'_>) -> GlobalStats {
     let mut stats = GlobalStats::default();
+    let mut add = |live: u64, lengths: [u64; 4], sign: bool| {
+        if sign {
+            stats.atoms += live;
+        } else {
+            stats.atoms = stats.atoms.saturating_sub(live);
+        }
+        for (total, length) in stats.lengths.iter_mut().zip(lengths) {
+            *total = if sign {
+                *total + length
+            } else {
+                total.saturating_sub(length)
+            };
+        }
+    };
     for ((_, class), class_stats) in &corpus.snapshot.manifest.stats {
-        if corpus.view.allows(class) {
-            stats.atoms += class_stats.live;
-            for (total, length) in stats.lengths.iter_mut().zip(class_stats.lengths) {
-                *total += length;
+        if view.allows(class) {
+            add(class_stats.live, class_stats.lengths, true);
+        }
+    }
+    if let Some(overlay) = &docs.overlay {
+        for &doc in &overlay.answer.excluded {
+            for (class, class_stats) in corpus
+                .snapshot
+                .manifest
+                .docs
+                .get(doc as usize)
+                .map(|d| d.stats.as_slice())
+                .unwrap_or_default()
+            {
+                if view.allows(class) {
+                    add(class_stats.live, class_stats.lengths, false);
+                }
+            }
+        }
+        for s in &overlay.answer.stats {
+            if kiwi_core::ClassId::from_hex(&s.class).is_ok_and(|class| view.allows(&class)) {
+                add(s.live, s.lengths, true);
             }
         }
     }
@@ -204,20 +238,25 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
     // Round 1: exact keys.
     let mut ranks: Vec<Rank> = Vec::new();
     let mut keys_of: Vec<Vec<String>> = Vec::new();
-    let mut batch = Batch::default();
+    let mut batch = ctx.batch();
     let mut lookups = Vec::new();
     for &c in &corpora {
-        let mut keys: BTreeSet<String> = BTreeSet::new();
+        // A whole query matches any kind of key; a window, an id or a term, and from two
+        // words on a title: the shards skip the other holders unread.
+        let mut keys: BTreeMap<String, u8> = BTreeMap::new();
         for query in &req.queries {
             let folded = text::key(query);
             if folded.is_empty() {
                 continue;
             }
-            keys.insert(folded.clone());
-            keys.extend(windows(&folded).into_iter().map(|(_, key, _)| key));
+            *keys.entry(folded.clone()).or_insert(0) |= u8::MAX;
+            for (n, key, _) in windows(&folded) {
+                let kinds = key_kind::IDS | key_kind::TERM | if n >= 2 { key_kind::TITLE } else { 0 };
+                *keys.entry(key).or_insert(0) |= kinds;
+            }
         }
-        let keys: Vec<String> = keys.into_iter().collect();
-        lookups.push(ctx.add_lookup(&mut batch, c, keys.clone(), filters, true)?);
+        let (keys, kinds): (Vec<String>, Vec<u8>) = keys.into_iter().unzip();
+        lookups.push(ctx.add_lookup(&mut batch, c, keys.clone(), kinds, filters, true)?);
         keys_of.push(keys);
     }
     let replies = ctx.run(batch)?;
@@ -228,11 +267,14 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
     }
 
     // The embedder: one call per corpus whose retrievers run, for its original queries.
-    let mut batch = Batch::default();
+    let mut batch = ctx.batch();
     let mut embeds = Vec::new();
     for (i, rank) in ranks.iter().enumerate() {
         let corpus = ctx.corpus(rank.c);
-        if rank.retrievers && corpus.embedder.is_some() && corpus.snapshot.manifest.embedder.is_some() {
+        if rank.retrievers
+            && ctx.views(rank.c).embedder.is_some()
+            && corpus.snapshot.manifest.embedder.is_some()
+        {
             let texts = &rank.lexical[..rank.originals];
             if !texts.is_empty() {
                 let call = batch.push(
@@ -267,7 +309,7 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
 
     // Round 2: phase 1 and the exact matches' documents.
     let mut analyzer = Analyzer::new();
-    let mut batch = Batch::default();
+    let mut batch = ctx.batch();
     struct Phase1 {
         terms: Vec<String>,
         lexical: Vec<LexicalQuery>,
@@ -302,11 +344,16 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
             }
         }
         let terms: Vec<String> = terms.into_iter().collect();
-        let vector_classes: Vec<String> = match (&corpus.embedder, &corpus.snapshot.manifest.embedder) {
-            (Some(embedder), Some(state)) => corpus
+        let views = ctx.views(c);
+        let vector_classes: Vec<String> = match (&views.embedder, &corpus.snapshot.manifest.embedder) {
+            // The snapshot's vectors exist in the classes its embedder state allows; a
+            // memtable's, in the fresh classes the embedder's policy allows.
+            (Some(embedder), Some(state)) => views
                 .view
                 .intersect(embedder)
-                .intersect(&View::new(state.allowed.iter().copied()))
+                .intersect(&View::new(
+                    state.allowed.iter().copied().chain(views.fresh.classes()),
+                ))
                 .to_hex(),
             _ => Vec::new(),
         };
@@ -361,36 +408,38 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
         incoming: Option<IncomingHandle>,
         seeds: Atoms,
     }
-    let mut batch = Batch::default();
+    let mut batch = ctx.batch();
     let mut phase2: Vec<Phase2> = Vec::new();
     for (rank, p1) in ranks.iter_mut().zip(phase1) {
         let c = rank.c;
-        let mut stats = view_stats(ctx.corpus(c));
-        let mut dense: Vec<Vec<(u32, u32)>> = Vec::new();
+        let mut stats = view_stats(ctx.corpus(c), &ctx.views(c).view, &ctx.docs[c]);
+        let queries = rank.vectors.as_ref().map_or(0, Vec::len);
+        let mut dense: Vec<Vec<(u32, u32)>> = vec![Vec::new(); queries];
         let mut capped = false;
         for &call in &p1.stats {
             let answer: StatsResponse = replies.shard(call)?;
+            if answer.df.len() != p1.terms.len() || (!answer.dense_capped && answer.dense.len() != queries) {
+                return Err(Stop::Fail(EngineError::Invalid(
+                    "a shard answer: phase 1 answered another number of terms or vectors".into(),
+                )));
+            }
             for (term, df) in p1.terms.iter().zip(answer.df) {
                 let slot = stats.df.entry(term.clone()).or_insert([0; 4]);
                 for (a, b) in slot.iter_mut().zip(df) {
                     *a += b;
                 }
             }
+            // A shard over the scan cap gives no candidates; the others still do.
             capped |= answer.dense_capped;
-            if dense.is_empty() {
-                dense = vec![Vec::new(); answer.dense.len()];
-            }
             for (slot, list) in dense.iter_mut().zip(answer.dense) {
                 slot.extend(list);
             }
         }
         if capped {
             rank.degraded.insert(VEC_TIER.to_owned());
-            dense.clear();
         }
         // The global dense candidates of each query, rescored by the shards holding them.
-        let layout = ctx.corpus(c).layout;
-        let snapshot = ctx.corpus(c).snapshot;
+        let docs = Rc::clone(&ctx.docs);
         let mut rescores: Vec<Vec<DenseRescore>> = vec![Vec::new(); ctx.shards(c)];
         let mut dense_index = Vec::new();
         if let Some(vectors) = &rank.vectors {
@@ -403,7 +452,7 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
                         ords: list
                             .iter()
                             .map(|(_, ord)| *ord)
-                            .filter(|ord| layout.shard_of(snapshot, *ord) == Some(shard))
+                            .filter(|ord| docs[c].shard(*ord) == Some(shard))
                             .collect(),
                     });
                 }
@@ -456,7 +505,14 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
                 .flat_map(|(_, keys): &(u32, Vec<(String, u8)>)| keys.iter().map(|(k, _)| k.clone()))
                 .collect();
             (
-                Some(ctx.add_lookup(&mut batch, c, out_keys.clone(), filters, false)?),
+                Some(ctx.add_lookup(
+                    &mut batch,
+                    c,
+                    out_keys.clone(),
+                    vec![key_kind::IDS; out_keys.len()],
+                    filters,
+                    false,
+                )?),
                 Some(ctx.add_incoming(&mut batch, c, all_in, filters)?),
             )
         };
@@ -608,7 +664,7 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
             slot.insert(item.ord);
         }
     }
-    let mut batch = Batch::default();
+    let mut batch = ctx.batch();
     let mut handles = Vec::new();
     for (c, ords) in &wanted {
         let ranges: Vec<(u32, u32)> = ords.iter().map(|&o| (o, 1)).collect();
@@ -683,9 +739,10 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
         });
         ctx.audit_sections(c, [fields.id.clone()]);
     }
+    let rerank_failed = degraded.contains(RERANK_TIER);
     for rank in &ranks {
         ctx.audit[rank.c].blocked += rank.blocked;
-        ctx.audit[rank.c].degraded |= !degraded.is_empty();
+        ctx.audit[rank.c].degraded |= !rank.degraded.is_empty() || rerank_failed;
     }
     let redacted = if ctx.federated() {
         ranks
@@ -886,7 +943,7 @@ fn successors(ctx: &mut Ctx<'_, '_>, ranks: &[Rank]) -> Flow<Vec<BTreeMap<u32, u
         return Ok(out);
     }
     // Their roots and their own anchors.
-    let mut batch = Batch::default();
+    let mut batch = ctx.batch();
     let mut handles = Vec::new();
     for (rank, ords) in ranks.iter().zip(&deprecated) {
         let mut ranges: BTreeSet<(u32, u32)> = ords.iter().map(|&o| (o, 1)).collect();
@@ -909,7 +966,7 @@ fn successors(ctx: &mut Ctx<'_, '_>, ranks: &[Rank]) -> Flow<Vec<BTreeMap<u32, u
         atoms.push(handle.merge(&replies)?);
     }
     // The edges into those roots.
-    let mut batch = Batch::default();
+    let mut batch = ctx.batch();
     let mut incoming = Vec::new();
     for ((rank, ords), atoms) in ranks.iter().zip(&deprecated).zip(&atoms) {
         let roots: BTreeSet<u32> = ords.iter().map(|&o| ctx.root_of(rank.c, o)).collect();
@@ -960,7 +1017,7 @@ fn successors(ctx: &mut Ctx<'_, '_>, ranks: &[Rank]) -> Flow<Vec<BTreeMap<u32, u
         }
     }
     // The same section of the successor, for sections.
-    let mut batch = Batch::default();
+    let mut batch = ctx.batch();
     let mut handles = Vec::new();
     for (i, (rank, ords)) in ranks.iter().zip(&deprecated).enumerate() {
         let mut ranges = BTreeSet::new();
@@ -1095,7 +1152,7 @@ fn rerank(
     for (c, item) in &merged[..head] {
         wanted.entry(*c).or_default().push((item.ord, 1));
     }
-    let mut batch = Batch::default();
+    let mut batch = ctx.batch();
     let mut handles = Vec::new();
     for (c, ranges) in &wanted {
         handles.push((
@@ -1122,7 +1179,7 @@ fn rerank(
         let Some(fields) = atoms[*c].fields(item.ord) else {
             continue;
         };
-        let allowed = ctx.corpus(*c).reranker.as_ref().is_some_and(|view| {
+        let allowed = ctx.views(*c).reranker.as_ref().is_some_and(|view| {
             kiwi_core::ClassId::from_hex(&fields.class).is_ok_and(|class| view.allows(&class))
         });
         if allowed {
@@ -1133,7 +1190,7 @@ fn rerank(
     if slots.len() < 2 {
         return Ok(None);
     }
-    let mut batch = Batch::default();
+    let mut batch = ctx.batch();
     let call = batch.push(
         Target::Rerank,
         "rerank",
