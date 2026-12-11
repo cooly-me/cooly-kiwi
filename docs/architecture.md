@@ -87,7 +87,8 @@ crates/
   kiwi-cli       the native authoring CLI
 host/                      pnpm workspace
   packages/ports           port interfaces and their conformance suites
-  packages/server          the platform-neutral server
+  packages/engine          the KiwiEngine interface the server calls, and its deterministic fake
+  packages/server          the platform-neutral server, and the suite every adapter runs it with
   packages/adapter-cloudflare   Worker entry, ShardDO, CorpusDO, Workflow, Queue consumers
   packages/adapter-node    Node entry: HTTP and stdio
   packages/cli             npx kiwi
@@ -138,7 +139,9 @@ the network once its shard is warm.
 ## Snapshots: manifest and segments
 
 A snapshot is a **manifest** plus immutable **segments**, all content-addressed in the blob
-store.
+store, under `manifests/<id>` and `segments/<id>` (`BLOB_LAYOUT` in the server, which also
+keeps each manifest's governance files beside it, so a request never reads a manifest to
+learn who may call).
 
 - **Segments** hold a group of whole documents, sorted by path: the document and atom
   tables (L0, L1, token counts, chain hash), L2 bodies compressed per block
@@ -280,7 +283,7 @@ complete when it passes every suite.
 | --- | --- | --- | --- |
 | `BlobStore` | immutable content-addressed objects; range reads; conditional put; list by prefix; delete for GC | R2 | filesystem or S3 |
 | `ShardHost` | addressable single-threaded shard actors per `(corpus, shard)`: query phases, hydrate, memtable ingest, audit batch append | Durable Object `ShardDO` (SQLite) | in-process actors, one SQLite file per shard |
-| `CorpusCoordinator` | write lease, pointer CAS with lineage, commit → manifest, lint state, feedback, token hashes, deny-list, audit anchors | Durable Object `CorpusDO` | SQLite |
+| `CorpusCoordinator` | write lease, pointer CAS with lineage, commit → manifest, lint state, feedback, token hashes, deny-list, single-use claims (replay guards), audit anchors | Durable Object `CorpusDO` | SQLite |
 | `JobRunner` | durable, idempotent jobs by id with retried steps; step outputs are hashes and keys | Workflows | SQLite job table and a worker loop |
 | `EventBus` | at-least-once topics with one consumer per destination | Queues | SQLite outbox |
 | `Scheduler` | periodic ticks | cron triggers | intervals |
@@ -374,7 +377,22 @@ Cloudflare-specific notes:
   Durable Objects switch to new code lazily (up to five minutes), so the RPC between the
   Worker and its objects, and the segment format, read version N−1.
 - **Internal calls go through bindings**: CIMD needs `global_fetch_strictly_public`, which
-  applies to the whole Worker.
+  applies to the whole Worker. On Node the same holds by construction: the entry makes the
+  process's `fetch` strictly public (resolved addresses checked, IP literals refused) and
+  lets through only the hosts the operator names (`KIWI_INTERNAL_HOSTS`, the S3 endpoint,
+  the OTLP collector), which also enables CIMD in the OAuth library. The OpenTelemetry
+  exporters do not use `fetch`, so an OTLP destination named in governance is checked first
+  (every address its host resolves to must be public) and its exporters connect through
+  HTTP agents whose DNS lookup applies the same check on every connection.
+- **The Worker entry** (`src/worker.ts`) is handlers (`handleFetch`, `handleQueue`,
+  `handleScheduled`) and base classes (`KiwiShardDO`, `KiwiJobsWorkflow`) over the
+  deployment's components; the deployment's module, `src/main.ts`, binds the engine and
+  subclasses them with two-argument constructors, so it holds no module state. Everything is
+  built per invocation from the bindings.
+- **Telemetry destinations are queue consumers**: they come from the served governance, so
+  each invocation builds its event bus from it; a fan-out reaches the destinations configured
+  when it is consumed. On Node the outbox's consumers are replaced when the governance
+  changes, and deliveries to a removed destination are dropped.
 - **Workers AI** is an account-wide quota: queries and backfills take separate lanes, and a
   backfill is throttled first.
 - **Jurisdiction** (`eu`, `us`, `fedramp`) applies to R2 and Durable Object storage only;
@@ -393,27 +411,54 @@ Two kinds of principal, three credentials, one access token on the wire.
 
 - **OAuth** is `@cloudflare/workers-oauth-provider` on both platforms (its storage behind
   `OAuthKV`): OAuth 2.1, PKCE, CIMD, RFC 8707 audience binding, RFC 9728 metadata, rotating
-  refresh tokens with an idle TTL, revocation. Consent is approved automatically and goes
-  straight to sign-in; there is no web page beyond OAuth redirects.
+  refresh tokens with an idle TTL, revocation. There is no web page beyond OAuth redirects,
+  so no consent is ever asked: `/authorize` goes straight to sign-in, and only for a client
+  listed in `principals.yaml`. That list is the consent, given in review: a client nobody
+  listed (an unknown CIMD URL, an id nobody registered) is refused at `/authorize` before
+  anything is fetched or anyone is sent upstream, and there is no dynamic client
+  registration (MCP 2026-07-28 deprecates it). Otherwise anyone could register a client with
+  their own redirect, send a person the authorize link, and receive a code the forge's
+  remembered approval signs at once: the confused deputy the MCP security guidance warns of.
 - **Sign-in**: GitHub by default, through the Kiwi GitHub App via Kiwi Connect (principals
-  matched by GitHub's numeric user id); Google or any OIDC provider optionally, configured in
-  `kiwi.toml` (matched by verified email). A principal must have `sso: true`; an unknown one
-  is refused; a refresh re-checks the upstream account.
-- **Clients** are identified by CIMD URL or pre-registered id in `principals.yaml`. CIMD
-  names software, not an installation, so a CIMD-based client grant can only narrow a
-  person's access. Dynamically registered clients fall into an explicit `dynamic` grant;
-  `client_name` is never an identity.
+  matched by GitHub's numeric user id, or a verified email); Google or any OIDC provider
+  optionally, configured in `kiwi.toml` (matched by verified email). With no page to choose
+  on, a deployment signs in through one provider, `[signin] provider`. The OAuth library's
+  browser-bound transaction handle is the upstream `state` and its PKCE verifier stays in the
+  transaction. A principal must have `sso: true`; an unknown one is refused. A refresh
+  re-checks the person and the client against the current governance and the deny-list;
+  the upstream account itself is checked again at the next sign-in, since Connect never
+  hands the deployment a GitHub token: a grant idles out after seven days and ends after
+  thirty. A person or client gone from governance ends the grant (`invalid_grant`); a deny,
+  which is temporary, refuses the refresh (`access_denied`) and keeps the grant; with no
+  served snapshot the refresh waits (`temporarily_unavailable`). A GitHub identity matches
+  by e-mail only an entry without a `github` id, so a second GitHub account holding a known
+  person's address is not that person.
+- **Clients** are identified by CIMD URL or pre-registered id in `principals.yaml`, the
+  only clients that authorize. CIMD names software, not an installation, so a client grant
+  can only narrow a person's access, and `kiwi:admin` reaches a client only when its entry
+  says `admin: true` (never by default, CIMD or not). `client_name` is never an identity.
+  The authorization server mints every client id, so a pre-registered client is one an
+  admin registers (`kiwi_admin register_client`) and then lists. `default_client` is the
+  grant of a credential that names no listed client (a local stdio session, an agent token
+  issued without a client).
 - **Kiwi tokens** (`kiwi_<id>_<secret>`): shown once, stored hashed in the corpus
   coordinator, scoped (`kiwi:read`, `kiwi:propose`, `kiwi:ingest:<corpus>`,
   `kiwi:label:<l>`, `kiwi:admin`), expiring (required; personal tokens at most 90 days),
   owned, last use recorded, revocable at once. Issued through MCP (`kiwi_token` for a
   person's own, `kiwi_admin` for agents) or `npx kiwi token`. Accepted on `/mcp` and the
-  ingest API through `resolveExternalToken`. Tokens from any other issuer are never
-  accepted.
+  ingest API through `resolveExternalToken` (the ingest API takes Kiwi tokens only). A token
+  never holds more than the credential that issued it: its scopes are within the issuer's,
+  it keeps the issuing credential's client (`kiwi:client:<stamp>`, a hash of the listed
+  client's id, so the client's grant still narrows it), and it never outlives the issuer
+  (the issuing token, or the OAuth grant's thirty-day policy). A credential that names no
+  listed client issues no personal token; an agent token names its client only when the
+  admin gives one, and never carries `kiwi:admin`. A token whose client is no longer listed
+  is refused. Tokens from any other issuer are never accepted.
 - **Every request** resolves the principal again against the current manifest; the audit
   records the principal, the client (actor) and the credential id. `scopes_supported` lists
   the corpus's real labels. `kiwi_admin revoke` takes effect at once through a deny-list
-  checked on every request.
+  checked on every request and every refresh: a principal, a client, a Kiwi token, or one
+  OAuth grant (`credential:<grant id>`).
 - **Later, when asked for**: workload identity federation (GitHub Actions OIDC), client
   credentials with `private_key_jwt`, SAML, SCIM, ID-JAG.
 
@@ -482,7 +527,11 @@ Three streams, three open standards, never mixed:
 | Audit and product events | **CloudEvents 1.0**, signed per **Standard Webhooks** (`webhook-id`, `webhook-timestamp`, `webhook-signature`) | webhooks in batches, at least once, retried with backoff, idempotent by record hash, dead letters in the blob store, replay from a `seq`; R2/filesystem NDJSON archive on by default; OTLP logs for SIEMs. Audit is never sampled. |
 
 - **Audit records**: principal, client, credential, tool, returned sections, snapshot,
-  `call`, chain hash. Shards append hash-chained batches; the corpus coordinator anchors
+  `call`, chain hash. The server appends one record per call to its corpus's audit shard
+  (shard 0) and anchors the batch before answering; product events are records of the same
+  chain. A batch's `seq` is what a replay starts from: anchored batches are archived as
+  NDJSON (`telemetry/<corpus>/<shard>/<seq>.ndjson`), published as CloudEvents whose `id` is
+  the record's SHA-256 (with `kiwiseq` and `kiwicorpus`), then trimmed from the shard. Shards append hash-chained batches; the corpus coordinator anchors
   their Merkle roots. `note` never leaves the coordinator (`note_mac` outside);
   queries are recorded only with `record_requests`.
 - **Product events**: `kiwi.build.published`, `kiwi.build.failed`, `kiwi.proposal.opened`,
@@ -491,23 +540,31 @@ Three streams, three open standards, never mixed:
 - **Turning it on remotely**: destinations live in `kiwi.toml` (reviewed, applied with the
   next snapshot, no redeploy); their secrets are platform secrets set with `npx kiwi secret
   set`. `kiwi_admin telemetry pause|resume <destination>` is an audited kill switch that
-  expires after 24 hours. Each destination is delivered independently. No telemetry ever
+  expires after 24 hours. Paused means "later": the destination's events stay on the bus,
+  retried with backoff (`TELEMETRY_DELIVERY`: twelve attempts over about 27 hours, so they
+  outlast a full pause) and delivered after the resume, or dead-lettered once the attempts
+  run out; `kiwi_admin telemetry replay` sends the archive again from a `seq`. Each destination is delivered independently. No telemetry ever
   goes to the Kiwi project.
 
 ## Configuration
 
 - **Governance as code** in the knowledge repository's `.kiwi/`: `kiwi.toml` (`[corpus]`
   and `[atoms]`, read by the engine; `[retrieval]`, `[signin]`, `[telemetry]` and
-  `[records]`, read by the server; any other key is an error),
-  `principals.yaml` (`principals`: people with `sso` and GitHub ids or emails, agents
-  with `kind: agent` and an `owner`, each with its groups; `clients` with their label
-  grants; `default_client` and `dynamic` grants; `admins`), `policy.cedar` with
+  `[records]`, read by the server; any other key is an error; a secret it names starts with
+  `KIWI_USER_`, a prefix no platform or adapter secret uses, so governance can never point
+  at the deployment's own keys), `principals.yaml` (`principals`: people with `sso` and
+  GitHub ids or emails, agents with `kind: agent` and an `owner`, each with its groups;
+  `clients`, the only clients that may sign in, with their label grants and `admin: true`
+  for a client that may carry `kiwi:admin`; the `default_client` grant of a credential that
+  names no client; `admins`), `policy.cedar` with
   `policy.tests.yaml`, `KIWIOWNERS`. The policy must validate against the Kiwi Cedar
   schema (principals `Kiwi::User` with `groups` and `kind` in `Kiwi::Group`s, resources
   `Kiwi::Content` with `label` and `groups`, actions `read`, `propose`, `merge`, a context
   with `client` and `channel`); one that names anything else is refused, so a condition
   on an attribute that does not exist can never fail open.
-- **Deployment configuration**: hostname, jurisdiction, platform secrets. On Cloudflare
+- **Deployment configuration**: hostname (`KIWI_ORIGIN`), the corpus (`KIWI_CORPUS_NAME`;
+  `KIWI_CORPUS` is the coordinator's binding), the forge (`KIWI_FORGE`, `KIWI_CONNECT_URL`,
+  `KIWI_INSTALLATION_ID`, or an own App's ids), jurisdiction, platform secrets. On Cloudflare
   this is the Worker's configuration; on Node, environment variables.
 
 ## What 0.3 removes

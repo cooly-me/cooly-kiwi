@@ -323,14 +323,10 @@ permit (principal, action == Kiwi::Action::"read", resource) when { context.clie
                 .unwrap(),
             "session scope"
         );
-        // A client the directory does not list, a credential that names no client, and
-        // a dynamically registered client read nothing: their default grants are empty.
+        // A client the directory does not list and a credential that names no client
+        // read nothing: their default grant is empty.
         let public = [AccessDecl::new("public", Vec::new())];
-        for client in [
-            "unlisted-client",
-            crate::directory::UNIDENTIFIED_CLIENT,
-            crate::directory::DYNAMIC_CLIENT,
-        ] {
+        for client in ["unlisted-client", crate::directory::UNIDENTIFIED_CLIENT] {
             let stranger = Identity::new("alice", client, "http");
             assert!(!gate.allows_chain(&stranger, &public).unwrap(), "{client}");
             assert!(

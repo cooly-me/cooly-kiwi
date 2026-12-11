@@ -71,6 +71,37 @@ export class ManualQueue implements QueueProducer {
     }
   }
 
+  /**
+   * Delivers every pending message once: what is retried stays pending for a later round,
+   * as a delay would keep it.
+   */
+  async step(
+    handler: (batch: Pick<MessageBatch<KiwiQueueMessage>, "messages">) => Promise<void>,
+  ): Promise<void> {
+    const taken = this.#pending.splice(0, this.#pending.length);
+    const outcome = new Map<string, "ack" | "retry">();
+    const messages: Message<KiwiQueueMessage>[] = taken.map((item) => ({
+      id: item.id,
+      timestamp: new Date(),
+      body: item.body,
+      attempts: item.attempts,
+      ack: () => void outcome.set(item.id, "ack"),
+      retry: () => void outcome.set(item.id, "retry"),
+    }));
+    let threw = false;
+    try {
+      await handler({ messages });
+    } catch {
+      threw = true;
+    }
+    for (const item of taken) {
+      if ((outcome.get(item.id) ?? (threw ? "retry" : "ack")) === "retry") {
+        item.attempts += 1;
+        this.#pending.push(item);
+      }
+    }
+  }
+
   async drain(
     handler: (batch: Pick<MessageBatch<KiwiQueueMessage>, "messages">) => Promise<void>,
     maxBatches = 1000,

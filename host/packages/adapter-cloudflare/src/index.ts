@@ -39,6 +39,7 @@ export * from "./scheduler.js";
 export * from "./secrets.js";
 export * from "./sql.js";
 export * from "./telemetry.js";
+export * from "./worker.js";
 
 export interface WorkerPortsOptions {
   readonly jobs: readonly JobDefinition[];

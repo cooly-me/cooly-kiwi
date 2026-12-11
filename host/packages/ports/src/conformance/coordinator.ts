@@ -461,6 +461,26 @@ export function describeCorpusCoordinator(
       });
     });
 
+    describe("single-use claims", () => {
+      it("accepts a key once until it expires, then again", async () => {
+        const { harness, corpus } = await setup();
+        expect(await corpus.claim("signal:abc", harness.now() + 1_000)).toBe(true);
+        expect(await corpus.claim("signal:abc", harness.now() + 1_000)).toBe(false);
+        expect(await corpus.claim("signal:other", harness.now() + 1_000)).toBe(true);
+        await harness.advance(2_000);
+        expect(await corpus.claim("signal:abc", harness.now() + 1_000)).toBe(true);
+        await expect(corpus.claim("", harness.now())).rejects.toSatisfy((e) =>
+          isPortError(e, "invalid_argument"),
+        );
+      });
+
+      it("pauses telemetry destinations through the deny-list", async () => {
+        const { harness, corpus } = await setup();
+        await corpus.deny("destination:siem", harness.now() + DAY, "paused");
+        expect(await corpus.denied(["destination:siem"])).toEqual(["destination:siem"]);
+      });
+    });
+
     describe("audit anchors", () => {
       it("anchors a shard's chain in order and refuses gaps and forks", async () => {
         const { corpus } = await setup();

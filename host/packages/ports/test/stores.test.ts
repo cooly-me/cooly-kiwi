@@ -8,9 +8,11 @@ import {
   RPC_VERSION,
   ShardCore,
   SqlJobRunner,
+  SqlOutbox,
   putContentAddressed,
   utf8,
   type BlobStore,
+  type EventEnvelope,
   type JobDefinition,
   type SqlRow,
   type SqlStore,
@@ -157,5 +159,30 @@ describe("job claims", () => {
     const steps = sql.exec("SELECT name, done FROM job_steps WHERE job_id = 'j4'");
     expect(steps).toEqual([{ name: "one", done: 0 }]);
     expect(await runner.status("j4")).toMatchObject({ state: "running" });
+  });
+});
+
+describe("outbox consumers", () => {
+  it("are replaced, dropping deliveries to a destination that is gone", async () => {
+    const sql = new TestSql();
+    const clock = new ManualClock();
+    const seen: Record<string, string[]> = { a: [], b: [], c: [] };
+    const consumer = (destination: string) => ({
+      destination,
+      topics: ["t"],
+      deliver: async (events: readonly EventEnvelope[]) => {
+        seen[destination]?.push(...events.map((event) => event.id));
+      },
+    });
+    const outbox = new SqlOutbox(sql, clock, [consumer("a"), consumer("b")], async () => {});
+    await outbox.publish("t", [{ id: "e1", data: 1 }]);
+    outbox.reconfigure([consumer("b"), consumer("c")]);
+    expect(outbox.pending()).toBe(1);
+    await outbox.publish("t", [{ id: "e2", data: 2 }]);
+    await outbox.deliverDue();
+    expect(seen).toEqual({ a: [], b: ["e1", "e2"], c: ["e2"] });
+    outbox.reconfigure([]);
+    await outbox.publish("t", [{ id: "e3", data: 3 }]);
+    expect(outbox.pending()).toBe(0);
   });
 });

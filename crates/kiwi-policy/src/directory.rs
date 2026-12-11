@@ -16,29 +16,26 @@
 //!     groups: [eng]
 //! clients:
 //!   - id: claude-code        # a pre-registered client id or a CIMD URL
+//!     admin: true            # may carry `kiwi:admin` for an admin (default false)
 //!   - id: https://example.com/oauth/client.json
 //!     labels: [public]       # the most this client reads for anyone
 //! default_client:
-//!   labels: []               # a client not listed reads nothing (the default)
-//! dynamic:
-//!   labels: []               # dynamically registered clients (none by default)
+//!   labels: []               # a credential naming no listed client reads nothing (default)
 //! admins: [alice]
 //! ```
 //!
 //! Principals are people (`kind: person`, the default) and autonomous agents
 //! (`kind: agent`). A person signs in only with `sso: true` and is matched by GitHub's
 //! numeric id or a verified e-mail; an agent never signs in and must name a person as
-//! its `owner`. Clients are an allow-list: a client the file does not list gets
-//! `default_client`, and a dynamically registered one gets `dynamic`; both read nothing
-//! unless the file grants labels. A client's grant only ever narrows what its
-//! principal may read.
+//! its `owner`. Clients are an allow-list: only a listed client signs a person in (there
+//! is no dynamic registration), and a credential that names no listed client gets
+//! `default_client`, which reads nothing unless the file grants labels. A client's grant
+//! only ever narrows what its principal may read.
 
 use serde::{Deserialize, Serialize};
 
 /// The client id of a caller whose credentials name no client.
 pub const UNIDENTIFIED_CLIENT: &str = "(unidentified)";
-/// The client id under which dynamically registered clients are governed.
-pub const DYNAMIC_CLIENT: &str = "(dynamic)";
 /// The client id plugin principals (`plugin:<name>`) act through.
 pub const PLUGIN_CLIENT: &str = "plugin";
 /// The prefix reserved for plugin principals.
@@ -93,6 +90,9 @@ pub struct ClientGrant {
     /// Labels the client's grant covers; absent, the client adds no limit.
     #[serde(default)]
     pub labels: Option<Vec<String>>,
+    /// Whether the client may carry `kiwi:admin` for an admin (never by default).
+    #[serde(default)]
+    pub admin: bool,
 }
 
 /// A grant that applies to every client of one kind.
@@ -116,9 +116,6 @@ pub struct Directory {
     /// The grant of a client not in `clients` (none by default).
     #[serde(default)]
     pub default_client: GroupGrant,
-    /// The grant of dynamically registered clients (none by default).
-    #[serde(default)]
-    pub dynamic: GroupGrant,
     /// Principals who administer the deployment (people only).
     #[serde(default)]
     pub admins: Vec<String>,
@@ -197,7 +194,7 @@ impl Directory {
         }
         let mut clients = std::collections::BTreeSet::new();
         for client in &self.clients {
-            let reserved = [UNIDENTIFIED_CLIENT, DYNAMIC_CLIENT, PLUGIN_CLIENT];
+            let reserved = [UNIDENTIFIED_CLIENT, PLUGIN_CLIENT];
             if client.id.trim().is_empty() || reserved.contains(&client.id.as_str()) {
                 return bad(format!("client id `{}` is empty or reserved", client.id));
             }
@@ -247,12 +244,8 @@ impl Directory {
     }
 
     /// The labels a client's grant covers: `None` when its grant sets no limit; the
-    /// `dynamic` grant for [`DYNAMIC_CLIENT`]; the `default_client` grant when it is
-    /// not listed.
+    /// `default_client` grant when it is not listed.
     pub fn client_labels(&self, id: &str) -> Option<&[String]> {
-        if id == DYNAMIC_CLIENT {
-            return Some(&self.dynamic.labels);
-        }
         match self.clients.iter().find(|c| c.id == id) {
             Some(client) => client.labels.as_deref(),
             None => Some(&self.default_client.labels),
@@ -297,7 +290,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    const FILE: &str = "principals:\n  - id: alice\n    groups: [eng]\n    sso: true\n    github: 42\n    emails: [Alice@Acme.test]\n  - id: carl\n    emails: [carl@x.test]\n  - id: bot\n    kind: agent\n    owner: alice\n    groups: [eng]\nclients:\n  - id: claude-code\n  - id: narrow\n    labels: [public]\ndynamic:\n  labels: [public]\nadmins: [alice]\n";
+    const FILE: &str = "principals:\n  - id: alice\n    groups: [eng]\n    sso: true\n    github: 42\n    emails: [Alice@Acme.test]\n  - id: carl\n    emails: [carl@x.test]\n  - id: bot\n    kind: agent\n    owner: alice\n    groups: [eng]\nclients:\n  - id: claude-code\n  - id: narrow\n    labels: [public]\n    admin: true\nadmins: [alice]\n";
 
     #[test]
     fn sign_in_needs_sso_and_matches_github_or_email() {
@@ -317,10 +310,8 @@ mod tests {
         assert_eq!(dir.client_labels("narrow"), Some(&["public".to_owned()][..]));
         assert_eq!(dir.client_labels("stranger"), Some(&[][..]), "deny by default");
         assert_eq!(dir.client_labels(UNIDENTIFIED_CLIENT), Some(&[][..]));
-        assert_eq!(
-            dir.client_labels(DYNAMIC_CLIENT),
-            Some(&["public".to_owned()][..])
-        );
+        assert!(dir.clients.iter().any(|c| c.id == "narrow" && c.admin));
+        assert!(dir.clients.iter().any(|c| c.id == "claude-code" && !c.admin));
     }
 
     #[test]
@@ -337,7 +328,8 @@ mod tests {
             "principals:\n  - id: a\n    owner: b\n  - id: b\n",
             "principals:\n  - id: a\n    github: 1\n  - id: b\n    github: 1\n",
             "principals:\n  - id: a\n    emails: [x@y]\n  - id: b\n    emails: [X@Y]\n",
-            "clients:\n  - id: \"(dynamic)\"\n",
+            "clients:\n  - id: \"(unidentified)\"\n",
+            "dynamic:\n  labels: []\n",
             "clients:\n  - id: c\n  - id: c\n",
             "admins: [nobody]\n",
             "default_client: {}\n",

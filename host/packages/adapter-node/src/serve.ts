@@ -1,0 +1,276 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { Readable } from "node:stream";
+import type { ReadableStream as NodeReadableStream } from "node:stream/web";
+import { IntervalScheduler, type NodeHost, type NodeHostConfig, createNodeHost } from "./index.js";
+import {
+  KiwiServer,
+  TELEMETRY_DELIVERY,
+  readConfig,
+  type DeploymentConfig,
+  type KiwiComponents,
+  type OtlpTarget,
+} from "@kiwi/server";
+import {
+  NoopTelemetry,
+  errorMessage,
+  type Clock,
+  type Random,
+  type ShardEngineFactory,
+  type Telemetry,
+} from "@kiwi/ports";
+import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
+import { assertPublicEndpoint, publicHttpAgents } from "./public-fetch.js";
+import { OtelTelemetry, otlpExporters } from "./telemetry.js";
+
+/** The components of a deployment on Node, with the engine its shards open. */
+export type NodeComponents = KiwiComponents & { readonly shardEngines: ShardEngineFactory };
+
+export interface KiwiNodeOptions {
+  /** The deployment's variables and secrets (`KIWI_ORIGIN`, `KIWI_CONNECT_KEY`, …). */
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly dataDir: string;
+  /** The filesystem under `dataDir` (default) or an S3-compatible bucket. */
+  readonly blobs?: NodeHostConfig["blobs"];
+  readonly components: NodeComponents;
+  /** Prefix of the environment variables that hold secrets. */
+  readonly secretPrefix?: string;
+  /** The deployment's own telemetry (OTLP from `OTEL_EXPORTER_OTLP_ENDPOINT` by default). */
+  readonly telemetry?: Telemetry;
+  readonly clock?: Clock;
+  readonly random?: Random;
+  /** Outbound HTTP (webhooks, OIDC, Kiwi Connect); the process's strictly public fetch by default. */
+  readonly fetch?: typeof globalThis.fetch;
+}
+
+/** The deployment's telemetry from the standard OpenTelemetry variable, or none. */
+function defaultTelemetry(env: KiwiNodeOptions["env"]): Telemetry {
+  const endpoint = env.OTEL_EXPORTER_OTLP_ENDPOINT;
+  return endpoint === undefined || endpoint === ""
+    ? new NoopTelemetry()
+    : new OtelTelemetry({ serviceName: "kiwi", ...otlpExporters({ endpoint }) });
+}
+
+/**
+ * A self-hosted Kiwi deployment: the platform-neutral server over the Node ports (SQLite
+ * actors and job table, the outbox, the filesystem or S3), served over HTTP and stdio from
+ * one process.
+ */
+export class KiwiNode {
+  readonly config: DeploymentConfig;
+  readonly host: NodeHost;
+  readonly server: KiwiServer;
+  readonly #scheduler: IntervalScheduler;
+  readonly #pending = new Set<Promise<unknown>>();
+  #governance: string | null = null;
+
+  private constructor(options: KiwiNodeOptions) {
+    this.config = readConfig(options.env);
+    const telemetry = options.telemetry ?? defaultTelemetry(options.env);
+    this.host = createNodeHost({
+      dataDir: options.dataDir,
+      blobs: options.blobs ?? { kind: "fs" },
+      engines: options.components.shardEngines,
+      jobs: options.components.jobs.definitions,
+      consumers: [],
+      tasks: [],
+      delivery: TELEMETRY_DELIVERY,
+      env: options.env,
+      telemetry,
+      ...(options.secretPrefix === undefined ? {} : { secretPrefix: options.secretPrefix }),
+      ...(options.clock === undefined ? {} : { clock: options.clock }),
+      ...(options.random === undefined ? {} : { random: options.random }),
+    });
+    const host = this.host;
+    this.server = new KiwiServer({
+      config: this.config,
+      components: options.components,
+      clock: host.clock,
+      random: host.random,
+      secrets: host.secrets,
+      blobs: host.blobs,
+      shards: host.shards,
+      coordinator: host.coordinator,
+      jobs: host.jobs,
+      events: host.events,
+      oauthKV: host.oauthKV,
+      telemetry,
+      // A destination named in governance is checked like any outbound request: public
+      // addresses only, at setup and on every connection.
+      telemetryWith: async (target: OtlpTarget) => {
+        try {
+          await assertPublicEndpoint(target.endpoint);
+        } catch (error) {
+          telemetry.log("warn", "OTLP destination refused", {
+            "exception.message": errorMessage(error),
+          });
+          return telemetry;
+        }
+        return new OtelTelemetry({
+          serviceName: "kiwi",
+          ...otlpExporters({ ...target, agents: publicHttpAgents() }),
+        });
+      },
+      fetch: options.fetch ?? ((input, init) => globalThis.fetch(input, init)),
+    });
+    this.#scheduler = new IntervalScheduler(
+      [
+        ...this.server.tasks(),
+        { name: "kiwi.telemetry.consumers", periodMinutes: 1, run: () => this.refreshConsumers() },
+        { name: "kiwi.oauth.sweep", periodMinutes: 60, run: async () => void host.oauthKV.sweep() },
+      ],
+      host.clock,
+      telemetry,
+    );
+  }
+
+  /** Builds the deployment and applies its telemetry destinations; call `run` to start its loops. */
+  static async create(options: KiwiNodeOptions): Promise<KiwiNode> {
+    const node = new KiwiNode(options);
+    await node.refreshConsumers();
+    return node;
+  }
+
+  /** Starts the job, delivery and scheduler loops. */
+  run(): void {
+    this.host.run();
+    this.#scheduler.run();
+  }
+
+  /**
+   * Applies the telemetry destinations of the served governance to the event bus, when the
+   * governance changed since the last call.
+   */
+  async refreshConsumers(): Promise<void> {
+    const snapshot = await this.server.runtime.snapshots.current(this.config.corpus);
+    const id = snapshot?.governance.id ?? null;
+    if (id === this.#governance) {
+      return;
+    }
+    this.host.events.reconfigure(await this.server.consumers());
+    this.#governance = id;
+  }
+
+  /** Serves one request; background work is tracked until {@link idle}. */
+  fetch(request: Request): Promise<Response> {
+    return this.server.fetch(request, {
+      waitUntil: (promise) => this.#track(promise),
+    });
+  }
+
+  #track(promise: Promise<unknown>): void {
+    const tracked = promise.catch((error: unknown) =>
+      this.host.telemetry.log("error", "background work failed", {
+        "exception.message": errorMessage(error),
+      }),
+    );
+    this.#pending.add(tracked);
+    void tracked.finally(() => this.#pending.delete(tracked));
+  }
+
+  /** Resolves once the background work of every request so far has settled. */
+  async idle(): Promise<void> {
+    while (this.#pending.size > 0) {
+      await Promise.all([...this.#pending]);
+    }
+  }
+
+  /** Serves HTTP on `port` (0 for any free port); requests are addressed as `KIWI_ORIGIN`. */
+  listen(port: number, hostname = "127.0.0.1"): Promise<{ port: number; close(): Promise<void> }> {
+    const server = createServer((incoming, outgoing) => {
+      void this.#serve(incoming, outgoing);
+    });
+    return new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, hostname, () => {
+        const address = server.address();
+        resolve({
+          port: typeof address === "object" && address !== null ? address.port : port,
+          close: () => new Promise<void>((done) => server.close(() => done())),
+        });
+      });
+    });
+  }
+
+  async #serve(incoming: IncomingMessage, outgoing: ServerResponse): Promise<void> {
+    try {
+      const response = await this.fetch(toRequest(this.config.origin, incoming));
+      const headers: Record<string, string | string[]> = {};
+      response.headers.forEach((value, name) => {
+        if (name !== "set-cookie") {
+          headers[name] = value;
+        }
+      });
+      const cookies = response.headers.getSetCookie();
+      if (cookies.length > 0) {
+        headers["set-cookie"] = cookies;
+      }
+      outgoing.writeHead(response.status, headers);
+      if (response.body === null) {
+        outgoing.end();
+      } else {
+        Readable.fromWeb(response.body as NodeReadableStream<Uint8Array>).pipe(outgoing);
+      }
+    } catch (error) {
+      this.host.telemetry.log("error", "HTTP bridge failed", {
+        "exception.message": errorMessage(error),
+      });
+      if (!outgoing.headersSent) {
+        outgoing.writeHead(500);
+      }
+      outgoing.end();
+    }
+  }
+
+  /**
+   * Serves MCP over stdio for one principal of the directory (a person or an agent), as the
+   * named client. Calls are audited like HTTP ones.
+   */
+  serveStdio(
+    principal: string,
+    client: string,
+    streams: { readonly input: NodeJS.ReadableStream; readonly output: NodeJS.WritableStream } = {
+      input: process.stdin,
+      output: process.stdout,
+    },
+  ): { close(): Promise<void> } {
+    const transport = new StdioServerTransport(streams.input as never, streams.output as never);
+    return serveStdio(
+      () => this.server.stdio(principal, client, (promise) => this.#track(promise)),
+      {
+        transport,
+        onerror: (error) =>
+          this.host.telemetry.log("warn", "stdio error", { "exception.message": error.message }),
+      },
+    );
+  }
+
+  async stop(): Promise<void> {
+    this.#scheduler.stop();
+    await this.idle();
+    await this.server.runtime.flushTelemetry();
+    await this.host.stop();
+  }
+}
+
+/** A web `Request` for an incoming message, addressed under the deployment's origin. */
+function toRequest(origin: string, incoming: IncomingMessage): Request {
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(incoming.headers)) {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        headers.append(name, item);
+      }
+    } else if (value !== undefined) {
+      headers.set(name, value);
+    }
+  }
+  const method = incoming.method ?? "GET";
+  const hasBody = method !== "GET" && method !== "HEAD";
+  return new Request(new URL(incoming.url ?? "/", origin), {
+    method,
+    headers,
+    ...(hasBody
+      ? { body: Readable.toWeb(incoming) as ReadableStream<Uint8Array>, duplex: "half" }
+      : {}),
+  } as RequestInit);
+}

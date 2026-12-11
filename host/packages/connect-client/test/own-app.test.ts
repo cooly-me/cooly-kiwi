@@ -201,6 +201,25 @@ describe("own GitHub App: sign-in", () => {
     expect(gh.seen.some((s) => s.method === "DELETE")).toBe(true);
   });
 
+  it("uses the state and verifier a caller holds, and refuses malformed ones", async () => {
+    const creds = credentials(fakeGitHub().fetch);
+    const state = "s".repeat(43);
+    const verifier = "v".repeat(43);
+    const start = await creds.beginSignIn("https://kiwi.example.com/oauth/callback", {
+      state,
+      verifier,
+    });
+    expect(start.session).toEqual({
+      state,
+      verifier,
+      redirectUri: "https://kiwi.example.com/oauth/callback",
+    });
+    expect(new URL(start.url).searchParams.get("state")).toBe(state);
+    await expect(
+      creds.beginSignIn("https://kiwi.example.com/oauth/callback", { state: "short" }),
+    ).rejects.toMatchObject({ code: "invalid_request" });
+  });
+
   it("refuses a foreign state, a failed exchange and an unverified email", async () => {
     const forged = await begin(fakeGitHub());
     await expect(
