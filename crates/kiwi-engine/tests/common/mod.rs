@@ -375,6 +375,7 @@ pub fn ask_opts(
                     .then(|| kiwi_engine::query::embedder_view(manifest, &local_plugin("rerank")).unwrap()),
                 memtable: s.memtable,
                 namespace: None,
+                judged_by: None,
             }
         })
         .collect();

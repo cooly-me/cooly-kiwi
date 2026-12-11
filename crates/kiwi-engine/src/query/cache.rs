@@ -19,11 +19,11 @@ use kiwi_index::RangeSource;
 use crate::io::BlockSource;
 
 /// The memory a shard may hold: its caches and one query's working set.
-pub const SHARD_MEMORY_BUDGET: usize = 24 * 1024 * 1024;
+pub const SHARD_MEMORY_BUDGET: usize = 20 * 1024 * 1024;
 /// The size of a cached block.
 pub const BLOCK_BYTES: u64 = 64 * 1024;
 /// The most bytes of blocks a shard keeps.
-pub const BLOCK_CACHE_BYTES: usize = 12 * 1024 * 1024;
+pub const BLOCK_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Reads at least this long bypass the cache.
 pub const BYPASS_BYTES: u64 = 256 * 1024;
 /// The most bytes of decoded rows a shard keeps.

@@ -168,6 +168,7 @@ fn corpus<'a>(served: &'a Served, view: &kiwi_engine::query::View) -> Corpus<'a>
         reranker: None,
         memtable: served.memtable,
         namespace: None,
+        judged_by: None,
     }
 }
 

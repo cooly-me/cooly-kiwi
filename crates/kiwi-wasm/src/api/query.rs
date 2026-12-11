@@ -112,6 +112,10 @@ pub struct CorpusJson {
     /// snapshot's own (a record corpus sharing its governance with another).
     #[serde(default)]
     pub namespace: Option<String>,
+    /// The corpus (by index) whose current snapshot's governance judges this one's
+    /// memtable classes, when not its own.
+    #[serde(default)]
+    pub judged_by: Option<usize>,
 }
 
 /// A resource call's pinned snapshot, as JSON.
@@ -287,6 +291,7 @@ impl QueryRun {
                     .transpose()?,
                 memtable: corpus.memtable,
                 namespace: corpus.namespace.clone(),
+                judged_by: corpus.judged_by,
             });
         }
         let pinned = match (&self.pinned, &self.pinned_snapshot) {

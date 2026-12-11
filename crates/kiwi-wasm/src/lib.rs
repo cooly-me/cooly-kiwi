@@ -74,10 +74,15 @@ mod bindings {
         api::view(manifest, identity, governance.as_deref()).map_err(error)
     }
 
-    /// The classes of a manifest its embedder (`{name, model, dims, network}`) may read.
+    /// The classes of a manifest its embedder (`{name, model, dims, network}`) may read,
+    /// judged by `governance`'s policy when it is given, else the manifest's own.
     #[wasm_bindgen]
-    pub fn embedder_classes(manifest: &[u8], embedder: &str) -> Result<String, JsError> {
-        api::embedder_classes(manifest, embedder).map_err(error)
+    pub fn embedder_classes(
+        manifest: &[u8],
+        embedder: &str,
+        governance: Option<Vec<u8>>,
+    ) -> Result<String, JsError> {
+        api::embedder_classes(manifest, embedder, governance.as_deref()).map_err(error)
     }
 
     /// A manifest's summary as JSON (segments to hydrate, lineage, embedder, missing

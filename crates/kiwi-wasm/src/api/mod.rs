@@ -85,10 +85,16 @@ pub fn view(manifest: &[u8], identity: &str, governance: Option<&[u8]>) -> ApiRe
 
 /// The classes of a manifest the embedder (`{name, model, dims, network}`) may read,
 /// whose atoms it may embed and whose vectors a query may use: `{"classes": [...]}`.
-pub fn embedder_classes(manifest: &[u8], embedder: &str) -> ApiResult<String> {
+/// They are judged by the governance `governance` carries when it is given (a record
+/// corpus under its repository's current policy), else by the manifest's own.
+pub fn embedder_classes(manifest: &[u8], embedder: &str, governance: Option<&[u8]>) -> ApiResult<String> {
     let manifest = Manifest::decode(manifest).map_err(text)?;
     let embedder: EmbedderSpec = serde_json::from_str(embedder).map_err(text)?;
-    let governance = manifest_governance(&manifest)?;
+    let judge = match governance {
+        Some(bytes) => Some(Manifest::decode(bytes).map_err(text)?),
+        None => None,
+    };
+    let governance = manifest_governance(judge.as_ref().unwrap_or(&manifest))?;
     let classes: Vec<String> = manifest
         .classes
         .iter()

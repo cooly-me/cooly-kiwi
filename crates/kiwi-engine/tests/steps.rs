@@ -26,6 +26,7 @@ fn corpora<'a>(served: &'a Served, view: &kiwi_engine::query::View) -> Vec<Corpu
         reranker: None,
         memtable: served.memtable,
         namespace: None,
+        judged_by: None,
     }]
 }
 

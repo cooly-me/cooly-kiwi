@@ -154,6 +154,10 @@ pub struct Corpus<'a> {
     /// snapshot's own: a server federating record corpora that share their governance
     /// (and so its `[corpus] namespace`) names each by its corpus.
     pub namespace: Option<String>,
+    /// The corpus of the call (by index) whose snapshot's governance judges this one's
+    /// memtable classes, when not its own: a record corpus is governed by its
+    /// repository's current policy, not by the one of its last flush.
+    pub judged_by: Option<usize>,
 }
 
 /// The pinned snapshot of an atom resource call.
@@ -762,6 +766,13 @@ impl<'c, 'a> Ctx<'c, 'a> {
             return Ok(());
         }
         let manifest = &self.corpora[c].snapshot.manifest;
+        let judge = self.corpora[c].judged_by.unwrap_or(c);
+        let Some(judging) = self.corpora.get(judge) else {
+            return Err(Stop::Fail(EngineError::Invalid(format!(
+                "corpus {c} is judged by corpus {judge}, which the call does not read"
+            ))));
+        };
+        let policy = &judging.snapshot.manifest;
         let mut chains = Vec::with_capacity(classes.len());
         for class in classes {
             let Ok(id) = kiwi_core::ClassId::from_hex(&class.class) else {
@@ -777,7 +788,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
         if chains.is_empty() {
             return Ok(());
         }
-        let governance = crate::Governance::parse(manifest.governance.clone()).map_err(Stop::Fail)?;
+        let governance = crate::Governance::parse(policy.governance.clone()).map_err(Stop::Fail)?;
         let views = &mut self.views[c];
         views.view = views
             .view
