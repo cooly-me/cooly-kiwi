@@ -13,12 +13,35 @@
 
 use std::str::FromStr;
 
-use cedar_policy::{Authorizer, Context, Decision, Entities, EntityUid, PolicySet, Request};
+use cedar_policy::{
+    Authorizer, Context, Decision, Entities, EntityUid, PolicySet, Request, Schema, ValidationMode, Validator,
+};
 use kiwi_core::ClassId;
 use kiwi_core::model::AccessDecl;
 use serde_json::json;
 
 use crate::directory::{Directory, Identity, PLUGIN_CLIENT, PrincipalKind};
+
+/// The Cedar schema every policy is validated against: what principals, content,
+/// actions and the context are. A policy that names anything else (an attribute that
+/// does not exist, such as the 0.2 `context.agent`) is refused rather than left to
+/// fail open.
+pub const SCHEMA: &str = r#"
+namespace Kiwi {
+  entity Group;
+  entity User in [Group] { groups: Set<String>, kind: String };
+  entity Content { label: String, groups: Set<String> };
+  action read, propose, merge appliesTo {
+    principal: [User],
+    resource: [Content],
+    context: { client: String, channel: String }
+  };
+}
+"#;
+
+/// The revision of how access is matched and decided (`KIWIOWNERS` patterns, chains,
+/// the schema): part of the engine's compile revision.
+pub const MATCHING_REVISION: &str = "access-1";
 
 /// Errors of the policy gate.
 #[derive(Debug, thiserror::Error)]
@@ -26,6 +49,9 @@ pub enum PolicyError {
     /// The Cedar policy does not parse.
     #[error("policy: {0}")]
     Parse(String),
+    /// The Cedar policy does not validate against [`SCHEMA`].
+    #[error("policy does not validate against the Kiwi schema: {0}")]
+    Invalid(String),
     /// An entity or request could not be built.
     #[error("policy request: {0}")]
     Request(String),
@@ -76,6 +102,13 @@ impl PolicyGate {
     /// Compiles a Cedar policy source with a directory.
     pub fn new(policy: &str, directory: Directory) -> Result<Self, PolicyError> {
         let policies = PolicySet::from_str(policy).map_err(|e| PolicyError::Parse(e.to_string()))?;
+        let (schema, _) =
+            Schema::from_cedarschema_str(SCHEMA).map_err(|e| PolicyError::Parse(e.to_string()))?;
+        let result = Validator::new(schema).validate(&policies, ValidationMode::Strict);
+        if !result.validation_passed() {
+            let errors: Vec<String> = result.validation_errors().map(|e| e.to_string()).collect();
+            return Err(PolicyError::Invalid(errors.join("; ")));
+        }
         Ok(Self {
             policies,
             directory,
@@ -339,5 +372,22 @@ permit (principal, action == Kiwi::Action::"read", resource) when { context.clie
         );
         let carl = Identity::new("carl", "claude-code", "stdio");
         assert_eq!(gate.allowed_classes(&classes, &carl).unwrap(), vec![classes[0].0]);
+    }
+
+    #[test]
+    fn policies_must_validate_against_the_schema() {
+        let directory = Directory::default();
+        // The 0.2 context key: a `forbid` on it would never match, so it is refused.
+        let old = r#"forbid (principal, action, resource) when { context.agent == "untrusted" };"#;
+        let err = PolicyGate::new(old, directory.clone()).unwrap_err();
+        assert!(matches!(err, PolicyError::Invalid(_)), "{err}");
+        for bad in [
+            r#"permit (principal, action, resource) when { resource.owner == "x" };"#,
+            r#"permit (principal, action == Kiwi::Action::"delete", resource);"#,
+            r#"permit (principal, action, resource) when { principal.groups == "eng" };"#,
+        ] {
+            assert!(PolicyGate::new(bad, directory.clone()).is_err(), "{bad}");
+        }
+        assert!(PolicyGate::new(POLICY, directory).is_ok());
     }
 }

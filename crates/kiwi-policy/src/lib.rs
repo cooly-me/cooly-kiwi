@@ -16,4 +16,4 @@ pub use directory::{
     ClientGrant, DYNAMIC_CLIENT, Directory, DirectoryError, Identity, PLUGIN_CLIENT, Principal,
     PrincipalKind, UNIDENTIFIED_CLIENT,
 };
-pub use gate::{Action, PolicyError, PolicyGate};
+pub use gate::{Action, MATCHING_REVISION, PolicyError, PolicyGate, SCHEMA};
