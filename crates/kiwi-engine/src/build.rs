@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::assemble::{AssembleInput, Assembled, CompiledInput, RecordRules, VectorSource, assemble};
 use crate::error::Result;
-use crate::governance::{Governance, is_governance};
+use crate::governance::{EmbedderSpec, Governance, is_governance};
 use crate::io::{BlockSource, CompileCache};
 use crate::merge::{Merged, merge};
 use crate::plan::{BuildPlan, TreeEntry, plan};
@@ -29,6 +29,8 @@ pub struct Commit<'a> {
     pub fetch: &'a dyn Fn(&str) -> Result<Vec<u8>>,
     /// For a record corpus, its rules.
     pub records: Option<RecordRules>,
+    /// The corpus's embedder, if any.
+    pub embedder: Option<EmbedderSpec>,
 }
 
 /// What a build did, for reports.
@@ -77,7 +79,7 @@ pub fn compile_cached(
     if let Some(bytes) = cache.get(key)?
         && let Ok(doc) = CompiledDoc::decode(&bytes)
         && doc.revision == config.revision
-        && doc.path == file.trim_end_matches(".md")
+        && Some(doc.path.as_str()) == file.strip_suffix(".md")
     {
         return Ok((doc, true));
     }
@@ -109,7 +111,8 @@ pub fn build(
         reuse,
         removed,
         files,
-    } = plan(previous, &commit.tree, &governance)?;
+        refresh: _,
+    } = plan(previous, &commit.tree, &governance, commit.embedder.as_ref())?;
     let mut counts = BuildCounts {
         reused: reuse,
         full,
@@ -147,6 +150,7 @@ pub fn build(
         files,
         docs,
         removed,
+        embedder: commit.embedder,
         vectors,
         records: commit.records,
         merge: policy,

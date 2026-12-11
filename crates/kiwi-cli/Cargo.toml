@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 kiwi-core.workspace = true
 kiwi-policy.workspace = true
-kiwi-engine.workspace = true
+kiwi-engine = { workspace = true, features = ["compile"] }
 anyhow.workspace = true
 blake3.workspace = true
 clap.workspace = true

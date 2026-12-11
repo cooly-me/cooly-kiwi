@@ -144,6 +144,7 @@ fn build_snapshot(snapshot: &Snapshot, store: &Store, cache: &dyn CompileCache) 
             tree: snapshot.tree(),
             fetch: &fetch,
             records: None,
+            embedder: None,
         },
         &NoVectors,
         MergePolicy::default(),

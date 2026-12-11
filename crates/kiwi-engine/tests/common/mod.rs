@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 
 use kiwi_core::manifest::{Manifest, MergePolicy, SourceKind};
 use kiwi_engine::{
-    Built, Commit, EngineError, Logical, MemoryBlocks, MemoryCache, TreeEntry, VectorSource, build, logical,
+    Built, Commit, EmbedderSpec, EngineError, Logical, MemoryBlocks, MemoryCache, NoVectors, TreeEntry,
+    VectorSource, build, logical,
 };
 
 /// Files of one commit, by path.
@@ -35,6 +36,16 @@ impl Repo {
     }
 }
 
+/// The embedder of the tests: the principal `plugin:embed`, over the network.
+pub fn embedder(model: &str) -> EmbedderSpec {
+    EmbedderSpec {
+        name: "embed".into(),
+        model: model.into(),
+        dims: 256,
+        network: true,
+    }
+}
+
 /// Vectors computed from the passage hash itself, so every build supplies the same.
 pub struct HashVectors;
 
@@ -51,7 +62,7 @@ impl VectorSource for HashVectors {
                 })
                 .collect()
         });
-        (!passage_hash[1].is_multiple_of(3)).then(|| table[passage_hash[0] as usize].as_slice())
+        Some(table[passage_hash[0] as usize].as_slice())
     }
 }
 
@@ -61,6 +72,10 @@ pub struct Store {
     pub cache: MemoryCache,
     pub manifest: Option<Manifest>,
     pub policy: MergePolicy,
+    /// The corpus's embedder.
+    pub embedder: Option<EmbedderSpec>,
+    /// Whether the embedder answers during the next builds.
+    pub available: bool,
 }
 
 impl Store {
@@ -70,6 +85,8 @@ impl Store {
             cache: MemoryCache::new(),
             manifest: None,
             policy,
+            embedder: Some(embedder("m1")),
+            available: true,
         }
     }
 
@@ -94,8 +111,9 @@ impl Store {
                 tree: repo.tree(),
                 fetch: &fetch,
                 records: None,
+                embedder: self.embedder.clone(),
             },
-            &HashVectors,
+            if self.available { &HashVectors } else { &NoVectors },
             self.policy,
         )?;
         for (_, bytes) in &built.segments {
@@ -109,6 +127,18 @@ impl Store {
 
     pub fn logical(&self) -> Logical {
         logical(self.manifest.as_ref().unwrap(), &self.blocks).unwrap()
+    }
+
+    /// The snapshot without its vectors and vector counts.
+    pub fn lexical(&self) -> Logical {
+        let mut logical = self.logical();
+        for doc in &mut logical.docs {
+            for atom in &mut doc.atoms {
+                atom.vector = None;
+            }
+        }
+        logical.vectors.clear();
+        logical
     }
 }
 

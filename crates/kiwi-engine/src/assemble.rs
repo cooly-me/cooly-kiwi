@@ -2,25 +2,30 @@
 //! versions tombstones, and a new manifest records the result with its live
 //! statistics, key checks and lint state.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use roaring::RoaringBitmap;
 use serde::Serialize;
 
 use kiwi_compile::CompiledDoc;
-use kiwi_core::manifest::{ClassStats, Manifest, ManifestDoc, MergePolicy, SegmentEntry, SourceKind, Tier};
+use kiwi_core::manifest::{
+    ClassStats, EmbedderState, Manifest, ManifestDoc, MergePolicy, SegmentEntry, SourceKind, Tier,
+    VectorCounts,
+};
 use kiwi_core::model::{AccessDecl, Dep, Finding, key_kind};
 use kiwi_core::text;
 use kiwi_core::{ClassId, ContentId, ENGINE_VERSION};
 use kiwi_index::{
-    Analyzer, IndexedAtom, IndexedDoc, Quantized, analyze_fields, build_segment, doc_keys, paragraph_hashes,
-    passage, passage_hash, trigrams,
+    Analyzer, AtomBase, IndexedDoc, Quantized, StoredDoc, build_segment, derive_atom, doc_keys, passage,
+    passage_hash,
 };
 use kiwi_lint::{LintSource, evaluate, review_overdue, touches};
 
 use crate::error::{EngineError, KeyConflict, Result};
-use crate::governance::Governance;
+use crate::governance::{EmbedderSpec, Governance};
 use crate::io::BlockSource;
+use crate::plan::refresh_candidates;
 use crate::snapshot::{Overlay, SnapshotView};
 
 /// Supplies dense vectors by passage hash (see [`kiwi_index::passage`]).
@@ -86,7 +91,10 @@ pub struct AssembleInput<'a> {
     pub docs: Vec<CompiledInput>,
     /// Paths (without `.md`) of removed documents.
     pub removed: Vec<String>,
-    /// Vectors for the new atoms.
+    /// The corpus's embedder, if any.
+    pub embedder: Option<EmbedderSpec>,
+    /// Vectors by passage hash, for the new atoms and the documents whose vectors are
+    /// refreshed (see [`crate::plan::BuildPlan::refresh`]).
     pub vectors: &'a dyn VectorSource,
     /// For a record corpus, its rules.
     pub records: Option<RecordRules>,
@@ -118,6 +126,10 @@ pub struct AssembleReport {
     pub segments: usize,
     /// Keys checked against the snapshot.
     pub keys_checked: usize,
+    /// Kept documents written again with new vectors.
+    pub refreshed: usize,
+    /// Atoms that want a vector and have none (the embedder was unavailable).
+    pub vectors_missing: u64,
     /// Lint subjects evaluated.
     pub lint_evaluated: usize,
 }
@@ -141,21 +153,89 @@ pub struct Assembled {
     pub report: AssembleReport,
 }
 
+/// Which atoms get a vector, and where it comes from: an atom wants one when the
+/// corpus has an embedder whose policy lets it read the atom's class, and has one when
+/// the host supplied it under the passage's hash.
+pub struct Vectoring<'a> {
+    embedder: Option<&'a EmbedderSpec>,
+    governance: &'a Governance,
+    vectors: &'a dyn VectorSource,
+    allowed: RefCell<BTreeMap<ClassId, bool>>,
+}
+
+impl<'a> Vectoring<'a> {
+    /// Vectors from `vectors` for `embedder` under `governance`.
+    pub fn new(
+        embedder: Option<&'a EmbedderSpec>,
+        governance: &'a Governance,
+        vectors: &'a dyn VectorSource,
+    ) -> Self {
+        Self {
+            embedder,
+            governance,
+            vectors,
+            allowed: RefCell::default(),
+        }
+    }
+
+    /// Whether the embedder may read content behind `chain`.
+    pub fn allows(&self, chain: &[AccessDecl]) -> bool {
+        let Some(embedder) = self.embedder else {
+            return false;
+        };
+        let class = ClassId::of_chain(chain);
+        if let Some(allowed) = self.allowed.borrow().get(&class) {
+            return *allowed;
+        }
+        let allowed = self.governance.embedder_allows(embedder, chain);
+        self.allowed.borrow_mut().insert(class, allowed);
+        allowed
+    }
+
+    /// The passage of an atom and the hash its vector is supplied under, when the
+    /// embedder may read it.
+    pub fn passage(&self, l0: &str, body: &str, chain: &[AccessDecl]) -> Option<(String, [u8; 32])> {
+        let embedder = self.embedder.filter(|_| self.allows(chain))?;
+        let text = passage(l0, body);
+        let hash = passage_hash(&embedder.model, embedder.dims, &text);
+        Some((text, hash))
+    }
+
+    /// Whether the atom wants a vector, and its vector when supplied.
+    fn vector(&self, l0: &str, body: &str, chain: &[AccessDecl]) -> Result<(bool, Option<Quantized>)> {
+        let (Some(embedder), Some((_, hash))) = (self.embedder, self.passage(l0, body, chain)) else {
+            return Ok((false, None));
+        };
+        match self.vectors.vector(&hash) {
+            Some(vector) if vector.len() != embedder.dims as usize => Err(EngineError::Invalid(format!(
+                "a vector has {} dimensions, the embedder {}",
+                vector.len(),
+                embedder.dims
+            ))),
+            Some(vector) => Ok((true, Some(Quantized::from_f32(vector)?))),
+            None => Ok((true, None)),
+        }
+    }
+
+    fn count(counts: &mut VectorCounts, wanted: bool, vector: &Option<Quantized>) {
+        counts.wanted += u32::from(wanted);
+        counts.present += u32::from(vector.is_some());
+    }
+}
+
 /// Indexes a compiled document: analysis, vectors, trigrams and paragraph hashes.
 pub fn index_doc(
     input: &CompiledInput,
-    vectors: &dyn VectorSource,
+    vectoring: &Vectoring<'_>,
     analyzer: &mut Analyzer,
-) -> kiwi_core::Result<IndexedDoc> {
+) -> Result<(IndexedDoc, VectorCounts)> {
     let doc = &input.doc;
     let mut atoms = Vec::with_capacity(doc.atoms.len());
+    let mut counts = VectorCounts::default();
     for atom in &doc.atoms {
-        let (terms, lengths) = analyze_fields(analyzer, [&atom.title, &atom.l0, &atom.l1, &atom.plain]);
-        let vector = vectors
-            .vector(&passage_hash(&passage(&atom.l0, &atom.plain)))
-            .map(Quantized::from_f32)
-            .transpose()?;
-        atoms.push(IndexedAtom {
+        let (wanted, vector) = vectoring.vector(&atom.l0, &atom.body, &atom.chain)?;
+        Vectoring::count(&mut counts, wanted, &vector);
+        let base = AtomBase {
             id: atom.id.clone(),
             anchor: atom.anchor.clone(),
             parent: atom.parent,
@@ -169,14 +249,10 @@ pub fn index_doc(
             aliases: atom.aliases.clone(),
             line: atom.line,
             body: atom.body.clone(),
-            terms,
-            lengths,
-            vector,
-            trigrams: trigrams(&atom.body),
-            paragraphs: paragraph_hashes(&atom.body),
-        });
+        };
+        atoms.push(derive_atom(analyzer, base, vector));
     }
-    Ok(IndexedDoc {
+    let indexed = IndexedDoc {
         path: doc.path.clone(),
         doc_id: doc.doc_id.clone(),
         title: doc.title.clone(),
@@ -187,7 +263,75 @@ pub fn index_doc(
         atoms,
         edges: doc.edges.clone(),
         glossary: doc.glossary.clone(),
-    })
+    };
+    Ok((indexed, counts))
+}
+
+/// Indexes a stored document again with the vectors `vectoring` gives it now, without
+/// its source or a compile. Returns `None` when its vectors would not change.
+pub fn reindex(
+    stored: StoredDoc,
+    vectoring: &Vectoring<'_>,
+    analyzer: &mut Analyzer,
+) -> Result<(Option<IndexedDoc>, VectorCounts)> {
+    let mut counts = VectorCounts::default();
+    let mut vectors = Vec::with_capacity(stored.atoms.len());
+    for ((atom, body), chain) in stored.atoms.iter().zip(&stored.bodies).zip(&stored.chains) {
+        let (wanted, vector) = vectoring.vector(&atom.l0, body, chain)?;
+        Vectoring::count(&mut counts, wanted, &vector);
+        vectors.push(vector);
+    }
+    if vectors == stored.vectors {
+        return Ok((None, counts));
+    }
+    let first = stored.row.first_atom;
+    let mut atoms = Vec::with_capacity(stored.atoms.len());
+    for (((atom, body), chain), vector) in stored
+        .atoms
+        .into_iter()
+        .zip(stored.bodies)
+        .zip(stored.chains)
+        .zip(vectors)
+    {
+        let parent = match atom.parent {
+            kiwi_core::segment::NO_ATOM => None,
+            parent => Some(
+                parent
+                    .checked_sub(first)
+                    .ok_or_else(|| kiwi_core::KiwiError::Corrupt("a parent outside its document".into()))?,
+            ),
+        };
+        let base = AtomBase {
+            id: atom.id,
+            anchor: atom.anchor,
+            parent,
+            depth: atom.depth,
+            hash: atom.hash,
+            title: atom.title,
+            l0: atom.l0,
+            l1: atom.l1,
+            tokens: atom.tokens,
+            chain,
+            aliases: atom.aliases,
+            line: atom.line,
+            body,
+        };
+        atoms.push(derive_atom(analyzer, base, vector));
+    }
+    let row = stored.row;
+    let indexed = IndexedDoc {
+        path: row.path,
+        doc_id: row.doc_id,
+        title: row.title,
+        meta: row.meta,
+        file_hash: row.file_hash,
+        blob: row.blob,
+        compile_key: row.compile_key,
+        atoms,
+        edges: stored.edges,
+        glossary: stored.glossary,
+    };
+    Ok((Some(indexed), counts))
 }
 
 /// A document's contribution to the live statistics, by class.
@@ -222,6 +366,14 @@ pub fn assemble(input: AssembleInput<'_>) -> Result<Assembled> {
     let previous = if input.full { None } else { input.previous };
     if input.full && !input.removed.is_empty() {
         return Err(EngineError::Invalid("a full build lists no removed paths".into()));
+    }
+    if let Some(prev) = previous
+        && (prev.config_hash != config.hash() || prev.compile_revision != config.revision)
+    {
+        return Err(EngineError::Invalid(format!(
+            "the served snapshot was compiled under `{}` with another configuration; this build (`{}`) must be full",
+            prev.compile_revision, config.revision
+        )));
     }
     if input.records.is_some() != (input.source == SourceKind::Records) {
         return Err(EngineError::Invalid(
@@ -297,24 +449,61 @@ pub fn assemble(input: AssembleInput<'_>) -> Result<Assembled> {
         }
     }
 
-    // The delta.
+    // The delta: the changed documents, and the kept ones whose vectors change.
     let mut analyzer = Analyzer::new();
-    let indexed: Vec<IndexedDoc> = docs
+    let vectoring = Vectoring::new(input.embedder.as_ref(), governance, input.vectors);
+    let mut indexed: Vec<(IndexedDoc, VectorCounts)> = docs
         .iter()
-        .map(|d| index_doc(d, input.vectors, &mut analyzer))
-        .collect::<kiwi_core::Result<_>>()?;
+        .map(|d| index_doc(d, &vectoring, &mut analyzer))
+        .collect::<Result<_>>()?;
+    let mut refreshed = 0usize;
+    if let Some(prev) = previous {
+        let rewritten: BTreeSet<&str> = changed.iter().chain(&removed).map(String::as_str).collect();
+        let candidates = refresh_candidates(prev, governance, input.embedder.as_ref(), &rewritten);
+        if !candidates.is_empty() {
+            let prev_view = SnapshotView::open(prev, input.blocks)?;
+            for path in candidates {
+                let Some(entry) = table.get(&path).cloned() else {
+                    continue;
+                };
+                let stored = prev_view.reader(entry.segment)?.stored_doc(entry.doc)?;
+                match reindex(stored, &vectoring, &mut analyzer)? {
+                    (Some(doc), counts) => {
+                        let segment = segments
+                            .get_mut(entry.segment as usize)
+                            .ok_or_else(|| EngineError::Invalid(format!("{path} names a missing segment")))?;
+                        segment
+                            .tombstones
+                            .insert_range(entry.first_atom..entry.first_atom + entry.atom_count);
+                        table.remove(&path);
+                        indexed.push((doc, counts));
+                        refreshed += 1;
+                    }
+                    (None, counts) => {
+                        if let Some(kept) = table.get_mut(&path) {
+                            kept.vectors = counts;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    indexed.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    // Whom the embedder may read now: every kept document's wanted count follows.
+    let allowed_now = |chain: &[AccessDecl]| vectoring.allows(chain);
     let mut chains: BTreeMap<ClassId, Vec<AccessDecl>> = previous
         .map(|p| p.classes.iter().cloned().collect())
         .unwrap_or_default();
     let segment = if indexed.is_empty() {
         None
     } else {
-        let bytes = build_segment(&indexed, &config.revision)?;
+        let docs_only: Vec<IndexedDoc> = indexed.iter().map(|(doc, _)| doc.clone()).collect();
+        let bytes = build_segment(&docs_only, &config.revision)?;
         let id = ContentId::of(&bytes);
         let any_live = segments.iter().any(|s| u64::from(s.atoms) > s.tombstones.len());
         let index = segments.len() as u32;
         let mut first = 0u32;
-        for (i, doc) in indexed.iter().enumerate() {
+        for (i, (doc, counts)) in indexed.iter().enumerate() {
             for atom in &doc.atoms {
                 chains.entry(atom.class()).or_insert_with(|| atom.chain.clone());
             }
@@ -331,6 +520,7 @@ pub fn assemble(input: AssembleInput<'_>) -> Result<Assembled> {
                     compile_key: doc.compile_key.clone(),
                     review_by: doc.meta.review_by.clone(),
                     stats: doc_stats(doc),
+                    vectors: *counts,
                 },
             );
             first += count;
@@ -372,6 +562,26 @@ pub fn assemble(input: AssembleInput<'_>) -> Result<Assembled> {
         .into_iter()
         .filter(|(id, _)| live_classes.contains(id))
         .collect();
+    let allowed: BTreeSet<ClassId> = classes
+        .iter()
+        .filter(|(_, chain)| allowed_now(chain))
+        .map(|(id, _)| *id)
+        .collect();
+    for doc in &mut doc_table {
+        doc.vectors.wanted = doc
+            .stats
+            .iter()
+            .filter(|(class, _)| allowed.contains(class))
+            .map(|(_, s)| s.live as u32)
+            .sum();
+    }
+    let embedder = input.embedder.as_ref().map(|spec| EmbedderState {
+        name: spec.name.clone(),
+        model: spec.model.clone(),
+        dims: spec.dims,
+        network: spec.network,
+        allowed: allowed.iter().copied().collect(),
+    });
 
     let mut manifest = Manifest {
         compile_revision: config.revision.clone(),
@@ -391,6 +601,7 @@ pub fn assemble(input: AssembleInput<'_>) -> Result<Assembled> {
         config_hash: config.hash(),
         governance_pin: input.records.as_ref().map(|_| governance.hash()),
         merge: input.merge,
+        embedder,
         governance: governance.files().to_vec(),
         segments: kept,
         classes,
@@ -409,7 +620,11 @@ pub fn assemble(input: AssembleInput<'_>) -> Result<Assembled> {
 
     // Key checks: only the new documents' id keys are looked up.
     let mut new_keys: BTreeSet<String> = BTreeSet::new();
-    for doc in &indexed {
+    let compiled_paths: BTreeSet<&str> = changed.iter().map(String::as_str).collect();
+    for (doc, _) in indexed
+        .iter()
+        .filter(|(d, _)| compiled_paths.contains(d.path.as_str()))
+    {
         for (key, targets) in doc_keys(doc) {
             if targets.values().any(|kinds| kinds & key_kind::IDS != 0) {
                 new_keys.insert(key);
@@ -464,7 +679,10 @@ pub fn assemble(input: AssembleInput<'_>) -> Result<Assembled> {
                     keys.extend(atom.aliases.iter().map(|a| text::key(a)));
                 }
             }
-            for doc in &indexed {
+            for (doc, _) in indexed
+                .iter()
+                .filter(|(d, _)| compiled_paths.contains(d.path.as_str()))
+            {
                 for (key, targets) in doc_keys(doc) {
                     if targets.values().any(|kinds| kinds & key_kind::IDS != 0) {
                         keys.insert(key);
@@ -572,6 +790,12 @@ pub fn assemble(input: AssembleInput<'_>) -> Result<Assembled> {
         atoms: manifest.atoms(),
         segments: manifest.segments.len(),
         keys_checked: new_keys.len(),
+        refreshed,
+        vectors_missing: manifest
+            .docs
+            .iter()
+            .map(|d| u64::from(d.vectors.wanted.saturating_sub(d.vectors.present)))
+            .sum(),
         lint_evaluated: evaluated,
     };
     Ok(Assembled {
@@ -582,5 +806,34 @@ pub fn assemble(input: AssembleInput<'_>) -> Result<Assembled> {
         lint: delta,
         merge_due,
         report,
+    })
+}
+
+/// Writes again the vectors of the kept documents of `manifest` that need them (see
+/// [`crate::plan::refresh_candidates`]), with the vectors the host now supplies: the
+/// backfill after the embedder was unavailable, its policy changed or its model
+/// changed. Nothing compiles; the snapshot's commit stays.
+pub fn backfill(
+    manifest: &Manifest,
+    blocks: &dyn BlockSource,
+    embedder: Option<EmbedderSpec>,
+    vectors: &dyn VectorSource,
+) -> Result<Assembled> {
+    let governance = Governance::parse(manifest.governance.clone())?;
+    assemble(AssembleInput {
+        previous: Some(manifest),
+        blocks,
+        full: false,
+        source: manifest.source,
+        commit: manifest.commit.clone(),
+        as_of: manifest.as_of.clone(),
+        governance: &governance,
+        files: manifest.files.clone(),
+        docs: Vec::new(),
+        removed: Vec::new(),
+        embedder,
+        vectors,
+        records: (manifest.source == SourceKind::Records).then(|| RecordRules { prefixes: Vec::new() }),
+        merge: manifest.merge,
     })
 }

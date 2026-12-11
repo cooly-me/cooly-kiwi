@@ -21,9 +21,40 @@ pub const PRINCIPALS: &str = ".kiwi/principals.yaml";
 /// Every governance file, sorted by path.
 pub const GOVERNANCE_FILES: [&str; 5] = [KIWI_TOML, POLICY, POLICY_TESTS, PRINCIPALS, KIWIOWNERS];
 
-/// The compile revision of this engine: how documents compile, including the analyzer.
+/// The compile revision of this engine: how documents compile, how atoms are analysed
+/// and indexed, and how access is matched. A snapshot of another revision is rebuilt
+/// in full.
 pub fn compile_revision() -> String {
-    format!("{COMPILE_REVISION}+{}", kiwi_index::ANALYZER_REVISION)
+    format!(
+        "{COMPILE_REVISION}+{}+{}+{}",
+        kiwi_index::ANALYZER_REVISION,
+        kiwi_index::INDEX_REVISION,
+        kiwi_policy::MATCHING_REVISION
+    )
+}
+
+/// The embedder of a deployment, as the build sees it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbedderSpec {
+    /// Its plugin name: the policy governs it as `plugin:<name>`.
+    pub name: String,
+    /// The model.
+    pub model: String,
+    /// The dimensions of the vectors it supplies.
+    pub dims: u32,
+    /// Whether it sends text off the machine.
+    pub network: bool,
+}
+
+impl EmbedderSpec {
+    /// Whether this is the embedder a snapshot's vectors came from.
+    pub fn same_as(&self, state: &kiwi_core::manifest::EmbedderState) -> bool {
+        self.name == state.name
+            && self.model == state.model
+            && self.dims == state.dims
+            && self.network == state.network
+    }
 }
 
 /// Whether a corpus path is a governance file.
@@ -128,6 +159,13 @@ impl Governance {
     /// The compile configuration of this engine under this governance.
     pub fn compile_config(&self) -> CompileConfig {
         self.config.compile_config(&compile_revision())
+    }
+
+    /// Whether `embedder`'s policy lets it read content behind `chain` (no policy: no).
+    pub fn embedder_allows(&self, embedder: &EmbedderSpec, chain: &[kiwi_core::model::AccessDecl]) -> bool {
+        self.gate
+            .as_ref()
+            .is_some_and(|gate| gate.plugin_allows(&embedder.name, embedder.network, chain))
     }
 
     /// The governance hash.

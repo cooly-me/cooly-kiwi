@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use kiwi_core::ClassId;
-use kiwi_core::manifest::{ClassStats, Manifest, SourceKind};
+use kiwi_core::manifest::{ClassStats, EmbedderState, Manifest, SourceKind, VectorCounts};
 use kiwi_core::model::{AccessDecl, Finding, SymEdge};
 use kiwi_index::{IndexedDoc, SegmentReader, doc_keys};
 use kiwi_lint::LintSource;
@@ -48,6 +48,10 @@ pub struct Logical {
     pub incoming: BTreeMap<String, Vec<(String, SymEdge)>>,
     /// Lint findings.
     pub lint: Vec<Finding>,
+    /// The embedder and the classes it may read.
+    pub embedder: Option<EmbedderState>,
+    /// Each document's vector counts, in the global order.
+    pub vectors: Vec<(String, VectorCounts)>,
 }
 
 /// Reads the logical content of a snapshot.
@@ -114,5 +118,11 @@ pub fn logical(manifest: &Manifest, blocks: &dyn BlockSource) -> Result<Logical>
         keys,
         incoming,
         lint: manifest.lint.clone(),
+        embedder: manifest.embedder.clone(),
+        vectors: manifest
+            .docs
+            .iter()
+            .map(|d| (d.path.clone(), d.vectors))
+            .collect(),
     })
 }

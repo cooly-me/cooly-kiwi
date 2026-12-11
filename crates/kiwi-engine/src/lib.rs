@@ -17,24 +17,28 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 pub mod assemble;
+#[cfg(feature = "compile")]
 pub mod build;
 pub mod error;
 pub mod governance;
 pub mod io;
 pub mod logical;
 pub mod merge;
+pub mod passages;
 pub mod plan;
 pub mod snapshot;
 
 pub use assemble::{
     AssembleInput, AssembleReport, Assembled, CompiledInput, LintDelta, NoVectors, RecordRules, VectorSource,
-    assemble,
+    Vectoring, assemble, backfill, index_doc, reindex,
 };
+#[cfg(feature = "compile")]
 pub use build::{BuildCounts, Built, Commit, build, compile_cached};
 pub use error::{EngineError, KeyConflict, Result};
-pub use governance::{Governance, compile_revision};
+pub use governance::{EmbedderSpec, Governance, compile_revision};
 pub use io::{BlockSource, CompileCache, MemoryBlocks, MemoryCache, SegmentRange};
 pub use logical::{Logical, logical};
 pub use merge::{Merged, merge};
-pub use plan::{BuildPlan, PlannedDoc, TreeEntry, plan};
+pub use passages::{Passage, kept_passages, passages};
+pub use plan::{BuildPlan, PlannedDoc, TreeEntry, plan, refresh_candidates};
 pub use snapshot::{Overlay, SnapshotView};

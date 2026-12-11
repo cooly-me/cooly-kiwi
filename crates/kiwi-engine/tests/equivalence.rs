@@ -11,13 +11,13 @@
 
 mod common;
 
-use common::{Repo, Store};
+use common::{Repo, Store, embedder};
 use kiwi_core::ClassId;
 use kiwi_core::manifest::{ClassStats, Manifest, MergePolicy};
 use kiwi_engine::EngineError;
 use proptest::prelude::*;
 
-const PATHS: [&str; 10] = [
+const PATHS: [&str; 12] = [
     "adr/a1.md",
     "adr/a2.md",
     "adr/a3.md",
@@ -28,6 +28,8 @@ const PATHS: [&str; 10] = [
     "glossary.md",
     "terms/more.md",
     "README.md",
+    "adr/a1.md.md",
+    "Notes/N1.md",
 ];
 const IDS: [&str; 6] = ["ADR-1", "ADR-2", "ADR-3", "N-1", "F-1", "adr/a2"];
 const TARGETS: [&str; 7] = ["ADR-1", "ADR-2", "ADR-3", "N-1", "adr/a1", "notes/n1", "ADR-404"];
@@ -47,9 +49,12 @@ const OWNERS: [&str; 4] = [
     "*  label=public\nadr/  label=internal  owner=@arch\n",
     "notes/  owner=@notes\n",
 ];
-const POLICIES: [&str; 2] = [
+/// Policies, each also deciding what the embedder (`plugin:embed`) may read.
+const POLICIES: [&str; 3] = [
     "permit (principal, action == Kiwi::Action::\"read\", resource) when { resource.label == \"public\" };\n",
-    "permit (principal in Kiwi::Group::\"staff\", action == Kiwi::Action::\"read\", resource);\n",
+    "permit (principal in Kiwi::Group::\"staff\", action == Kiwi::Action::\"read\", resource);\n\
+     permit (principal, action == Kiwi::Action::\"read\", resource) when { context.client == \"plugin\" };\n",
+    "permit (principal, action == Kiwi::Action::\"read\", resource) when { context.client == \"plugin\" && resource.label == \"internal\" };\n",
 ];
 const CONFIGS: [&str; 3] = [
     "[corpus]\nnamespace = \"prop\"\n",
@@ -248,6 +253,10 @@ fn doc() -> impl Strategy<Value = Doc> {
 
 #[derive(Debug, Clone)]
 enum Op {
+    /// Whether the embedder answers from now on.
+    Embedder(bool),
+    /// The embedder's model.
+    Model(usize),
     Put(usize, Doc),
     Delete(usize),
     Rename(usize, usize),
@@ -264,6 +273,8 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (0..OWNERS.len()).prop_map(Op::Owners),
         1 => (0..POLICIES.len()).prop_map(Op::Policy),
         1 => (0..CONFIGS.len()).prop_map(Op::Config),
+        2 => any::<bool>().prop_map(Op::Embedder),
+        1 => (0..2usize).prop_map(Op::Model),
     ]
 }
 
@@ -284,6 +295,7 @@ fn apply(repo: &mut Repo, op: &Op) {
         Op::Owners(v) => repo.set("KIWIOWNERS", OWNERS[*v]),
         Op::Policy(v) => repo.set(".kiwi/policy.cedar", POLICIES[*v]),
         Op::Config(v) => repo.set(".kiwi/kiwi.toml", CONFIGS[*v]),
+        Op::Embedder(_) | Op::Model(_) => {}
     }
 }
 
@@ -302,18 +314,35 @@ fn run(sequence: &[Vec<Op>], policy: MergePolicy) -> Result<(), TestCaseError> {
     let mut repo = Repo::default();
     repo.set("KIWIOWNERS", OWNERS[0]);
     repo.set(".kiwi/kiwi.toml", CONFIGS[0]);
-    repo.set(".kiwi/policy.cedar", POLICIES[0]);
+    repo.set(".kiwi/policy.cedar", POLICIES[1]);
     let mut incremental = Store::new(policy);
+    let mut model = "m1";
     for (i, ops) in sequence.iter().enumerate() {
         for op in ops {
-            apply(&mut repo, op);
+            match op {
+                Op::Embedder(available) => incremental.available = *available,
+                Op::Model(m) => model = ["m1", "m2"][*m],
+                other => apply(&mut repo, other),
+            }
         }
+        incremental.embedder = Some(embedder(model));
         let commit = format!("c{i}");
         let as_of = format!("2026-06-{:02}", i + 1);
+        // The oracle: a fresh build whose embedder answers.
         let mut fresh = Store::new(MergePolicy::default());
+        fresh.embedder = Some(embedder(model));
         let expected = fresh.build(&repo, &commit, &as_of);
         let actual = incremental.build(&repo, &commit, &as_of);
         match (expected, actual) {
+            (Ok(_), Ok(_)) if !incremental.available => {
+                // Vectors wait for the embedder; everything else is already the same.
+                prop_assert_eq!(
+                    fresh.lexical(),
+                    incremental.lexical(),
+                    "snapshots differ at commit {}",
+                    i
+                );
+            }
             (Ok(_), Ok(_)) => {
                 let (a, b) = (fresh.logical(), incremental.logical());
                 prop_assert_eq!(&a.docs, &b.docs, "documents differ at commit {}", i);
@@ -333,6 +362,14 @@ fn run(sequence: &[Vec<Op>], policy: MergePolicy) -> Result<(), TestCaseError> {
                         .collect()
                 };
                 prop_assert_eq!(order(fm), order(im), "global order differs at commit {}", i);
+                // A merge of the incremental snapshot writes the fresh build's base.
+                let merged = kiwi_engine::merge(im, &incremental.blocks).unwrap();
+                prop_assert_eq!(
+                    merged.segment.map(|(id, _)| id),
+                    fm.segments.first().map(|s| s.id),
+                    "the merged base differs at commit {}",
+                    i
+                );
             }
             (Err(a), Err(b)) => prop_assert_eq!(failure(&a), failure(&b), "failures differ at commit {}", i),
             (Ok(_), Err(b)) => {

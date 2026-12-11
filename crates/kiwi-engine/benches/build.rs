@@ -120,6 +120,7 @@ fn run(
             tree,
             fetch: &fetch,
             records: None,
+            embedder: None,
         },
         &NoVectors,
         policy,
@@ -134,7 +135,7 @@ fn warm(corpus: &Corpus, cache: &MemoryCache) {
         corpus.files[KIWIOWNERS].as_bytes().to_vec(),
     )])
     .unwrap();
-    let planned = plan(None, &corpus.tree(), &governance).unwrap().compile;
+    let planned = plan(None, &corpus.tree(), &governance, None).unwrap().compile;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let chunk = planned.len().div_ceil(threads).max(1);
     let compiled: Vec<(String, Vec<u8>)> = std::thread::scope(|scope| {
@@ -223,7 +224,7 @@ fn main() {
             // The host has the tree's blob ids from the forge; hashing is not timed.
             let tree = corpus.tree();
             let started = Instant::now();
-            let planned = plan(Some(&manifest), &tree, &governance).unwrap();
+            let planned = plan(Some(&manifest), &tree, &governance, None).unwrap();
             plans.push(started.elapsed());
             assert_eq!(planned.compile.len(), 1);
             let started = Instant::now();

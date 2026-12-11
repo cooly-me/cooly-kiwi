@@ -86,16 +86,46 @@ fn ids_paths_and_case_collide_but_titles_do_not() {
     repo.set("a/one.md", doc("docs/d0", "One"));
     assert_eq!(conflicts(store.build(&repo, "c2", "2026-12-01"))[0].0, "docs/d0");
     repo.remove("a/one.md");
-    // Two paths that differ in case only.
+    // Two paths that differ in case only name one document: the plan refuses them.
     repo.set("Docs/D1.md", doc("X-1", "Upper"));
-    assert_eq!(
-        conflicts(store.build(&repo, "c3", "2026-12-01")),
-        vec![("docs/d1".into(), vec!["Docs/D1".into(), "docs/d1".into()])]
-    );
+    let err = store.build(&repo, "c3", "2026-12-01").unwrap_err();
+    assert!(err.to_string().contains("differ only in case"), "{err}");
     repo.remove("Docs/D1.md");
+    // A file whose name ends in `.md.md` is the document `x.md`, not `x`.
+    repo.set("docs/x.md", doc("X-2", "X"));
+    repo.set("docs/x.md.md", doc("X-3", "X twice"));
+    let built = store.build(&repo, "c3b", "2026-12-01").unwrap();
+    assert!(built.manifest.doc("docs/x").is_some() && built.manifest.doc("docs/x.md").is_some());
+    repo.remove("docs/x.md");
+    repo.remove("docs/x.md.md");
     // A title equal to an id names nothing.
     repo.set("b/two.md", doc("T-1", "D-0"));
     store.build(&repo, "c4", "2026-12-01").unwrap();
+}
+
+#[test]
+fn a_root_anchor_alias_collides_with_another_documents_id() {
+    let mut store = Store::new(MergePolicy::default());
+    let mut repo = corpus(2);
+    // `# Title {#intro}` on the root makes `docs/d0#intro` an alias of the root.
+    repo.set(
+        "docs/d0.md",
+        format!(
+            "---\nid: D-0\nsummary: S.\n---\n# Doc 0 {{#intro}}\n\n{}\n",
+            body()
+        ),
+    );
+    store.build(&repo, "c1", "2026-12-01").unwrap();
+    repo.set("other.md", doc("docs/d0#intro", "Other"));
+    assert_eq!(
+        conflicts(store.build(&repo, "c2", "2026-12-01")),
+        vec![("docs/d0#intro".into(), vec!["docs/d0".into(), "other".into()])]
+    );
+    let mut fresh = Store::new(MergePolicy::default());
+    assert_eq!(
+        conflicts(fresh.build(&repo, "c2", "2026-12-01")),
+        vec![("docs/d0#intro".into(), vec!["docs/d0".into(), "other".into()])]
+    );
 }
 
 #[test]

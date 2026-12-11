@@ -39,6 +39,14 @@ impl BlockSource for Overlay<'_> {
     }
 }
 
+/// A local atom id as an index within its document of `count` atoms from `first`.
+fn within(local: u32, first: u32, count: u32) -> Result<u32> {
+    local
+        .checked_sub(first)
+        .filter(|i| *i < count)
+        .ok_or_else(|| KiwiError::Corrupt("an edge leaves an atom outside its document".into()))
+}
+
 /// A live atom found by a lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holder {
@@ -148,11 +156,11 @@ impl<'a> SnapshotView<'a> {
     pub fn lint_doc_at(&self, segment: u32, index: u32) -> Result<LintDoc> {
         let row = self.doc_row(segment, index)?;
         let reader = self.reader(segment)?;
-        let mut edges = Vec::with_capacity(row.edge_count as usize);
+        let mut edges = Vec::new();
         for stored in reader.edges(row.first_edge, row.edge_count)? {
             let atom = self.atom_row(segment, stored.from)?.id;
             let mut edge = stored.edge;
-            edge.from = stored.from - row.first_atom;
+            edge.from = within(stored.from, row.first_atom, row.atom_count)?;
             edges.push((atom, edge));
         }
         let mut terms = Vec::new();
@@ -215,7 +223,7 @@ impl LintSource for SnapshotView<'_> {
                     let atom = self.atom_row(segment, stored.from)?;
                     let doc = self.doc_row(segment, atom.doc)?;
                     let mut edge = stored.edge;
-                    edge.from = stored.from - doc.first_atom;
+                    edge.from = within(stored.from, doc.first_atom, doc.atom_count)?;
                     out.push(IncomingEdge { path: doc.path, edge });
                 }
             }

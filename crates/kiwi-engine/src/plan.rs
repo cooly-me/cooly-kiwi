@@ -15,7 +15,12 @@ use kiwi_core::manifest::Manifest;
 use kiwi_policy::PathDefaults;
 
 use crate::error::{EngineError, Result};
-use crate::governance::{Governance, KIWIOWNERS, is_document, is_governance};
+use std::collections::{BTreeMap, BTreeSet};
+
+use kiwi_core::ClassId;
+use kiwi_core::text;
+
+use crate::governance::{EmbedderSpec, Governance, KIWIOWNERS, is_document, is_governance};
 
 /// One file of the commit's tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,11 +68,21 @@ pub struct BuildPlan {
     pub removed: Vec<String>,
     /// The tracked governance files and their blobs.
     pub files: Vec<(String, String)>,
+    /// Paths (without `.md`) of documents that keep their place but whose vectors must
+    /// be written again: the embedder changed, its policy now allows or denies some of
+    /// their classes, or some of their vectors are missing. They are re-indexed from
+    /// their segment with new vectors, never compiled.
+    pub refresh: Vec<String>,
 }
 
 /// Plans the build of a tree (every file of the commit, with its blob id) under its
 /// parsed governance, against the served snapshot.
-pub fn plan(previous: Option<&Manifest>, tree: &[TreeEntry], governance: &Governance) -> Result<BuildPlan> {
+pub fn plan(
+    previous: Option<&Manifest>,
+    tree: &[TreeEntry],
+    governance: &Governance,
+    embedder: Option<&EmbedderSpec>,
+) -> Result<BuildPlan> {
     let config = governance.compile_config();
     let full =
         previous.is_none_or(|p| p.config_hash != config.hash() || p.compile_revision != config.revision);
@@ -80,6 +95,7 @@ pub fn plan(previous: Option<&Manifest>, tree: &[TreeEntry], governance: &Govern
         .map(|(_, b)| b.as_slice());
     let same_owners = !full && previous.is_some_and(|p| p.governance_file(KIWIOWNERS) == owners);
     let mut seen = std::collections::BTreeSet::new();
+    let mut folded: BTreeMap<String, &str> = BTreeMap::new();
     let mut compile = Vec::new();
     let mut reuse = 0usize;
     let mut files = Vec::new();
@@ -94,7 +110,17 @@ pub fn plan(previous: Option<&Manifest>, tree: &[TreeEntry], governance: &Govern
         if !is_document(&entry.path) {
             continue;
         }
-        let path = entry.path.trim_end_matches(".md");
+        let path = entry
+            .path
+            .strip_suffix(".md")
+            .ok_or_else(|| EngineError::Invalid(format!("{} is not a document", entry.path)))?;
+        // Two files whose paths differ only in case name one document.
+        if let Some(other) = folded.insert(text::key(path), &entry.path) {
+            return Err(EngineError::Invalid(format!(
+                "{other} and {} differ only in case; a path names one document",
+                entry.path
+            )));
+        }
         let served = if full {
             None
         } else {
@@ -129,11 +155,73 @@ pub fn plan(previous: Option<&Manifest>, tree: &[TreeEntry], governance: &Govern
             .collect(),
         _ => Vec::new(),
     };
+    let refresh = match previous {
+        Some(p) if !full => {
+            let rewritten: BTreeSet<&str> = compile
+                .iter()
+                .filter_map(|d| d.file.strip_suffix(".md"))
+                .chain(removed.iter().map(String::as_str))
+                .collect();
+            refresh_candidates(p, governance, embedder, &rewritten)
+        }
+        _ => Vec::new(),
+    };
     Ok(BuildPlan {
         full,
         compile,
         reuse,
         removed,
         files,
+        refresh,
     })
+}
+
+/// The documents of `previous`, other than `rewritten`, whose vectors must be written
+/// again under `embedder` and `governance`: all of them that have or want vectors when
+/// the embedder changed; otherwise those missing vectors, and those with a class the
+/// embedder's policy now allows or denies.
+pub fn refresh_candidates(
+    previous: &Manifest,
+    governance: &Governance,
+    embedder: Option<&EmbedderSpec>,
+    rewritten: &BTreeSet<&str>,
+) -> Vec<String> {
+    let allowed_now: BTreeSet<ClassId> = match embedder {
+        Some(spec) => previous
+            .classes
+            .iter()
+            .filter(|(_, chain)| governance.embedder_allows(spec, chain))
+            .map(|(id, _)| *id)
+            .collect(),
+        None => BTreeSet::new(),
+    };
+    let same = match (embedder, &previous.embedder) {
+        (Some(spec), Some(state)) => spec.same_as(state),
+        (None, None) => true,
+        _ => false,
+    };
+    let allowed_before: BTreeSet<ClassId> = previous
+        .embedder
+        .as_ref()
+        .map(|e| e.allowed.iter().copied().collect())
+        .unwrap_or_default();
+    let changed: BTreeSet<ClassId> = allowed_now
+        .symmetric_difference(&allowed_before)
+        .copied()
+        .collect();
+    previous
+        .docs
+        .iter()
+        .filter(|doc| !rewritten.contains(doc.path.as_str()))
+        .filter(|doc| {
+            let wants = doc.stats.iter().any(|(class, _)| allowed_now.contains(class));
+            if same {
+                doc.vectors.present < doc.vectors.wanted
+                    || doc.stats.iter().any(|(class, _)| changed.contains(class))
+            } else {
+                doc.vectors.present > 0 || wants
+            }
+        })
+        .map(|doc| doc.path.clone())
+        .collect()
 }

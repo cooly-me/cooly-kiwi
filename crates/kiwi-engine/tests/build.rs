@@ -127,6 +127,7 @@ fn a_record_corpus_takes_paths_under_its_prefixes_and_no_frontmatter_access() {
                 records: Some(RecordRules {
                     prefixes: vec!["tickets/".into()],
                 }),
+                embedder: None,
             },
             &NoVectors,
             MergePolicy::default(),
@@ -146,4 +147,67 @@ fn a_record_corpus_takes_paths_under_its_prefixes_and_no_frontmatter_access() {
     );
     let declared = flush(&[("tickets/t2.md", "---\naccess: public\n---\n# Ticket 2\n")]).unwrap_err();
     assert!(declared.to_string().contains("access"), "{declared}");
+}
+
+#[test]
+fn another_engine_revision_or_configuration_builds_in_full_and_never_as_a_delta() {
+    use kiwi_engine::governance::is_governance;
+    use kiwi_engine::{AssembleInput, Governance, NoVectors, assemble, compile_revision, plan};
+
+    let revision = compile_revision();
+    for part in [
+        kiwi_compile::COMPILE_REVISION,
+        kiwi_index::ANALYZER_REVISION,
+        kiwi_index::INDEX_REVISION,
+        kiwi_policy::MATCHING_REVISION,
+    ] {
+        assert!(revision.contains(part), "{revision} lacks {part}");
+    }
+    let mut repo = Repo::default();
+    repo.set("KIWIOWNERS", "* label=internal\n");
+    repo.set("a.md", format!("# A\n\n{}\n", body()));
+    let (store, _) = fresh(&repo, "c1", "2026-12-01").unwrap();
+    let governance = |repo: &Repo| {
+        Governance::parse(
+            repo.files
+                .iter()
+                .filter(|(p, _)| is_governance(p))
+                .map(|(p, t)| (p.clone(), t.clone().into_bytes()))
+                .collect(),
+        )
+        .unwrap()
+    };
+    // A manifest of another engine revision plans a full build.
+    let mut old = store.manifest.clone().unwrap();
+    old.compile_revision = "compile-1+analyzer-1".into();
+    assert!(
+        plan(Some(&old), &repo.tree(), &governance(&repo), None)
+            .unwrap()
+            .full
+    );
+    // And an assembly that is not full is refused, for a revision or a configuration.
+    repo.set(".kiwi/kiwi.toml", "[atoms]\nmin_tokens = 40\n");
+    for (previous, governance) in [
+        (&old, governance(&Repo::default())),
+        (store.manifest.as_ref().unwrap(), governance(&repo)),
+    ] {
+        let err = assemble(AssembleInput {
+            previous: Some(previous),
+            blocks: &store.blocks,
+            full: false,
+            source: kiwi_core::manifest::SourceKind::Git,
+            commit: "c2".into(),
+            as_of: "2026-12-01".into(),
+            governance: &governance,
+            files: Vec::new(),
+            docs: Vec::new(),
+            removed: Vec::new(),
+            embedder: None,
+            vectors: &NoVectors,
+            records: None,
+            merge: MergePolicy::default(),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("must be full"), "{err}");
+    }
 }
