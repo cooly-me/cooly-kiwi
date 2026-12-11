@@ -64,7 +64,7 @@ describeKiwiServer("Node", async (): Promise<ServerHarness> => {
   const node = await KiwiNode.create({
     env: {
       KIWI_ORIGIN: origin,
-      KIWI_CORPUS: corpus,
+      KIWI_CORPUS_NAME: corpus,
       KIWI_FORGE: "connect",
       KIWI_CONNECT_URL: connect.origin,
       KIWI_INSTALLATION_ID: "42",

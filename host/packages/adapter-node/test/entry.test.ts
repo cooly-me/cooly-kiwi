@@ -29,7 +29,7 @@ async function deployment(): Promise<KiwiNode> {
   const node = await KiwiNode.create({
     env: {
       KIWI_ORIGIN: "http://localhost:8787",
-      KIWI_CORPUS: corpus,
+      KIWI_CORPUS_NAME: corpus,
       KIWI_FORGE: "none",
       ...(await harnessSecrets()),
     },

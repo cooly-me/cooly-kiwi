@@ -1,6 +1,7 @@
 import {
   PortError,
   fromUtf8,
+  isPortError,
   sha256Hex,
   utf8,
   type AuditBatch,
@@ -191,7 +192,15 @@ export class AuditLog {
     if (last === null) {
       return 0;
     }
-    await shard.trimAudit(receiptOf(last));
+    try {
+      await shard.trimAudit(receiptOf(last));
+    } catch (error) {
+      // A flush running at the same time (another isolate, the minute tick) trimmed it first.
+      const still = await shard.auditBatches(last.seq - 1, 1);
+      if (still[0]?.seq === last.seq || !isPortError(error, "invalid_argument")) {
+        throw error;
+      }
+    }
     return last.seq - first.seq + 1;
   }
 

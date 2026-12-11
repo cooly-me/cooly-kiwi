@@ -130,7 +130,21 @@ export class KiwiServer {
     }
   }
 
+  /** `false` (and the caller answers 429) when `key` is over the deployment's rate limit. */
+  async #admit(key: string): Promise<boolean> {
+    return this.#deps.admit === undefined || (await this.#deps.admit(key));
+  }
+
   async #route(request: Request, url: URL, context: RequestContext): Promise<Response> {
+    if (url.pathname !== PATHS.mcp && url.pathname !== PATHS.health) {
+      const address =
+        request.headers.get("cf-connecting-ip") ??
+        request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
+        "unknown";
+      if (!(await this.#admit(`ip:${address}`))) {
+        return json({ error: "rate_limited" }, 429, { "retry-after": "60" });
+      }
+    }
     switch (url.pathname) {
       case PATHS.health:
         return json({ ok: true }, 200);
@@ -273,6 +287,9 @@ export class KiwiServer {
         });
       }
       throw error;
+    }
+    if (!(await this.#admit(`principal:${caller.principal.id}`))) {
+      return json({ error: "rate_limited" }, 429, { "retry-after": "60" });
     }
     const telemetry = await this.runtime.telemetryFor(snapshot.settings);
     const context: CallContext = {

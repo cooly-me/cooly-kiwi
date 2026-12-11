@@ -71,6 +71,11 @@ export interface ServerDeps {
   readonly telemetryWith?: (target: OtlpTarget) => Telemetry;
   /** Outbound HTTP for webhooks, OIDC and the forge. On Cloudflare, public addresses only. */
   readonly fetch: typeof globalThis.fetch;
+  /**
+   * Admits one request counted under `key` (a client address for unauthenticated routes, a
+   * principal for MCP calls); `false` once the key is over its limit. None: no limit.
+   */
+  readonly admit?: (key: string) => Promise<boolean>;
 }
 
 /**
@@ -169,5 +174,24 @@ export class Runtime {
   /** Flushes every telemetry this instance used. */
   async flushTelemetry(): Promise<void> {
     await Promise.all([this.deps.telemetry, ...this.#telemetry.values()].map((t) => t.flush()));
+  }
+}
+
+/**
+ * An event bus built on first use. Telemetry destinations come from the served governance,
+ * which a request reads anyway; a bus whose consumers are fixed when it is built (Cloudflare
+ * Queues fan out to them) is built from them only when something is published.
+ */
+export class DeferredEventBus implements EventBus {
+  readonly #make: () => Promise<EventBus>;
+  #bus: Promise<EventBus> | null = null;
+
+  constructor(make: () => Promise<EventBus>) {
+    this.#make = make;
+  }
+
+  async publish(topic: string, events: Parameters<EventBus["publish"]>[1]): Promise<void> {
+    this.#bus ??= this.#make();
+    await (await this.#bus).publish(topic, events);
   }
 }

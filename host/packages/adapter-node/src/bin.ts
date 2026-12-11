@@ -22,7 +22,7 @@ import type { KiwiNodeOptions, NodeComponents } from "./serve.js";
  * | `KIWI_INTERNAL_HOSTS` | hosts on the private network outbound requests may reach (comma-separated) |
  * | `OTEL_EXPORTER_OTLP_ENDPOINT` | the deployment's own OpenTelemetry collector |
  *
- * Plus the deployment's variables and secrets (`KIWI_ORIGIN`, `KIWI_CORPUS`, `KIWI_FORGE`, …).
+ * Plus the deployment's variables and secrets (`KIWI_ORIGIN`, `KIWI_CORPUS_NAME`, `KIWI_FORGE`, …).
  */
 
 type Env = Readonly<Record<string, string | undefined>>;

@@ -60,9 +60,15 @@ importers:
 
   host/packages/adapter-cloudflare:
     dependencies:
+      '@kiwi/engine':
+        specifier: workspace:*
+        version: link:../engine
       '@kiwi/ports':
         specifier: workspace:*
         version: link:../ports
+      '@kiwi/server':
+        specifier: workspace:*
+        version: link:../server
     devDependencies:
       '@cloudflare/vitest-pool-workers':
         specifier: 0.12.21

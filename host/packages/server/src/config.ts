@@ -10,7 +10,7 @@ import { z } from "zod";
  * | Variable | Meaning |
  * | --- | --- |
  * | `KIWI_ORIGIN` | the deployment's https origin (`http://localhost:<port>` for local use) |
- * | `KIWI_CORPUS` | the knowledge repository's corpus (default `default`) |
+ * | `KIWI_CORPUS_NAME` | the knowledge repository's corpus (default `default`) |
  * | `KIWI_FORGE` | `connect` (default), `github-app`, or `none` |
  * | `KIWI_CONNECT_URL` | Kiwi Connect's origin (with `connect`) |
  * | `KIWI_INSTALLATION_ID` | the GitHub App installation on the knowledge repository |
@@ -53,7 +53,7 @@ const installation = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTE
 
 const envSchema = z.object({
   KIWI_ORIGIN: z.string().min(1),
-  KIWI_CORPUS: z.string().min(1).default("default"),
+  KIWI_CORPUS_NAME: z.string().min(1).default("default"),
   KIWI_FORGE: z.enum(["connect", "github-app", "none"]).default("connect"),
   KIWI_CONNECT_URL: z.url().optional(),
   KIWI_INSTALLATION_ID: installation.optional(),
@@ -90,11 +90,11 @@ export function readConfig(env: Readonly<Record<string, unknown>>): DeploymentCo
     throw new ConfigError("KIWI_ORIGIN is an https origin (or http on localhost)");
   }
   try {
-    assertCorpusName(vars.KIWI_CORPUS);
+    assertCorpusName(vars.KIWI_CORPUS_NAME);
   } catch {
-    throw new ConfigError("KIWI_CORPUS is not a valid corpus name");
+    throw new ConfigError("KIWI_CORPUS_NAME is not a valid corpus name");
   }
-  return { origin, corpus: vars.KIWI_CORPUS, forge: forgeOf(vars) };
+  return { origin, corpus: vars.KIWI_CORPUS_NAME, forge: forgeOf(vars) };
 }
 
 function forgeOf(vars: z.infer<typeof envSchema>): ForgeConfig {

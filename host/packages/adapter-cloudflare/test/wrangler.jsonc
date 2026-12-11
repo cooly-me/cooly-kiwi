@@ -3,6 +3,7 @@
   "main": "./worker.ts",
   "compatibility_date": "2026-03-01",
   "compatibility_flags": ["global_fetch_strictly_public"],
+  "vars": { "KIWI_ORIGIN": "https://kiwi.example.com", "KIWI_FORGE": "none" },
   "durable_objects": {
     "bindings": [
       { "name": "KIWI_SHARD", "class_name": "ShardDO" },

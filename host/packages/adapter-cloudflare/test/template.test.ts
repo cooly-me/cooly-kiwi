@@ -1,6 +1,10 @@
+import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { FORGE_SECRETS } from "@kiwi/server";
 import template from "../wrangler.template.jsonc?raw";
 import testConfig from "./wrangler.jsonc?raw";
+import { kiwiCrons, type KiwiEnv } from "../src/index.js";
+import { components } from "./worker.js";
 
 /** Reads JSONC: drops comments and trailing commas. */
 function parseJsonc(text: string): Record<string, unknown> {
@@ -18,15 +22,41 @@ const BINDINGS = [
 ];
 
 describe("wrangler template", () => {
+  const config = parseJsonc(template);
+
   it("declares every binding KiwiEnv names, with SQLite-backed objects", () => {
-    const config = parseJsonc(template);
     const text = JSON.stringify(config);
-    for (const binding of [...BINDINGS, "KIWI_AI", "KIWI_METRICS"]) {
+    for (const binding of [
+      ...BINDINGS,
+      "KIWI_JOB_INDEX",
+      "KIWI_AI_GATE",
+      "KIWI_AI",
+      "KIWI_METRICS",
+      "KIWI_RATE_LIMIT",
+    ]) {
       expect(text).toContain(`"${binding}"`);
     }
     expect(config.compatibility_flags).toContain("global_fetch_strictly_public");
     expect(config.migrations).toEqual([
       { tag: "v1", new_sqlite_classes: ["ShardDO", "CorpusDO", "JobIndexDO", "AiGateDO"] },
+    ]);
+    expect(config.queues).toMatchObject({ consumers: [{ queue: "kiwi-events", max_retries: 10 }] });
+  });
+
+  it("fires every cron the server's tasks need, and documents every secret", () => {
+    const triggers = (config.triggers as { crons: string[] }).crons;
+    const crons = kiwiCrons(components(env as KiwiEnv), env as KiwiEnv);
+    expect(crons.length).toBeGreaterThan(0);
+    for (const cron of crons) {
+      expect(triggers).toContain(cron);
+    }
+    for (const secret of Object.values(FORGE_SECRETS)) {
+      expect(template).toContain(secret);
+    }
+    expect(Object.keys(config.vars as object)).toEqual([
+      "KIWI_ORIGIN",
+      "KIWI_CORPUS_NAME",
+      "KIWI_FORGE",
     ]);
   });
 
