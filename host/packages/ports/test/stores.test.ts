@@ -1,0 +1,161 @@
+import { DatabaseSync } from "node:sqlite";
+import { describe, expect, it } from "vitest";
+import {
+  BLOCK_SIZE,
+  JobStore,
+  LostClaimError,
+  PortError,
+  RPC_VERSION,
+  ShardCore,
+  SqlJobRunner,
+  putContentAddressed,
+  utf8,
+  type BlobStore,
+  type JobDefinition,
+  type SqlRow,
+  type SqlStore,
+  type SqlValue,
+} from "../src/index.js";
+import { ManualClock, ProbeEngineFactory } from "../src/testing/index.js";
+
+/** A minimal SqlStore over node:sqlite for testing the cores directly. */
+class TestSql implements SqlStore {
+  readonly db = new DatabaseSync(":memory:");
+
+  exec(sql: string, ...params: readonly SqlValue[]): SqlRow[] {
+    return this.db.prepare(sql).all(...params) as SqlRow[];
+  }
+
+  transaction<T>(fn: () => T): T {
+    this.db.exec("SAVEPOINT t");
+    try {
+      const result = fn();
+      this.db.exec("RELEASE t");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK TO t; RELEASE t");
+      throw error;
+    }
+  }
+}
+
+class MemoryBlobs implements BlobStore {
+  readonly objects = new Map<string, Uint8Array>();
+  async put(key: string, bytes: Uint8Array) {
+    this.objects.set(key, bytes.slice());
+    return { written: true };
+  }
+  async get(key: string, range?: { offset: number; length: number }) {
+    const object = this.objects.get(key);
+    if (object === undefined) return null;
+    return range === undefined
+      ? object.slice()
+      : object.slice(range.offset, range.offset + range.length);
+  }
+  async head(key: string) {
+    const object = this.objects.get(key);
+    return object === undefined ? null : { size: object.byteLength };
+  }
+  async list() {
+    return { keys: [] };
+  }
+  async delete() {}
+}
+
+describe("shard block reads", () => {
+  it("refuse a range whose blocks are missing or damaged instead of reading zeros", async () => {
+    const sql = new TestSql();
+    const blobs = new MemoryBlobs();
+    const core = new ShardCore(sql, blobs, new ProbeEngineFactory());
+    await core.dispatch({ v: RPC_VERSION, ref: { corpus: "c", shard: 0 }, op: "status" });
+    const bytes = Uint8Array.from({ length: BLOCK_SIZE * 3 }, (_, i) => i % 7);
+    const key = await putContentAddressed(blobs, "segments/", bytes);
+    await core.hydrate([key]);
+    core.activate("manifests/m", 1, [key]);
+    const read = (offset: number, length: number): Uint8Array =>
+      core.query("manifests/m", "read", utf8(JSON.stringify({ segment: key, offset, length })));
+    expect(read(BLOCK_SIZE - 1, 2)).toEqual(bytes.subarray(BLOCK_SIZE - 1, BLOCK_SIZE + 1));
+    sql.exec("DELETE FROM blocks WHERE segment = ? AND idx = 1", key);
+    expect(() => read(BLOCK_SIZE - 1, 2)).toThrow(PortError);
+    expect(read(0, 10)).toEqual(bytes.subarray(0, 10));
+    sql.exec("UPDATE blocks SET data = ? WHERE segment = ? AND idx = 2", new Uint8Array(10), key);
+    expect(() => read(BLOCK_SIZE * 2, 5)).toThrow(PortError);
+  });
+});
+
+describe("job claims", () => {
+  const job = (fn: JobDefinition["run"]): JobDefinition[] => [
+    { kind: "work", retries: { limit: 0, delayMs: 0, backoff: "constant" }, run: fn },
+  ];
+
+  it("refuse every write of a run that lost its claim", () => {
+    const clock = new ManualClock();
+    const store = new JobStore(new TestSql(), clock);
+    store.create("work", "j1", null);
+    const first = store.claim("w1", 1_000);
+    expect(first).not.toBeNull();
+    clock.advance(1_001);
+    const second = store.claim("w2", 1_000);
+    expect(second?.claim).not.toBe(first?.claim);
+    if (first === null || second === null) return;
+    expect(store.renew(first, 1_000)).toBe(false);
+    expect(() => store.beginAttempt(first, "s")).toThrow(LostClaimError);
+    expect(() => store.completeStep(first, "s", "out")).toThrow(LostClaimError);
+    expect(store.finish(first, { output: "late" })).toBe(false);
+    expect(store.finish(second, { output: "mine" })).toBe(true);
+    expect(store.get("j1")).toMatchObject({ state: "succeeded", output: "mine" });
+  });
+
+  it("does not renew an expired lease", () => {
+    const clock = new ManualClock();
+    const store = new JobStore(new TestSql(), clock);
+    store.create("work", "j2", null);
+    const claimed = store.claim("w1", 1_000);
+    clock.advance(1_500);
+    expect(claimed === null ? true : store.renew(claimed, 1_000)).toBe(false);
+  });
+
+  it("fails a job that keeps losing its lease after maxRuns", () => {
+    const clock = new ManualClock();
+    const store = new JobStore(new TestSql(), clock, 3);
+    store.create("work", "j3", null);
+    for (let run = 1; run <= 3; run++) {
+      expect(store.claim(`w${run}`, 1_000)).not.toBeNull();
+      clock.advance(1_001);
+    }
+    expect(store.claim("w4", 1_000)).toBeNull();
+    expect(store.get("j3")).toMatchObject({ state: "failed" });
+    expect(store.get("j3")?.error).toContain("abandoned after 3 runs");
+  });
+
+  it("stops a run at its next step once another run took the job", async () => {
+    const clock = new ManualClock();
+    const sql = new TestSql();
+    const store = new JobStore(sql, clock);
+    const ran: string[] = [];
+    const runner = new SqlJobRunner(
+      store,
+      job(async (_input, context) => {
+        await context.step("one", async () => {
+          ran.push("one");
+          // Meanwhile the lease runs out and another worker claims the job.
+          clock.advance(120_000);
+          expect(store.claim("thief", 60_000)).not.toBeNull();
+          return "1";
+        });
+        await context.step("two", async () => {
+          ran.push("two");
+          return "2";
+        });
+        return "done";
+      }),
+      { worker: "slow" },
+    );
+    await runner.start("work", "j4", null);
+    await runner.runOne();
+    expect(ran).toEqual(["one"]);
+    const steps = sql.exec("SELECT name, done FROM job_steps WHERE job_id = 'j4'");
+    expect(steps).toEqual([{ name: "one", done: 0 }]);
+    expect(await runner.status("j4")).toMatchObject({ state: "running" });
+  });
+});

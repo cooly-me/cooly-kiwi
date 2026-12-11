@@ -258,14 +258,90 @@ complete when it passes every suite.
 | `JobRunner` | durable, idempotent jobs by id with retried steps; step outputs are hashes and keys | Workflows | SQLite job table and a worker loop |
 | `EventBus` | at-least-once topics with one consumer per destination | Queues | SQLite outbox |
 | `Scheduler` | periodic ticks | cron triggers | intervals |
-| `Embedder`, `Reranker` | batch embed / rerank with quota signals | Workers AI, or an OpenAI-compatible endpoint | an OpenAI-compatible endpoint |
+| `Embedder`, `Reranker` | batch embed / rerank with quota signals | Workers AI, or an OpenAI-compatible endpoint | an OpenAI-compatible endpoint (`/embeddings`; `/rerank` in the shape vLLM, TEI and Jina serve) |
 | `Secrets` | named secrets | Worker secrets | environment |
 | `OAuthKV` | the OAuth library's storage | KV | SQLite |
 | `ForgeCredentials` | short-lived installation tokens and sign-in assertions | Kiwi Connect, or the deployment's own GitHub App | the same |
 | `Telemetry` | spans, structured logs, metrics | Workers logs and traces (OTLP export), OTLP metrics push | OpenTelemetry SDK |
 | `Clock`, `Random` | injected for determinism | runtime | runtime |
 
+How the ports are built:
+
+- **Platform-neutral logic lives once in `ports`**, over a synchronous SQLite primitive
+  (`SqlStore`) that both platforms provide natively (a Durable Object's `ctx.storage.sql`,
+  Node's `node:sqlite`): the shard actor (hydration into 64 KiB blocks, the `BlockSource`,
+  the memtable, the audit chain), the corpus coordinator (lease with fencing tokens,
+  pointer compare-and-set with lineage, commit → manifest, lint state, feedback, token
+  hashes, deny-list, audit anchors), the job table, the outbox, the tick dispatcher, the AI
+  lanes and the OpenAI-compatible transports. Adapters provide storage and transport only.
+- **Actors speak one versioned call.** The shard and corpus actors take a request envelope
+  `{v, op, …}` and answer `{ok, value} | {ok: false, error: {code, message}}`, so a
+  `PortError` survives RPC. Shapes change by expand and contract over two releases: a
+  release first reads the new version while still sending the current one, and only the
+  next release sends it. `RPC_RELEASES` records what each release sends and reads, and a
+  test holds every consecutive pair to reading what the other sends (a new Worker meeting
+  an old object, and the reverse). On Node the call is in-process but structured-cloned,
+  as Durable Object RPC copies it.
+- **The engine is opaque to the host**: the shard opens a `ShardEngine` per activated
+  manifest with a synchronous `BlockSource` and the live memtable, and passes query bytes
+  through (`query(op, request) → bytes`). Queries name their manifest; a shard serving
+  another one answers `stale_manifest`, so a two-phase query never mixes snapshots.
+- **Shards are fenced by the pointer generation.** `activate(manifest, generation,
+  segments)` refuses a generation older than the active one (`superseded`), so a late
+  activation never moves a shard back or drops newer blocks; `markFlushed(generation, …)`
+  drops memtable rows only for a manifest that is active or older. A block read checks
+  every block of its range is present and whole.
+- **Audit batches** are RFC 6962 Merkle trees chained by
+  `SHA-256(prevChain ‖ root ‖ seq ‖ count)`; the coordinator anchors each receipt and
+  refuses gaps and forks. A shard trims its batches only up to a receipt the coordinator
+  anchored (`trimAudit(anchoredReceipt)`), so an unanchored batch is never lost. Hashing is a synchronous SHA-256 so an actor never yields between
+  reading and writing its state.
+- **Job steps** see their attempt number; outputs are strings of at most 1 KiB. A job's
+  status carries its id, state, output and error, not its kind: a Workflow instance does
+  not return its parameters. On the job table each run holds a claim
+  (`<worker>:<run>`, a worker per loop); every step and outcome it writes is refused once
+  the claim is lost, a run that cannot renew its lease stops at its next step, and a job
+  that keeps losing its lease fails after `maxRuns` runs.
+- **Leases and the pointer**: every acquire mints a new fencing token, so two writers
+  sharing a holder name never both hold the lease; a commit published before (other than
+  the served one) is never a descendant, and going back to it takes an explicit re-root.
+- **Events** carry at most 64 KiB of data, measured as UTF-8 JSON.
+
+- **Module-scope state**: the lint rule `kiwi/no-module-state` (`eslint/no-module-state.js`)
+  holds `host/packages/*/src` and `apps/*/src` to this contract. Module-scope bindings are
+  `const`. Their initializers (and `export default`) are immutable expressions: literals;
+  template, unary, binary, logical and conditional expressions of immutable parts;
+  identifier and member reads; functions and classes; `Object.freeze(x)` where every object
+  or array literal inside `x` is frozen too (spreads of immutable values allowed); zod
+  schemas (call chains rooted at `z` imported from `zod`); and calls of module-local arrow
+  functions whose body is such an expression. Static class fields are `readonly` and
+  immutable, and static blocks are refused. Anything else (`new`, other calls, IIFEs,
+  `Object.create`, bare literals) lives on an instance.
+
 Cloudflare-specific notes:
+
+- **Jobs on Workflows**: one Workflow class runs every job kind; an instance is named
+  `job-<SHA-256 of the job id>` because instance ids allow only letters, digits, `_` and
+  `-`. Workflows keeps an instance only for its retention period, so each job also has a
+  durable record (`JobIndexDO`, one per job id): it is registered before the instance is
+  created and the run writes its outcome to it in a last step, so "the first input wins"
+  and the outcome hold without a time limit. A non-retryable step failure is recorded as the step's outcome and fails the job
+  outside the step, so the job keeps its error message and a replay fails the same way.
+- **Events on one queue**: a queue has one consumer, so a publish sends one message per
+  event and the consumer fans it out into one message per subscribed destination; each is
+  acknowledged, retried with backoff and dead-lettered to R2 on its own. Messages go as
+  JSON and are batched by count and by bytes within Queues' limits (128 KB a message,
+  256 KB and 100 messages a batch); a fan-out that keeps failing is dead-lettered to every
+  destination on its last attempt instead of being dropped by the platform.
+- **Telemetry**: spans and logs are structured JSON lines with OpenTelemetry field names,
+  which Workers Logs exports over OTLP; metrics are aggregated per invocation and pushed
+  as OTLP/HTTP JSON at `flush`, and written to Analytics Engine.
+- **Workers AI**: embeddings use `@cf/google/embeddinggemma-2` with `dimensions: 256` and
+  its task prefixes; rerank uses `@cf/baai/bge-reranker-base`. The quota is per account,
+  so the backfill budget (pauses after quota or rate signals, slots in flight) lives in
+  one `AiGateDO` that every isolate asks before a backfill call; the query lane is decided
+  in the isolate, so a person's query never waits on it. Error codes 3036 (allocation
+  used up) and 3040 (capacity) map to `quota` and `rate_limited`.
 
 - **One Worker** holds the server and every class, so a deployment is one `wrangler
   deploy`. A deploy resets Durable Object memory, not SQLite, so shards reload locally.
@@ -318,7 +394,9 @@ Two kinds of principal, three credentials, one access token on the wire.
 ## GitHub and Kiwi Connect
 
 A deployment uses the **Kiwi GitHub App**: users install it on the knowledge repository
-and grant its permissions (contents write, pull requests, checks, email read); the
+and grant its permissions (contents write, pull requests write, checks write, metadata read,
+the organisation permission members read, and the account permission email addresses read);
+the
 documentation requires branch protection on `main`. A GitHub App has one webhook URL and
 its installation tokens are signed with its private key, so the project runs **Kiwi
 Connect** (`apps/connect`, a Worker and a Durable Object):
@@ -339,6 +417,33 @@ Every token Connect mints is audited and visible to the deployment through `kiwi
 If Connect is down, builds, proposals and new sign-ins pause and queries keep working; the
 reconcile tick catches up. A deployment may instead configure **its own GitHub App**
 (`ForgeCredentials` reads its id and key from secrets) and skip Connect entirely.
+
+The protocol (`host/packages/connect-client`, which Connect and every deployment share;
+[apps/connect/README.md](../apps/connect/README.md) has the endpoints):
+
+- A deployment is identified by its **https origin** and its **ES256 key**. Signals and
+  assertions name the origin as their audience. Each one carries its own JOSE `typ`, so none
+  can be replayed as another.
+- **Registration** accepts only a GitHub user token issued to the Kiwi App (checked with
+  GitHub's token API before any installation's state is touched). The token's user must be
+  the installation's own account or an active owner of its organisation (a check GitHub
+  answers only for Apps holding members read). The deployment must then prove it holds the
+  key it registers: Connect sends a nonce to `<origin>/connect/verify`, and the answer must
+  be that nonce and installation signed with the key. The origin is https on the default
+  port; redirect URIs must be https URLs on it.
+- **Rate limits** count unauthenticated traffic per client IP and authenticated traffic per
+  installation (tokens, audit) or per GitHub user (registration), so failures never spend an
+  installation's allowance.
+- **Requests** to Connect are JWTs signed with the registered key. Each is bound to one
+  endpoint (`htu`), lives at most 60 s and is accepted once (`jti`). Token permissions never
+  exceed the App's.
+- **Signals** are JWTs signed with Connect's key, posted to `<origin>/connect/signal`.
+- **Sign-in** uses PKCE end to end. Connect redirects to the exact registered URI with the
+  assertion, which names the installation. The assertion's `nonce` binds it to the
+  deployment's `state` and PKCE challenge, so only the session that started the sign-in can
+  use it.
+- `ForgeCredentials` is defined in `connect-client`, with both implementations, until
+  `host/packages/ports` takes it over.
 
 ## Telemetry, audit and hooks
 

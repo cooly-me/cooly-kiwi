@@ -1,0 +1,29 @@
+// Kiwi Connect. Every value below is a placeholder for a fork or a local run; README.md
+// lists what each one is, the secrets set with `wrangler secret put`, and the GitHub App.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "kiwi-connect",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-03-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "vars": {
+    // Connect's own https origin (the custom domain the Worker is served on).
+    "CONNECT_ISSUER": "https://connect.example.org",
+    // The GitHub App's client id (public).
+    "GITHUB_CLIENT_ID": "Iv00example00000000",
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "CONNECT", "class_name": "ConnectDO" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ConnectDO"] }],
+  // Workers Rate Limiting. A namespace_id is a number chosen per account, not a resource
+  // to create; change them only if they clash with another Worker's on the account.
+  "ratelimits": [
+    { "name": "RL_IP", "namespace_id": "4801", "simple": { "limit": 300, "period": 60 } },
+    { "name": "RL_AUTH_FAIL", "namespace_id": "4802", "simple": { "limit": 30, "period": 60 } },
+    { "name": "RL_LOGIN", "namespace_id": "4803", "simple": { "limit": 30, "period": 60 } },
+    { "name": "RL_REGISTER", "namespace_id": "4804", "simple": { "limit": 5, "period": 60 } },
+  ],
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
+}
