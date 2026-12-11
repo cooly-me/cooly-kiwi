@@ -1,23 +1,22 @@
 import type { ForgeCredentials } from "@kiwi/connect-client";
-import { UnboundShardEngines, WasmEngine, type QuerySide } from "@kiwi/engine-wasm";
+import { WasmEngine, WasmShardEngines } from "@kiwi/engine-wasm";
 import {
   CryptoRandom,
   SystemClock,
   deadLettersToBlobStore,
   type Embedder,
-  type ShardEngineFactory,
+  type Reranker,
 } from "@kiwi/ports";
 import {
   BuildOrchestration,
   CoordinatorReplayGuard,
   LateJobRunner,
-  UnservedQueries,
+  ShardQueries,
   forgeCredentials,
   readConfig,
   type BuildDeps,
-  type QueryOrchestrator,
 } from "@kiwi/server";
-import { workersAiEmbedder } from "./ai.js";
+import { workersAiEmbedder, workersAiReranker } from "./ai.js";
 import { DurableLaneGate } from "./ai-gate.js";
 import { R2BlobStore } from "./blob-r2.js";
 import { DurableCorpusCoordinator, DurableShardHost } from "./durable.js";
@@ -30,31 +29,31 @@ import { WorkersTelemetry } from "./telemetry.js";
 import type { WorkerComponents } from "./worker.js";
 
 /**
- * A deployment's components on Workers over the engine's wasm build module: the build
+ * A deployment's components on Workers over the engine's wasm modules: the build
  * orchestration (builds, merges, backfills, PR checks, record flushes, GC, the reconcile
- * tick), proposals and record ingest, all made from the bindings of one invocation.
- *
- * The query side (the shard engine over the query module, and the server's query
- * orchestration) is given by `query`; without it, read tools are refused as unavailable.
+ * tick), proposals and record ingest over the build module; the read tools over the query
+ * module, through the shards (one instance of the query module per shard), with Workers AI
+ * as the query embedder and reranker. All made from the bindings of one invocation.
  */
 
 /** The plugin name the policy governs the embedder by: `plugin:embedder`. */
 export const EMBEDDER_NAME = "embedder";
+/** The plugin name the policy governs the reranker by: `plugin:reranker`. */
+export const RERANKER_NAME = "reranker";
 
 export interface WorkerComposition {
   /** The precompiled build module (`import module from "@kiwi/engine-wasm/kiwi_build.wasm"`). */
   readonly module: WebAssembly.Module;
-  /** The query side, when the deployment serves queries. */
-  readonly query?: {
-    readonly engine: QuerySide;
-    readonly orchestrator: QueryOrchestrator;
-    readonly shardEngines: ShardEngineFactory;
-  };
-  /** Replacements for tests: the forge, outbound HTTP to GitHub, the embedder. */
+  /** The precompiled query module (`@kiwi/engine-wasm/kiwi_query.wasm`): shards and queries. */
+  readonly queryModule: WebAssembly.Module;
+  /** The most live vectors one exact dense scan of a shard reads (the engine's default if unset). */
+  readonly denseCap?: number;
+  /** Replacements for tests: the forge, outbound HTTP to GitHub, the embedder, the reranker. */
   readonly forge?: () => Promise<ForgeCredentials | null>;
   readonly fetch?: typeof globalThis.fetch;
   readonly githubApi?: string;
   readonly embedder?: Embedder | null;
+  readonly reranker?: Reranker | null;
   /** Documents a build compiles before it reads the commit's archive (tests make it small). */
   readonly archiveThreshold?: number;
   /** Variables beside the bindings (tests name another corpus or repository). */
@@ -66,10 +65,7 @@ export function wasmWorkerComponents(
   env: KiwiEnv,
   composition: WorkerComposition,
 ): WorkerComponents & { readonly orchestration: BuildOrchestration } {
-  const engine = new WasmEngine(
-    composition.module,
-    composition.query === undefined ? {} : { query: composition.query.engine },
-  );
+  const engine = new WasmEngine(composition.module, { query: composition.queryModule });
   const runner = new LateJobRunner();
   const orchestration = new BuildOrchestration((): BuildDeps => {
     const variables = {
@@ -127,14 +123,35 @@ export function wasmWorkerComponents(
       orchestration.jobs.definitions,
     ),
   );
+  const query = new ShardQueries({
+    engine,
+    plugins: () => {
+      const reranker =
+        composition.reranker !== undefined
+          ? composition.reranker
+          : env.KIWI_AI === undefined
+            ? null
+            : workersAiReranker(
+                env.KIWI_AI as unknown as Parameters<typeof workersAiReranker>[0],
+                new DurableLaneGate(env.KIWI_AI_GATE, new SystemClock()),
+              );
+      return {
+        embedder: orchestration.context.deps.embedder,
+        reranker: reranker === null ? null : { port: reranker, name: RERANKER_NAME, network: true },
+      };
+    },
+  });
   return {
     engine,
-    query: composition.query?.orchestrator ?? new UnservedQueries(),
+    query,
     proposals: orchestration.proposals,
     ingest: orchestration.ingest,
     signals: orchestration.signals,
     jobs: orchestration.jobs,
-    shardEngines: composition.query?.shardEngines ?? new UnboundShardEngines(),
+    shardEngines: new WasmShardEngines(
+      composition.queryModule,
+      composition.denseCap === undefined ? {} : { denseCap: composition.denseCap },
+    ),
     orchestration,
   };
 }

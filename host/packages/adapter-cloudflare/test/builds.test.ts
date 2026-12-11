@@ -97,13 +97,14 @@ describe("record ingest over RPC", () => {
 });
 
 describe("the deployment module", () => {
-  it("serves over the wasm build module, and refuses read tools until a query side is bound", async () => {
+  it("serves over the wasm modules", async () => {
     const ctx = createExecutionContext();
     const health = await main.fetch(new Request("https://kiwi.example.com/healthz"), env, ctx);
     await waitOnExecutionContext(ctx);
     expect(health.status).toBe(200);
     const components = wasmWorkerComponents(env as KiwiEnv, {
       module: (await import("@kiwi/engine-wasm/kiwi_build.wasm")).default,
+      queryModule: (await import("@kiwi/engine-wasm/kiwi_query.wasm")).default,
     });
     expect(components.engine.revision).toMatch(/^compile-/);
     expect(components.orchestration.jobs.definitions.map((d) => d.kind)).toEqual([

@@ -103,6 +103,7 @@ describeKiwiServer("Node", async (): Promise<ServerHarness> => {
       await publishFakeSnapshot({
         coordinator: node.host.coordinator,
         blobs: node.host.blobs,
+        shards: node.host.shards,
         corpus,
         commit,
         files,

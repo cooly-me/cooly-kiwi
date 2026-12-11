@@ -13,8 +13,8 @@ import {
  * OpenTelemetry's field names (`trace_id`, `span_id`, `parent_span_id`, `severity_text`,
  * `attributes`, …); Workers Logs collects them and exports them over OTLP to any
  * destination. Metrics are aggregated in the instance and, at `flush`, pushed as OTLP/HTTP
- * JSON to a collector's `/v1/metrics` and written to Analytics Engine (which backs
- * `kiwi_admin stats`). Each instance aggregates its own metrics; nothing is module-wide.
+ * JSON to a collector's `/v1/metrics` and written to Analytics Engine (queried through its
+ * SQL API). Each instance aggregates its own metrics; nothing is module-wide.
  */
 export interface WorkersTelemetryOptions {
   readonly serviceName: string;

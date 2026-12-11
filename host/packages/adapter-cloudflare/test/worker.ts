@@ -1,12 +1,15 @@
 /**
  * The test Worker: the adapter's classes and the Worker entry over test components, in the
  * shape of the deployment's module (`src/main.ts`): the fake engine's server components for
- * the server suite, and the build orchestration over the real wasm build module against a
- * fake GitHub for the build suite, with the conformance jobs and probe shards the port
- * suites use.
+ * the server suite, and the components over the real wasm modules against a fake GitHub for
+ * the build and query suites, with the conformance jobs and probe shards the port suites
+ * use. Each shard opens the engine its manifest is for.
  */
 import buildModule from "@kiwi/engine-wasm/kiwi_build.wasm";
-import type { Embedder } from "@kiwi/ports";
+import queryModule from "@kiwi/engine-wasm/kiwi_query.wasm";
+import { FakeShardEngineFactory, decodeFakeManifest } from "@kiwi/engine/testing";
+import { WasmShardEngines } from "@kiwi/engine-wasm";
+import type { Embedder, ShardEngine, ShardEngineContext, ShardEngineFactory } from "@kiwi/ports";
 import { conformanceJobs } from "@kiwi/ports/conformance";
 import { ProbeEngineFactory } from "@kiwi/ports/testing";
 import { FAKE_GITHUB_API, FakeEmbedder, FakeGitHub, fakeComponents } from "@kiwi/server/testing";
@@ -49,10 +52,11 @@ const embedder: Embedder = {
   embed: (texts: readonly string[]) => buildState.embedder.embed(texts),
 };
 
-/** The build orchestration over the wasm build module, against the fake GitHub. */
+/** The components over the wasm modules, against the fake GitHub. */
 export const buildComponents = (env: KiwiEnv) =>
   wasmWorkerComponents(env, {
     module: buildModule,
+    queryModule,
     forge: async () => buildState.github.credentials(),
     fetch: (input, init) => buildState.github.fetch(input, init),
     githubApi: FAKE_GITHUB_API,
@@ -65,8 +69,34 @@ export const buildComponents = (env: KiwiEnv) =>
       KIWI_GITHUB_CLIENT_ID: "client",
       KIWI_INSTALLATION_ID: "42",
       KIWI_REPOSITORY: buildState.github.repository,
+      KIWI_CURSOR_SECRET: "a-test-secret-for-sealing-cursors-only",
     },
   });
+
+/**
+ * The shards of every suite: a manifest the blob store does not hold is a port suite's probe;
+ * a fake engine's manifest is the server suite's; any other is the real engine's.
+ */
+class TestShardEngines implements ShardEngineFactory {
+  readonly #probe = new ProbeEngineFactory();
+  readonly #fake = new FakeShardEngineFactory();
+  readonly #wasm = new WasmShardEngines(queryModule);
+
+  async open(context: ShardEngineContext): Promise<ShardEngine> {
+    let manifest: Uint8Array;
+    try {
+      manifest = await context.loadManifest();
+    } catch {
+      return this.#probe.open(context);
+    }
+    try {
+      decodeFakeManifest(manifest);
+      return this.#fake.open(context);
+    } catch {
+      return this.#wasm.open(context);
+    }
+  }
+}
 
 /** The fake server components, the build jobs and tasks, the conformance jobs, probe shards. */
 export const components = (env: KiwiEnv): WorkerComponents => {
@@ -76,7 +106,7 @@ export const components = (env: KiwiEnv): WorkerComponents => {
   const builds = buildComponents(env);
   return {
     ...fake,
-    shardEngines: new ProbeEngineFactory(),
+    shardEngines: new TestShardEngines(),
     jobs: {
       definitions: [...builds.jobs.definitions, ...conformanceJobs()],
       tasks: builds.jobs.tasks ?? [],

@@ -221,6 +221,7 @@ The deployment's own configuration: on Cloudflare, the Worker's `vars` and secre
 | --- | --- |
 | `KIWI_CONNECT_KEY` | The deployment's ES256 private key, a P-256 JWK, with `connect`. |
 | `KIWI_GITHUB_APP_KEY`, `KIWI_GITHUB_CLIENT_SECRET`, `KIWI_GITHUB_WEBHOOK_SECRET` | Your own App's private key (PEM), client secret and webhook secret, with `github-app`. |
+| `KIWI_CURSOR_SECRET` | The key material cursors are sealed with (32 random bytes or more). Optional with a forge: without it, the key is derived from `KIWI_CONNECT_KEY` or `KIWI_GITHUB_APP_KEY`; with `KIWI_FORGE=none` an answer that needs a cursor is refused until it is set. Changing it ends every cursor in flight. |
 | `KIWI_USER_*` | The secrets `.kiwi/kiwi.toml` names. |
 
 The Node process also reads:
@@ -334,9 +335,10 @@ A call record (`kind: "call"`, CloudEvent type `kiwi.audit`):
 | `snapshot` | always: the commit the answer is pinned to, empty when no snapshot was consulted |
 | `principal`, `client`, `credential`, `channel` | always; `credential` is `grant:<id>`, `token:<id>` or `stdio`, `channel` is `oauth`, `token` or `stdio` |
 | `tool`, `status`, `latency_ms` | always; `status` is `ok`, `refused` or `failed` |
-| `ids`, `docs` | the stable ids and document paths of the atoms returned, named or changed; only ever of atoms the caller can see |
+| `ids`, `docs` | the stable ids and document paths of the atoms returned, named or changed (qualified `namespace:id` when the call read several corpora); only ever of atoms the caller can see |
 | `results`, `blocked`, `tokens`, `budget` | items returned, matches withheld by the policy (a count only), tokens of the answer, the budget applied |
-| `degraded` | when the answer fell back to lexical search |
+| `degraded` | when the answer fell back to lexical search (the same call also emits a `kiwi.ai.degraded` event naming the corpora it degraded) |
+| `corpora` | when the call read several corpora (a repository and its record corpora): each corpus's `namespace`, its `sections`, `blocked` and `degraded` |
 | `queries` | only with `[telemetry] record_requests` |
 | `reference` | on a `failed` call: the reference the caller was given |
 | `reason` | on a `refused` call: why, in a word |
@@ -348,6 +350,8 @@ An event record (`kind: "event"`) has `v`, `ts`, `corpus`, `type` (for example
 ## Pinned citations
 
 `kiwi://atom/{id}@{rev}` names a snapshot in full or by at least seven hex digits (after
-`dir:` for a directory snapshot). A server of a commit serves the snapshots of that
+`dir:` for a directory snapshot); the id is percent-encoded in the URI (`guide%2Fa`). A
+server reads it in the newest snapshot its corpus published for that commit, under the
+current policy; a prefix two published commits share names neither. A server of a commit serves the snapshots of that
 commit's ancestors only, never another branch or a directory snapshot; a server of a
 directory serves directory snapshots only.
