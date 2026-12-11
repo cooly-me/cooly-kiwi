@@ -82,7 +82,8 @@ crates/
   kiwi-index     BM25F, dense (binary + int8), live statistics, fusion, trigram, paragraph hashes
   kiwi-lint      rules with dependency keys; lint state
   kiwi-engine    build planner (delta, merge, key checks), query executor over a BlockSource
-  kiwi-wasm      wasm-bindgen bindings of kiwi-engine (the only crate built for wasm32)
+  kiwi-wasm      wasm-bindgen bindings of kiwi-engine: a build module and a query module
+                 without the compiler
   kiwi-cli       the native authoring CLI
 host/                      pnpm workspace
   packages/ports           port interfaces and their conformance suites
@@ -111,18 +112,23 @@ The wasm API is small and sans-IO:
 | `plan(manifest, tree)` | the served manifest, the commit's tree (path, blob id) and its governance files | which documents compile (with their compile keys and `KIWIOWNERS` defaults), how many keep their place, which are removed |
 | `compile_key(input)` | path, bytes hash (the blob id), defaults, compile config | the content-addressed key |
 | `compile(input)` | path, bytes, KIWIOWNERS defaults, compile config | a `CompiledDoc` (bytes) |
-| `passages(doc)` | a `CompiledDoc` | each atom's text to embed, its access chain and the hash its vector is supplied under |
+| `passages(doc, governance, embedder)` | a `CompiledDoc`, governance, the embedder | the text of each atom the embedder's policy lets it read, and the hash its vector is supplied under |
+| `kept_passages(manifest, paths, embedder)` | the served manifest, a plan's `refresh`, over a `BlockSource` | the same for kept documents, read from their segments |
 | `assemble(plan)` | previous manifest, compiled docs, removed paths, governance, vectors by passage hash, the previous segments over a `BlockSource` | new segment bytes, new manifest bytes, key-check result, lint delta, whether a merge is due |
+| `backfill(manifest, embedder, vectors)` | the served manifest, vectors by passage hash, over a `BlockSource` | a delta rewriting the vectors of kept documents (no compile), new manifest |
 | `merge(manifest, segments)` | a manifest and its segment readers | merged base segment, new manifest |
 | `manifest_summary(manifest)` | a manifest | its segments (to hydrate), lineage, lint state |
 | `view(governance, identity)` | the manifest's governance, an identity | an opaque view (allowed classes) |
+| `embedder_classes(manifest, embedder)` | a manifest, the embedder | the classes the embedder may read: their atoms have vectors, and only they are scanned densely |
 | `shard_stats(view, query)` | a view and parsed queries, over a `BlockSource` | per-shard live statistics (phase 1) |
 | `shard_search(view, query, stats)` | the same, plus global statistics | scored candidates (phase 2) |
 | `read`, `map`, `trace`, `literal` | view, ids or scopes, budget, over a `BlockSource` | the tool answer parts |
 | `fuse`, `cut` | per-shard candidates, budget | the final, budget-cut answer |
 
 Key checks and lint read other documents' keys and edges, so `assemble` reads the
-previous segments by range through the same `BlockSource` queries use.
+previous segments by range through the same `BlockSource` queries use. `kiwi-wasm` builds
+two modules: the build module (everything above `view`) and the query module, which has
+no compiler and no tokenizer data; a shard loads only the query module.
 
 `BlockSource` is a synchronous `read(segment, offset, len) -> bytes`, backed by SQLite in
 both hosts (a Durable Object's storage on Cloudflare, a file on Node). Shards hydrate
@@ -137,10 +143,13 @@ store.
 - **Segments** hold a group of whole documents, sorted by path: the document and atom
   tables (L0, L1, token counts, chain hash), L2 bodies compressed per block
   (`lz4_flex`), postings by term partitioned by class, field lengths, binary and int8
-  vectors laid out by class, the key FST, symbolic outgoing edges and the reverse-edge
-  table keyed by target, the glossary, paragraph hashes, and the trigram index. Each
-  section has an offset in the header so it can be read by range, and the document and
-  atom tables are record tables, so one record is two small reads. A segment is a pure
+  vectors laid out by class, the key dictionary, symbolic outgoing edges and the
+  reverse-edge table keyed by target, the glossary, paragraph hashes, and the trigram
+  index. Each section has an offset in the header so it can be read by range; the
+  document, atom and glossary tables are record tables (one record is two small reads),
+  and the term, key and reverse-edge dictionaries are keyed tables of 64-entry blocks
+  with a sparse index of first keys, so a lookup reads a few small ranges, never a whole
+  section. A segment is a pure
   function of its documents: a merge of every segment is byte-identical to a fresh
   build's base.
 - **Edges are symbolic**: an edge stores the folded key it names, never a position, and
@@ -153,15 +162,29 @@ store.
   (`policy.cedar`, `principals.yaml`, `KIWIOWNERS`, `kiwi.toml`); lineage (`commit`,
   `parent`); the path → blob table (each document's blob id and compile key, and the
   governance files' blobs); each document's contribution to the live statistics and its
-  `review_by`; the lint state (findings with their dependency keys); for a record
-  corpus, the governance hash it uses.
+  `review_by`; the lint state (findings with their dependency keys); the embedder (name,
+  model, dimensions, network, and the classes its policy let it read) and per document
+  how many atoms want a vector and how many have one; for a record corpus, the
+  governance hash it uses.
 - **Classes** are identified by the hash of their access chain (the first 16 bytes of
   its BLAKE3), never by rank, so adding a chain renumbers nothing.
 - **Two tiers**: one base segment plus at most N deltas (default 8). Past N, or past a
   tombstone ratio, the deltas and base are merged into a new base.
-- **Versions**: `format_revision` (how segments are read) and `compile_revision` (how
-  documents compile, including the analyzer) are separate. The engine reads format N−1 and
-  re-encodes in the background. "Byte-identical" is defined within one engine version.
+- **Versions**: `format_revision` (how segments and manifests are read) and
+  `compile_revision` are separate. The compile revision covers everything a segment is
+  derived with: how documents compile, the analyzer, the index derivations (plain text,
+  trigrams, paragraph hashes, passages, quantisation, key folding) and how access is
+  matched; a snapshot of another compile revision or configuration is rebuilt in full,
+  and an incremental assembly on it is refused. The engine reads format N−1 (the manifest
+  reader does) and re-encodes in the background. "Byte-identical" is defined within one
+  engine version.
+- **Vectors** belong to an embedder: each is supplied under the hash of the embedder's
+  model, the dimensions and the passage, and only for atoms whose class the embedder's
+  policy allows. An atom whose vector the embedder could not give (it was down) is
+  counted as missing; a build re-indexes, from its segment and without compiling, every
+  kept document whose vectors are missing, whose classes the policy now allows or denies,
+  or whose embedder changed (`refresh`), so once the embedder answers the snapshot is the
+  one a fresh build would make.
 
 ## Incremental builds
 
@@ -224,6 +247,9 @@ binding on the same platform account.
 2. **Two-phase scatter** across a corpus's shards: phase 1 gathers the view's live
    statistics (df counts only live postings in allowed classes; N and lengths from live
    statistics), phase 2 scores with the global statistics. Float sums run in a fixed order.
+   A partition stores its posting count, which is its live document frequency when its
+   segment has no tombstones; otherwise the count walks the partition, skipping
+   tombstoned atoms (bounded by the partition, and merges bound the dead share).
    Results do not depend on the shard layout.
 3. **BM25F** over breadcrumb, title, abstract and body, with per-language analyzers
    (Vietnamese: syllables plus syllable bigrams, and a diacritic-folded field).
@@ -475,9 +501,12 @@ Three streams, three open standards, never mixed:
   `[records]`, read by the server; any other key is an error),
   `principals.yaml` (`principals`: people with `sso` and GitHub ids or emails, agents
   with `kind: agent` and an `owner`, each with its groups; `clients` with their label
-  grants; `default_client` and `dynamic` grants; `admins`), `policy.cedar` (whose
-  context carries the `client` and the `channel`) with `policy.tests.yaml`,
-  `KIWIOWNERS`.
+  grants; `default_client` and `dynamic` grants; `admins`), `policy.cedar` with
+  `policy.tests.yaml`, `KIWIOWNERS`. The policy must validate against the Kiwi Cedar
+  schema (principals `Kiwi::User` with `groups` and `kind` in `Kiwi::Group`s, resources
+  `Kiwi::Content` with `label` and `groups`, actions `read`, `propose`, `merge`, a context
+  with `client` and `channel`); one that names anything else is refused, so a condition
+  on an attribute that does not exist can never fail open.
 - **Deployment configuration**: hostname, jurisdiction, platform secrets. On Cloudflare
   this is the Worker's configuration; on Node, environment variables.
 

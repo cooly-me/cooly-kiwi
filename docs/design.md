@@ -70,7 +70,8 @@ returns. A build of a commit on top of the served snapshot:
    the files of a directory the same way). Each document's **compile key** is the hash
    of everything its compilation depends on: its path, its blob id, the access and
    default owner `KIWIOWNERS` gives its path, and the compile configuration (atom
-   sizes and the compile revision, which covers the analyzer). A document whose key
+   sizes and the compile revision, which covers the analyzer, the index derivations and
+   how access is matched). A document whose key
    equals the key it was compiled under keeps its place; the others compile; paths no
    longer in the tree are removed. So an edit compiles one document, a `KIWIOWNERS`
    change exactly the documents whose defaults changed, a policy or principals change
@@ -84,8 +85,9 @@ returns. A build of a commit on top of the served snapshot:
 3. **Assembles** (`assemble.rs`): the compiled documents become one **delta segment**;
    their old versions, and removed documents, become **tombstones** in the segments
    that hold them. Atoms are analysed for BM25F, and the dense vectors the host
-   supplies (keyed by the hash of each atom's passage, embedded under the embedder's
-   own policy) are quantised. Then:
+   supplies are quantised (see *Vectors* below). Kept documents whose vectors must
+   change are re-indexed from their segment into the same delta, without a compile.
+   Then:
    - **key checks** look up only the new documents' ids, aliases, document ids and
      paths, in every segment, ignoring tombstoned atoms: an id that names two atoms
      fails the build, and the served snapshot keeps serving;
@@ -134,12 +136,18 @@ single records, it needs:
 | documents, atoms | record tables (readable one record at a time): path, id, title, metadata, blob, compile key; and per atom its id, anchor, parent, L0, L1, token counts, content hash, class |
 | bodies | L2 text in `lz4` blocks of about 32 KiB; one body is one block read |
 | field lengths | per atom, the analysed length of title, breadcrumb, abstract and body |
-| postings | BM25F postings: an FST from term to its partitions by (class, field), each a list of (local id gap, frequency) varints |
+| postings | BM25F postings: a keyed table from term to its partitions by (class, field), each its posting count and a list of (local id gap, frequency) varints |
 | vectors | binary codes (256 bits) and int8 values with a scale, laid out by class |
 | trigrams | lowercased byte trigrams within lines, to the atoms that contain them, for literal search |
 | paragraph hashes | the hash of each paragraph of each atom, to find a cited paragraph again at another revision |
-| keys | an FST from folded key (ids, aliases, paths, document ids, titles, headings, glossary terms) to atoms, each with the kinds of the key |
-| edges, reverse edges | outgoing edges by source atom, and an FST from target key to the edges that name it |
+| keys | a keyed table from folded key (ids, aliases, paths, document ids, titles, headings, glossary terms) to atoms, each with the kinds of the key |
+| edges, reverse edges | outgoing edges by source atom, and a keyed table from target key to the edges that name it |
+
+A **keyed table** holds its entries sorted by key in blocks of 64, behind a sparse index
+of each block's first key: a lookup binary-searches the index one key at a time and reads
+one block, a few small ranges whatever the table's size. An atom's plain text is a
+function of its stored body, so every index of a document (terms, lengths, trigrams,
+paragraph hashes, passages) can be derived again from its segment alone.
 | glossary | each definition: term, aliases, atom |
 
 Edges are **symbolic**: a link, a reference or an id written in the text keeps the
@@ -171,8 +179,27 @@ Statistics are integers summed in a fixed order, so a query's view (the allowed
 classes) gives the same document counts and average lengths whatever the segment
 layout. Formats carry two revisions: `format_revision` (how segments and manifests are
 read; a reader accepts the previous one too) and `compile_revision` (how documents
-compile, including the analyzer). "Byte-identical" is defined within one engine
-version.
+compile, how atoms are analysed and indexed, and how access is matched; a snapshot of
+another one is rebuilt in full). "Byte-identical" is defined within one engine version.
+
+**Vectors.** The embedder is a principal (`plugin:<name>`, on the `network` or `local`
+channel): only atoms of classes its policy lets it read are ever given to it, and only
+they get a vector. The host embeds the passages the engine lists (`passages`,
+`kept_passages`) and supplies each vector under the hash of the embedder's model, the
+dimensions and the passage text, so vectors of two models or two texts never mix. The
+manifest records the embedder and the classes it may read, and per document how many
+atoms want a vector and how many have one. An atom whose vector the embedder could not
+give (it was down, or over quota) is built lexical-only and counted as missing; the next
+build, or a `backfill`, re-indexes from its segment, without compiling, every kept
+document whose vectors are missing, whose classes the policy now allows or denies, or
+whose embedder or model changed. Once the embedder answers, the snapshot is the one a
+fresh build would make (the equivalence test makes the embedder unavailable and changes
+its policy and model at random).
+
+**Untrusted bytes.** Every reader checks its bounds and arithmetic, caps an `lz4`
+block's claimed size by what `lz4` can expand to, and answers corrupt bytes with an
+error; a property test feeds corrupted and random segments, manifests and compiled
+documents to every reader.
 
 ## Atoms and zoom levels
 
@@ -872,10 +899,10 @@ parallel for the fresh build.
 
 | Atoms | Fresh: compile / assemble | One-file change | of which plan | Lint subjects | Manifest | Merge |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 10,000 | 473 ms / 457 ms | 4.1 ms | 0.3 ms | 37 | 165 KiB | 117 ms |
-| 100,000 | 4.39 s / 4.80 s | 12.0 ms | 3.6 ms | 37 | 1.6 MiB | 1.36 s |
+| 10,000 | 398 ms / 584 ms | 7.9 ms | 0.7 ms | 37 | 173 KiB | 149 ms |
+| 100,000 | 4.41 s / 5.35 s | 15.4 ms | 5.5 ms | 37 | 1.7 MiB | 1.36 s |
 
-Ten times the corpus costs a one-file change three times as much: what remains in
+Ten times the corpus costs a one-file change twice as much: what remains in
 proportion to the corpus is the manifest's document table (read, rebuilt and written
 once per build, about half a microsecond per document) and the plan's lookup of each
 path. The merge, which runs after 8 deltas, rewrites the live documents.

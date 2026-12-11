@@ -68,6 +68,26 @@ plugins, and `(unidentified)`, `(dynamic)` and `plugin` for clients. Cedar sees 
 principal as a `Kiwi::User` with `groups` and `kind` (`person`, `agent`, or `unknown`
 for an id not listed), and a context with the `client` and the `channel`.
 
+`policy.cedar` must validate, in Cedar's strict mode, against this schema; a policy that
+names any other attribute, action or entity type is refused when the snapshot is built:
+
+```cedar
+namespace Kiwi {
+  entity Group;
+  entity User in [Group] { groups: Set<String>, kind: String };
+  entity Content { label: String, groups: Set<String> };
+  action read, propose, merge appliesTo {
+    principal: [User],
+    resource: [Content],
+    context: { client: String, channel: String }
+  };
+}
+```
+
+The embedder is the principal `plugin:<name>` with the client `plugin` and the channel
+`network` (or `local` for an embedder on the same machine): a `permit` on
+`context.client == "plugin"` decides what it may embed.
+
 ## `KIWIOWNERS`
 
 One rule per line: a path pattern, then declarations. `#` starts a comment.
