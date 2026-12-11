@@ -277,11 +277,23 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
     it("reads from the archive only files whose Git blob id is the tree's", async () => {
       const harness = await make();
       harness.github.damagedInArchive.add("guide/b.md");
-      const sha = await first(harness);
+      // Documents of their own, so no other test's compile cache holds them.
+      const docs = Object.fromEntries(
+        Object.entries(BUILD_DOCS).map(([path, text]) => [
+          path,
+          `${text}\nOf ${harness.corpus}.\n`,
+        ]),
+      );
+      const sha = harness.github.commit("main", { ...governanceOf(harness), ...docs });
+      expect((await push(harness, sha)).state).toBe("succeeded");
       const pointer = await head(harness);
       expect(pointer.commit).toBe(sha);
-      const blobs = harness.github.requests.filter((r) => r.includes("/git/blobs/"));
-      // The damaged file alone is read again, by its blob; the others came in the archive.
+      // The governance files are read by blob before the archive; after it, the damaged file
+      // alone is read again, by its blob: the others came in the archive.
+      const requests = harness.github.requests;
+      const archive = requests.findIndex((r) => r.includes("/tarball/"));
+      expect(archive).toBeGreaterThan(0);
+      const blobs = requests.slice(archive).filter((r) => r.includes("/git/blobs/"));
       expect(blobs).toHaveLength(1);
       const info = await manifestInfo(harness, pointer.manifest);
       const b = info.docs.find(([path]) => path === "guide/b");
