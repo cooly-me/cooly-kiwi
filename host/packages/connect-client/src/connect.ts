@@ -7,6 +7,7 @@ import { ConnectKeys } from "./jwks.js";
 import { importSigningKey, signJwt, type DeploymentKey, type SigningKey } from "./keys.js";
 import {
   CLOCK_SKEW_SECONDS,
+  signInSecrets,
   IDENTITY_TYP,
   REQUEST_MAX_LIFETIME_SECONDS,
   REQUEST_TYP,
@@ -38,6 +39,7 @@ import {
   type ForgeSignal,
   type InstallationToken,
   type ReplayGuard,
+  type SignInOptions,
   type SignInSession,
   type SignInStart,
   type TokenRequest,
@@ -349,9 +351,8 @@ export class ConnectForgeCredentials implements ForgeCredentials {
     return signal;
   }
 
-  async beginSignIn(redirectUri: string): Promise<SignInStart> {
-    const state = randomToken(32);
-    const verifier = randomToken(32);
+  async beginSignIn(redirectUri: string, options: SignInOptions = {}): Promise<SignInStart> {
+    const { state, verifier } = signInSecrets(options);
     const url = new URL(`${this.issuer}/login`);
     url.searchParams.set("installation_id", String(this.options.installationId));
     url.searchParams.set("redirect_uri", redirectUri);
