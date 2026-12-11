@@ -35,7 +35,6 @@ export type JobState = "queued" | "running" | "succeeded" | "failed";
 
 export interface JobStatus {
   readonly id: string;
-  readonly kind: string;
   readonly state: JobState;
   /** The job's result once it succeeded. */
   readonly output: string | null;
@@ -318,7 +317,6 @@ function jobStatus(row: SqlRow): JobStatus {
   const state = asString(row.state);
   return {
     id: asString(row.id),
-    kind: asString(row.kind),
     state: state === "queued" || state === "running" || state === "succeeded" ? state : "failed",
     output: asOptionalString(row.output),
     error: asOptionalString(row.error),

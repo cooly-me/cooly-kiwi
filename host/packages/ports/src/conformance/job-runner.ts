@@ -94,11 +94,10 @@ export function describeJobRunner(
       const { runner, settle } = await make();
       const id = `corpus/${uniqueName("echo")}`;
       const started = await runner.start("echo", id, { value: 42 });
-      expect(started).toMatchObject({ id, kind: "echo" });
+      expect(started.id).toBe(id);
       expect(["queued", "running", "succeeded"]).toContain(started.state);
       expect(await settle(id)).toEqual({
         id,
-        kind: "echo",
         state: "succeeded",
         output: `a:42|b|${id}`,
         error: null,
