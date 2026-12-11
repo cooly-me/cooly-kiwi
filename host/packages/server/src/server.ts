@@ -655,6 +655,7 @@ export class KiwiServer {
           await provider.purgeExpiredData({ OAUTH_KV: this.#deps.oauthKV }, { batchSize: 100 });
         },
       },
+      ...(this.#deps.components.jobs.tasks ?? []),
     ];
   }
 

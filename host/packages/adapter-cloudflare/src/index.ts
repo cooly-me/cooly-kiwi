@@ -31,6 +31,7 @@ export * from "./ai.js";
 export * from "./ai-gate.js";
 export * from "./job-index.js";
 export * from "./blob-r2.js";
+export * from "./compose.js";
 export * from "./durable.js";
 export * from "./env.js";
 export * from "./events.js";

@@ -10,6 +10,7 @@ export default tseslint.config(
       "target/**",
       "**/*.generated.*",
       "**/.wrangler/**",
+      "host/packages/engine-wasm/wasm/**",
     ],
   },
   js.configs.recommended,

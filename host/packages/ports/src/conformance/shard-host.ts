@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { GENESIS_CHAIN, merkleRoot, verifyAuditBatches } from "../audit.js";
+import { blake3Hex } from "../blake3.js";
 import { putContentAddressed, type BlobStore } from "../blob-store.js";
 import { fromUtf8, sha256Hex, utf8 } from "../bytes.js";
 import { isPortError } from "../errors.js";
@@ -123,6 +124,15 @@ export function describeShardHost(
       await expect(shard.hydrate([`segments/${"f".repeat(64)}`])).rejects.toSatisfy((e) =>
         isPortError(e, "not_found"),
       );
+      // An engine segment (`<id>.seg`) is addressed by BLAKE3.
+      const engineKey = `segments/${blake3Hex(utf8("expected"))}.seg`;
+      await harness.blobs.put(engineKey, utf8("tampered"));
+      await expect(shard.hydrate([engineKey])).rejects.toSatisfy((e) =>
+        isPortError(e, "integrity"),
+      );
+      const good = `segments/${blake3Hex(utf8("an engine segment"))}.seg`;
+      await harness.blobs.put(good, utf8("an engine segment"));
+      expect((await shard.hydrate([good])).fetched).toEqual([good]);
     });
 
     it("hydrates concurrently without duplicating blocks", async () => {

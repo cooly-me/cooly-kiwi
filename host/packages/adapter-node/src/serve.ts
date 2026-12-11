@@ -22,8 +22,14 @@ import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/s
 import { assertPublicEndpoint, publicHttpAgents } from "./public-fetch.js";
 import { OtelTelemetry, otlpExporters } from "./telemetry.js";
 
-/** The components of a deployment on Node, with the engine its shards open. */
-export type NodeComponents = KiwiComponents & { readonly shardEngines: ShardEngineFactory };
+/**
+ * The components of a deployment on Node, with the engine its shards open. `attach` hands
+ * them the deployment once its ports exist (the job runner registers their job kinds first).
+ */
+export type NodeComponents = KiwiComponents & {
+  readonly shardEngines: ShardEngineFactory;
+  readonly attach?: (node: KiwiNode) => void;
+};
 
 export interface KiwiNodeOptions {
   /** The deployment's variables and secrets (`KIWI_ORIGIN`, `KIWI_CONNECT_KEY`, …). */
@@ -126,6 +132,7 @@ export class KiwiNode {
   /** Builds the deployment and applies its telemetry destinations; call `run` to start its loops. */
   static async create(options: KiwiNodeOptions): Promise<KiwiNode> {
     const node = new KiwiNode(options);
+    options.components.attach?.(node);
     await node.refreshConsumers();
     return node;
   }

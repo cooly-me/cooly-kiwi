@@ -40,7 +40,24 @@ describe("configuration", () => {
       origin: "https://kiwi.example.com",
       corpus: "default",
       forge: { kind: "connect", connectUrl: "https://connect.example", installationId: 7 },
+      repository: null,
+      branch: "main",
     });
+    expect(
+      readConfig({
+        KIWI_ORIGIN: "http://localhost:8787",
+        KIWI_FORGE: "none",
+        KIWI_REPOSITORY: "acme/knowledge",
+        KIWI_BRANCH: "release",
+      }),
+    ).toMatchObject({ repository: "acme/knowledge", branch: "release" });
+    expect(() =>
+      readConfig({
+        KIWI_ORIGIN: "http://localhost:8787",
+        KIWI_FORGE: "none",
+        KIWI_REPOSITORY: "x",
+      }),
+    ).toThrow(ConfigError);
     expect(readConfig({ KIWI_ORIGIN: "http://localhost:8787", KIWI_FORGE: "none" }).origin).toBe(
       "http://localhost:8787",
     );

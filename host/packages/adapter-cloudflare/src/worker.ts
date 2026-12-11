@@ -1,6 +1,9 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
 import {
   DeferredEventBus,
   KiwiServer,
+  type IngestAnswer,
+  type RecordIngest,
   TELEMETRY_DELIVERY,
   readConfig,
   type KiwiComponents,
@@ -19,13 +22,16 @@ import { WorkersTelemetry } from "./telemetry.js";
  * components:
  *
  * ```ts
- * const components = (env: KiwiEnv): WorkerComponents => wasmComponents(env);
+ * const components = (env: KiwiEnv) => wasmWorkerComponents(env, { module: buildModule });
  * export { CorpusDO, JobIndexDO, AiGateDO } from "@kiwi/adapter-cloudflare";
  * export class ShardDO extends KiwiShardDO {
  *   constructor(ctx: DurableObjectState, env: KiwiEnv) { super(ctx, env, components(env).shardEngines); }
  * }
  * export class KiwiJobs extends KiwiJobsWorkflow {
  *   constructor(ctx: ExecutionContext, env: KiwiEnv) { super(ctx, env, components(env).jobs.definitions); }
+ * }
+ * export class KiwiIngest extends KiwiIngestEntrypoint {
+ *   constructor(ctx: ExecutionContext, env: KiwiEnv) { super(ctx, env, components(env).orchestration.ingest); }
  * }
  * export default Object.freeze({
  *   fetch: (request: Request, env: KiwiEnv, ctx: ExecutionContext) => handleFetch(components(env), request, env, ctx),
@@ -171,4 +177,30 @@ export async function handleScheduled(
     });
   }
   ctx.waitUntil(server.runtime.flushTelemetry());
+}
+
+/**
+ * Record ingest over RPC, for a Worker on the same account with a Service Binding to this
+ * one: `env.KIWI.ingest("tickets", "sync-bot", {op: "write", records: [...]})`. The binding
+ * is the credential; the caller names a principal of the served directory.
+ */
+export class KiwiIngestEntrypoint extends WorkerEntrypoint<KiwiEnv> {
+  readonly #ingest: RecordIngest | null;
+
+  constructor(ctx: ExecutionContext, env: KiwiEnv, ingest: RecordIngest | null) {
+    super(ctx, env);
+    this.#ingest = ingest;
+  }
+
+  async ingest(corpus: string, principal: string, body: unknown): Promise<IngestAnswer> {
+    if (this.#ingest === null) {
+      return {
+        ok: false,
+        status: 404,
+        error: "not_found",
+        message: "this deployment takes no records",
+      };
+    }
+    return this.#ingest.rpc(corpus, principal, body);
+  }
 }

@@ -19,4 +19,7 @@
   "kv_namespaces": [{ "binding": "KIWI_OAUTH_KV", "id": "kiwi-test-oauth" }],
   "queues": { "producers": [{ "binding": "KIWI_EVENTS", "queue": "kiwi-test-events" }] },
   "workflows": [{ "binding": "KIWI_JOBS", "name": "kiwi-test-jobs", "class_name": "KiwiJobs" }],
+  "services": [
+    { "binding": "KIWI_SELF", "service": "kiwi-adapter-test", "entrypoint": "KiwiIngest" },
+  ],
 }

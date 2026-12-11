@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "build")]
 pub mod build;
 #[cfg(feature = "build")]
+pub mod host;
+#[cfg(feature = "build")]
 pub use build::*;
 
 /// An error crossing the boundary, as text.

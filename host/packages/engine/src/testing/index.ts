@@ -1,4 +1,5 @@
 import {
+  blake3Hex,
   fromUtf8,
   sha256Hex,
   utf8,
@@ -17,17 +18,25 @@ import {
   type ClientGrant,
   type CompileKeyInput,
   type Directory,
+  type DocFacts,
+  type EmbedderSpec,
   type DirectoryPrincipal,
   type EngineBuild,
   type EngineIdentity,
   type EngineQuery,
+  type IdClaim,
   type FusedAnswer,
   type Governance,
   type KiwiEngine,
   type KiwiOwnersDefaults,
+  type ManifestInfo,
   type ManifestSummary,
   type Passage,
   type PlanInput,
+  type PolicyCaseResult,
+  type ProposeOutcome,
+  type ProposeRequest,
+  type ProposeTarget,
   type QueryOp,
   type SnapshotSource,
   type View,
@@ -115,9 +124,9 @@ export function decodeFakeManifest(bytes: Uint8Array): FakeManifest {
   return decodeJson<FakeManifest>(bytes, "kiwi-fake-manifest");
 }
 
-/** A manifest's content id, as the fake computes it. */
+/** A manifest's or segment's content id: BLAKE3, as the engine's. */
 export function fakeContentId(bytes: Uint8Array): string {
-  return sha256Hex(bytes);
+  return blake3Hex(bytes);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -475,6 +484,7 @@ class FakeBuild implements EngineBuild {
       reuse: documents.length - compile.length,
       removed: [...before.keys()].filter((path) => !paths.has(path)).sort(),
       files: input.tree.filter(([path]) => GOVERNANCE_PATHS.includes(path)),
+      refresh: [],
     };
   }
 
@@ -494,12 +504,134 @@ class FakeBuild implements EngineBuild {
     return encodeJson(doc);
   }
 
-  passages(doc: Uint8Array): readonly Passage[] {
+  passages(
+    doc: Uint8Array,
+    _governance: Readonly<Record<string, string>>,
+    embedder: EmbedderSpec,
+  ): readonly Passage[] {
     return decodeJson<FakeDoc>(doc, "kiwi-fake-doc").atoms.map((atom) => ({
       atom: atom.id,
-      hash: sha256Hex(atom.text),
+      hash: sha256Hex(`${embedder.model}/${embedder.dims}/${atom.text}`),
       text: atom.text,
     }));
+  }
+
+  keptPassages(): readonly Passage[] {
+    return [];
+  }
+
+  backfill(manifest: Uint8Array): AssembleOutput {
+    return {
+      segment: null,
+      manifest,
+      segmentId: null,
+      manifestId: fakeContentId(manifest),
+      keyConflicts: [],
+      conflictFiles: [],
+      mergeDue: false,
+      lintAdded: [],
+      vectorsMissing: 0,
+    };
+  }
+
+  manifestInfo(manifest: Uint8Array): ManifestInfo {
+    const decoded = decodeFakeManifest(manifest);
+    return {
+      id: fakeContentId(manifest),
+      source: decoded.source,
+      commit: decoded.commit,
+      parent: decoded.parent,
+      asOf: "2026-12-12",
+      segments: decoded.segments.map((id) => ({ id, bytes: 0, tier: "delta" as const })),
+      governanceFiles: decoded.governance,
+      docs: decoded.files.map(([path, blob, key]) => [path, blob, key] as const),
+      files: [],
+      lint: { errors: 0, warnings: 0, findings: [] },
+      vectorsMissing: 0,
+      embedder: null,
+    };
+  }
+
+  docFacts(doc: Uint8Array): DocFacts {
+    const decoded = decodeJson<FakeDoc>(doc, "kiwi-fake-doc");
+    const root = decoded.atoms[0];
+    return {
+      path: decoded.path.replace(/\.md$/, ""),
+      docId: null,
+      title: root?.title ?? decoded.path,
+      owner: null,
+      declaresAccess: /^access:/m.test(root?.text ?? ""),
+      atoms: decoded.atoms.length,
+    };
+  }
+
+  policyTests(): readonly PolicyCaseResult[] {
+    return [];
+  }
+
+  proposeTargets(manifest: Uint8Array, request: ProposeRequest): readonly ProposeTarget[] {
+    const files = new Map(decodeFakeManifest(manifest).files.map(([path, blob]) => [path, blob]));
+    return request.changes.flatMap((change) => {
+      const blob = change.path === undefined ? undefined : files.get(change.path);
+      return change.path === undefined || blob === undefined ? [] : [{ file: change.path, blob }];
+    });
+  }
+
+  /** Ids are the documents' atom ids; an earlier claim, or a live atom elsewhere, wins. */
+  claims(manifest: Uint8Array | null, docs: readonly Uint8Array[]): readonly IdClaim[] {
+    const decoded = docs.map((doc) => decodeJson<FakeDoc>(doc, "kiwi-fake-doc"));
+    const replaced = new Set(decoded.map((doc) => doc.path));
+    const taken = new Map<string, string>(
+      (manifest === null ? [] : decodeFakeManifest(manifest).atoms)
+        .filter((atom) => !replaced.has(atom.path))
+        .map((atom) => [atom.id.toLowerCase(), atom.id]),
+    );
+    const out: IdClaim[] = [];
+    decoded.forEach((doc, index) => {
+      const clash = doc.atoms.find((atom) => taken.has(atom.id.toLowerCase()));
+      if (clash !== undefined) {
+        out.push({
+          doc: index,
+          key: clash.id.toLowerCase(),
+          holder: taken.get(clash.id.toLowerCase()) ?? "",
+        });
+        return;
+      }
+      for (const atom of doc.atoms) {
+        taken.set(atom.id.toLowerCase(), atom.id);
+      }
+    });
+    return out;
+  }
+
+  atomLines(manifest: Uint8Array, ids: readonly string[]): Readonly<Record<string, number>> {
+    const known = new Set(decodeFakeManifest(manifest).atoms.map((atom) => atom.id));
+    return Object.fromEntries(ids.filter((id) => known.has(id)).map((id) => [id, 1]));
+  }
+
+  /** The fake plans whole-file writes and deletes only, always for review. */
+  propose(manifest: Uint8Array, request: ProposeRequest): ProposeOutcome {
+    const known = new Set(decodeFakeManifest(manifest).files.map(([path]) => path));
+    const changes: { path: string; content: string | null }[] = [];
+    for (const change of request.changes) {
+      if (change.path === undefined || change.set !== undefined) {
+        return { status: "refused", message: "the fake engine plans whole-file changes only" };
+      }
+      if (change.content === undefined && !known.has(change.path)) {
+        return { status: "refused", message: `${change.path} is not found` };
+      }
+      changes.push({ path: change.path, content: change.content ?? null });
+    }
+    return {
+      status: "planned",
+      changes,
+      merge: "review",
+      lint: [],
+      ownerReview: false,
+      reviewOwners: [],
+      notes: [],
+      compiled: changes.filter((change) => change.content !== null).length,
+    };
   }
 
   assemble(
@@ -530,7 +662,12 @@ class FakeBuild implements EngineBuild {
         segmentId,
         manifestId: null,
         keyConflicts,
+        conflictFiles: [
+          ...new Set(atoms.filter((atom) => keyConflicts.includes(atom.id)).map((a) => a.path)),
+        ],
         mergeDue: false,
+        lintAdded: [],
+        vectorsMissing: 0,
       };
     }
     const files = new Map((prior?.files ?? []).map((file) => [file[0], file] as const));
@@ -562,7 +699,10 @@ class FakeBuild implements EngineBuild {
       segmentId,
       manifestId: fakeContentId(manifest),
       keyConflicts: [],
+      conflictFiles: [],
       mergeDue: segments.length > 8,
+      lintAdded: [],
+      vectorsMissing: 0,
     };
   }
 
@@ -577,7 +717,10 @@ class FakeBuild implements EngineBuild {
       segmentId,
       manifestId: fakeContentId(merged),
       keyConflicts: [],
+      conflictFiles: [],
       mergeDue: false,
+      lintAdded: [],
+      vectorsMissing: 0,
     };
   }
 }

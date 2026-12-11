@@ -75,9 +75,15 @@ importers:
 
   host/packages/adapter-cloudflare:
     dependencies:
+      '@kiwi/connect-client':
+        specifier: workspace:*
+        version: link:../connect-client
       '@kiwi/engine':
         specifier: workspace:*
         version: link:../engine
+      '@kiwi/engine-wasm':
+        specifier: workspace:*
+        version: link:../engine-wasm
       '@kiwi/ports':
         specifier: workspace:*
         version: link:../ports
@@ -106,6 +112,9 @@ importers:
       '@kiwi/engine':
         specifier: workspace:*
         version: link:../engine
+      '@kiwi/engine-wasm':
+        specifier: workspace:*
+        version: link:../engine-wasm
       '@kiwi/ports':
         specifier: workspace:*
         version: link:../ports
@@ -190,6 +199,28 @@ importers:
       '@types/node':
         specifier: ^22.19.0
         version: 22.20.8
+      vitest:
+        specifier: ^3.2.4
+        version: 3.2.4(@types/node@22.20.8)(yaml@2.8.1)
+
+  host/packages/engine-wasm:
+    dependencies:
+      '@kiwi/engine':
+        specifier: workspace:*
+        version: link:../engine
+      '@kiwi/ports':
+        specifier: workspace:*
+        version: link:../ports
+      zod:
+        specifier: 4.3.5
+        version: 4.3.5
+    devDependencies:
+      '@types/node':
+        specifier: ^22.19.0
+        version: 22.20.8
+      binaryen:
+        specifier: 132.0.0
+        version: 132.0.0
       vitest:
         specifier: ^3.2.4
         version: 3.2.4(@types/node@22.20.8)(yaml@2.8.1)
@@ -1377,6 +1408,10 @@ packages:
   balanced-match@4.0.4:
     resolution: {integrity: sha512-BLrgEcRTwX2o6gGxGOCNyMvGSp35YofuYzw9h1IMTRmKqttAZZVU67bdb9Pr2vUHA8+j3i2tJfjO6C6+4myGTA==}
     engines: {node: 18 || 20 || >=22}
+
+  binaryen@132.0.0:
+    resolution: {integrity: sha512-4Usg7yEvwO3FMso3Oov6qkOOHSod1IEv+boKkh77kTljM+eNBouqCTbqWswGzbG+vDNO/b/v2C4gfEh1WgB9Lg==}
+    hasBin: true
 
   blake3-wasm@2.1.5:
     resolution: {integrity: sha512-F1+K8EbfOZE49dtoPtmxUQrpXaBIl3ICvasLh+nJta0xkz+9kF/7uet9fLnwKqhDrmj6g+6K3Tw9yQPUg2ka5g==}
@@ -2867,6 +2902,8 @@ snapshots:
   balanced-match@1.0.2: {}
 
   balanced-match@4.0.4: {}
+
+  binaryen@132.0.0: {}
 
   blake3-wasm@2.1.5: {}
 

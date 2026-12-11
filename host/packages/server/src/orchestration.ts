@@ -1,6 +1,7 @@
 import type { ForgeSignal } from "@kiwi/connect-client";
-import type { AnswerFacts, Governance, View } from "@kiwi/engine";
-import type { JobDefinition, JsonValue, Pointer, TelemetryScope } from "@kiwi/ports";
+import type { AnswerFacts, EngineIdentity, Governance, View } from "@kiwi/engine";
+import type { JobDefinition, JsonValue, Pointer, ScheduledTask, TelemetryScope } from "@kiwi/ports";
+import { ToolRefusal } from "./mcp/calls.js";
 import type { MapArgs, ReadArgs, SearchArgs, TraceArgs, ProposeArgs } from "./mcp/schemas.js";
 
 /**
@@ -33,6 +34,12 @@ export interface CallScope {
 export interface ToolAnswer {
   readonly answer: JsonValue;
   readonly facts: AnswerFacts;
+  /**
+   * For the audit log only (a conflict with content the caller cannot see): the corpus
+   * coordinator keeps it, the call's record carries its MAC, and nothing returns or exports
+   * it.
+   */
+  readonly note?: string;
 }
 
 export interface ResourceArgs {
@@ -59,6 +66,8 @@ export interface QueryOrchestrator {
 export interface Proposer {
   readonly principal: string;
   readonly name: string | null;
+  /** The caller as the policy sees it: proposals are decided on what it may read. */
+  readonly identity: EngineIdentity;
 }
 
 /** `kiwi_propose`: compile into the shared cache, lint on the caller's view, open a PR. */
@@ -85,6 +94,8 @@ export interface SignalRouter {
 /** The job kinds a deployment runs: build, check, flush, backfill, GC, and the server's own. */
 export interface JobCatalog {
   readonly definitions: readonly JobDefinition[];
+  /** Periodic tasks the components need (the reconcile tick, garbage collection). */
+  readonly tasks?: readonly ScheduledTask[];
 }
 
 /** An ingest request of a record corpus, authenticated with `kiwi:ingest:<corpus>`. */
@@ -99,4 +110,34 @@ export interface IngestRequest {
 /** Record ingest (`POST /ingest/<corpus>`): upserts, deletes and reconcile sessions. */
 export interface IngestService {
   handle(ingest: IngestRequest): Promise<Response>;
+}
+
+/**
+ * The query orchestration of a deployment that binds no query side yet: every read tool is
+ * refused as unavailable, so builds, proposals and ingest run while queries do not.
+ */
+export class UnservedQueries implements QueryOrchestrator {
+  #refuse(): never {
+    throw new ToolRefusal("unavailable", "This deployment does not serve queries.");
+  }
+
+  async map(): Promise<ToolAnswer> {
+    return this.#refuse();
+  }
+
+  async search(): Promise<ToolAnswer> {
+    return this.#refuse();
+  }
+
+  async read(): Promise<ToolAnswer> {
+    return this.#refuse();
+  }
+
+  async trace(): Promise<ToolAnswer> {
+    return this.#refuse();
+  }
+
+  async resource(): Promise<ToolAnswer | null> {
+    return this.#refuse();
+  }
 }

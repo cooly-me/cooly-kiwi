@@ -1,7 +1,7 @@
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
 import type { JsonValue } from "@kiwi/ports";
 import { adminTool, tokenTool } from "../admin.js";
-import { canRead, SCOPES } from "../identity/scopes.js";
+import { canRead, readLabels, SCOPES } from "../identity/scopes.js";
 import {
   ToolRefusal,
   callScope,
@@ -172,7 +172,16 @@ export function buildMcpServer(context: CallContext): McpServer {
         const { principal } = context.caller;
         return proposals.propose(
           callScope(context, call, telemetry),
-          { principal: principal.id, name: principal.name },
+          {
+            principal: principal.id,
+            name: principal.name,
+            identity: {
+              principal: principal.id,
+              client: context.caller.client,
+              channel: context.caller.channel,
+              labels: readLabels(context.caller.scopes),
+            },
+          },
           args,
         );
       }),

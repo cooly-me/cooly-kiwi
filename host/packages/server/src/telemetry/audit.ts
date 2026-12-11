@@ -59,6 +59,8 @@ export interface CallRecord {
   readonly reference?: string;
   /** For a `refused` call: why, in a word. */
   readonly reason?: string;
+  /** HMAC-SHA-256 of the call's audit note, which only the corpus coordinator keeps. */
+  readonly note_mac?: string;
 }
 
 /** A product event (`kiwi.build.published`, `kiwi.token.revoked`, …) in the same stream. */
