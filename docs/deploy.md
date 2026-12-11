@@ -1,283 +1,396 @@
-# Deploy for a team
+# Deploy Kiwi
 
-This guide runs Kiwi on one Linux server for a team: a knowledge base kept in a GitHub
-repository, rebuilt when its main branch moves, served over HTTP to many agents with
-signed tokens, writing proposals back as pull requests, auditing every call, and
-federated with a second, generated corpus. Nothing restarts when content changes.
-Every flag and key named here is in [configuration.md](configuration.md).
+A Kiwi deployment serves one knowledge repository on GitHub to a team's agents. It runs
+on Cloudflare as one Worker (the primary platform), or on your own machine as one Node
+process. Both run the same server and engine, and both reach GitHub the same way: through
+Kiwi Connect and the shared Cooly Kiwi GitHub App, or through a GitHub App of your own.
+Every variable, secret and key named here is in [configuration.md](configuration.md).
 
-The examples use the user `kiwi`, the clone `/srv/kb`, and `/var/lib/kiwi` for packs,
-state and keys; adjust them to your system.
+- [Before you start](#before-you-start)
+- [Deploy on Cloudflare](#deploy-on-cloudflare)
+- [Self-host with Node](#self-host-with-node)
+- [Use your own GitHub App](#use-your-own-github-app)
+- [Connect agents](#connect-agents)
 
-## 1. Create the knowledge base
+## Before you start
 
-Create a repository with the corpus layout, `.kiwi/kiwi.toml`, `.kiwi/policy.cedar`,
-`.kiwi/principals.yaml` and `KIWIOWNERS`, as the
-[`kiwi-author`](../skills/kiwi-author/SKILL.md) skill describes, and give it a
-`namespace` (here `kb`). Check it before the first push:
+- **A knowledge repository on GitHub**: Markdown documents and the governance files
+  `.kiwi/kiwi.toml`, `.kiwi/policy.cedar` (with `.kiwi/policy.tests.yaml`),
+  `.kiwi/principals.yaml` and `KIWIOWNERS`. The [`kiwi-author`](../skills/kiwi-author/SKILL.md)
+  skill sets them up. Check the repository before the first push:
 
-```sh
-kiwi lint . && kiwi policy test . && kiwi build . --no-vec
-```
+  ```sh
+  cargo install --path crates/kiwi-cli   # Rust 1.95 or newer
+  kiwi check /path/to/kb                 # compiles, unique ids, no lint errors, policy tests
+  ```
 
-Users in `principals.yaml` are the `sub` of the tokens in step 5, and agents are their
-`azp` (or `client_id`).
+  Run `kiwi check` in the repository's CI too, so a pull request that breaks the policy or
+  the ids never merges.
 
-## 2. Clone it on the server
+- **People in `principals.yaml`**: each person who signs in has `sso: true` and their
+  GitHub numeric user id (`github`) or verified e-mails; list at least one person under
+  `admins`.
 
-Kiwi needs a Git clone, not an export: it serves commits, reads each commit's policy
-from the repository, and `kiwi_propose` commits on top of the served commit. A server
-of the working files (`--worktree`) takes no proposals.
+- **Branch protection on `main`**: require pull requests, so that the only way knowledge
+  changes is a reviewed pull request, whoever (or whatever) opened it. `kiwi_propose`
+  never writes to `main`; the protection is what makes review binding.
 
-The user authenticates to GitHub through `gh`, which also serves Git as its credential
-helper, so no token ever appears in a URL, a command line or the clone's configuration
-(step 4 says which token):
+## Deploy on Cloudflare
 
-```sh
-sudo useradd --system --home-dir /var/lib/kiwi --create-home --shell /usr/sbin/nologin kiwi
-sudo install -d -o kiwi -g kiwi /srv/kb /var/lib/kiwi/packs /var/lib/kiwi/state /var/lib/kiwi/gh
-as_kiwi() { sudo -u kiwi env HOME=/var/lib/kiwi GH_CONFIG_DIR=/var/lib/kiwi/gh "$@"; }
-sudo cat /root/github-token | as_kiwi gh auth login --with-token     # the token, kept by root
-as_kiwi gh auth setup-git
-as_kiwi git clone --branch main https://github.com/acme/kb.git /srv/kb
-as_kiwi /opt/kiwi/kiwi build /srv/kb --packs /var/lib/kiwi/packs/kb --no-vec
-```
+### 1. Create the Worker
 
-Install the `kiwi` binary at a fixed path such as `/opt/kiwi/kiwi`; step 8 covers
-upgrades.
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cooly-me/cooly-kiwi)
 
-## 3. Keep it current
+The button copies the repository into your GitHub account and deploys one Worker with
+everything its configuration binds:
 
-A timer fetches main and builds it; the server follows the store with `--follow` and
-swaps in each new pack with the policy of its commit, as soon as the build makes it
-current. Calls in flight finish on the pack they started with; nothing restarts.
+| Binding          | Resource                                                        | Holds                                                                |
+| ---------------- | --------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `KIWI_BLOBS`     | R2 bucket `kiwi-blobs`                                          | segments, manifests, the compile cache, the telemetry archive         |
+| `KIWI_SHARD`     | Durable Object `ShardDO` (SQLite)                               | a corpus shard: its hydrated segments, records, audit batches        |
+| `KIWI_CORPUS`    | Durable Object `CorpusDO` (SQLite)                              | the corpus's lease, served snapshot, tokens, deny-list, audit anchors |
+| `KIWI_JOB_INDEX` | Durable Object `JobIndexDO` (SQLite)                            | one durable record per job                                           |
+| `KIWI_AI_GATE`   | Durable Object `AiGateDO` (SQLite)                              | the account-wide Workers AI budget of background work                |
+| `KIWI_JOBS`      | Workflow `kiwi-jobs`                                            | builds, checks and other durable jobs                                |
+| `KIWI_EVENTS`    | Queue `kiwi-events`                                             | audit and product events on their way to each destination            |
+| `KIWI_OAUTH_KV`  | KV namespace                                                    | the OAuth grants and tokens                                          |
+| `KIWI_AI`        | Workers AI                                                      | embeddings and rerank                                                |
+| `KIWI_METRICS`   | Analytics Engine dataset `kiwi_metrics`                         | the deployment's metrics                                             |
+| `KIWI_RATE_LIMIT`| Workers Rate Limiting                                           | 300 requests a minute: per principal on `/mcp`, per client address elsewhere |
 
-`/etc/systemd/system/kiwi-refresh.service`:
+Three cron triggers run the server's periodic work: every minute (audit batches), every
+hour (Connect's audit and OAuth clean-up) and every day (token expiry notices).
+[`host/packages/adapter-cloudflare/wrangler.template.jsonc`](../host/packages/adapter-cloudflare/wrangler.template.jsonc)
+is the configuration, with every variable and secret explained.
 
-```ini
-[Unit]
-Description=Fetch and build the knowledge base
+To deploy by hand instead, copy that configuration into your own project and run
+`npx wrangler deploy`; wrangler creates what is missing.
 
-[Service]
-Type=oneshot
-User=kiwi
-Environment=HOME=/var/lib/kiwi GH_CONFIG_DIR=/var/lib/kiwi/gh
-ExecStart=/usr/bin/git -C /srv/kb pull --quiet --ff-only origin main
-ExecStart=/opt/kiwi/kiwi build /srv/kb --packs /var/lib/kiwi/packs/kb --no-vec
-```
+### 2. Choose where data lives (optional)
 
-`/etc/systemd/system/kiwi-refresh.timer`:
-
-```ini
-[Unit]
-Description=Fetch and build the knowledge base every five minutes
-
-[Timer]
-OnBootSec=1min
-OnUnitActiveSec=5min
-
-[Install]
-WantedBy=timers.target
-```
-
-An unchanged commit writes no pack, so a quiet repository costs a fetch. A build that
-fails (a malformed declaration, a policy that does not parse) leaves the current pack
-serving and the unit failed for your monitoring. Builds of one store take a lock, so
-a manual `kiwi build` never races the timer. The server's alternative, `kiwi serve
---watch`, builds inside the server when `HEAD` moves: it still needs the fetch above
-and write access to the packs, so `--follow` with a separate builder is the better fit
-for a shared server.
-
-## 4. Proposals as pull requests
-
-In `.kiwi/kiwi.toml`:
-
-```toml
-[forge]
-kind = "github"
-remote = "origin"   # the clone's remote the branch is pushed to
-base = "main"       # the base of every pull request
-```
-
-`kiwi_propose` commits each proposal on a new branch in the clone (the working tree is
-never touched), pushes it to `origin` with `git push` and opens the pull request with
-`gh pr create`, both as the server's user, with the `gh` login of step 2. Its token
-must be able to push branches and open pull requests: a fine-grained personal access
-token or a GitHub App installation token with *Contents* and *Pull requests* read and
-write on the repository. An installation token lives one hour, so a timer must log in
-again with a fresh one before it expires. The server's unit sets the same
-`GH_CONFIG_DIR` (step 5).
-
-Who may propose and who may merge without review is the policy's `propose` and
-`merge` actions. A proposal that conflicts with content its author cannot see needs
-an owner's review: its pull request opens as a draft labelled `kiwi:owner-review`, and
-the owners named by `owner:` or `KIWIOWNERS` (`@user` or `@org/team`) are requested as
-reviewers. Where drafts are not available (private repositories on GitHub's free
-plan), it opens ready and labelled, so **protect `main`**: require pull requests, make
-a status check fail while the `kiwi:owner-review` label is present (or use a ruleset),
-and require CODEOWNERS review for the owners' paths. Requesting a team needs a token
-that can read the organisation's teams. [configuration.md](configuration.md#proposals)
-has the details.
-
-## 5. Serve over HTTP with signed tokens
-
-Kiwi validates tokens; it does not issue them. With your own RS256 key:
+The R2 bucket can be created in a jurisdiction (`eu` or `fedramp`), which keeps the
+segments, manifests, compile cache and telemetry archive in it. Create the bucket before
+the first deploy and name the jurisdiction in the binding:
 
 ```sh
-sudo install -d -m 755 /etc/kiwi
-sudo openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out /etc/kiwi/jwt.pem
-sudo chmod 600 /etc/kiwi/jwt.pem
-sudo sh -c 'openssl pkey -in /etc/kiwi/jwt.pem -pubout > /etc/kiwi/jwt-public.pem'
+npx wrangler r2 bucket create kiwi-blobs --jurisdiction eu
 ```
 
-A token per agent and user, minted as root with `openssl` alone
-(`mint-token <user> <agent> <days>`):
+```jsonc
+"r2_buckets": [{ "binding": "KIWI_BLOBS", "bucket_name": "kiwi-blobs", "jurisdiction": "eu" }]
+```
+
+Workers AI runs wherever Cloudflare places it, so a deployment that must keep content in
+one region removes the `ai` binding: without it, Kiwi answers lexically (BM25 and exact
+lookups) and never sends text to a model.
+
+### 3. Give it a domain
+
+Your deployment is identified by its https origin: it is the OAuth issuer, the MCP
+resource is `<origin>/mcp`, and Connect delivers to it. Serve the Worker on a custom
+domain of a zone in your account, in the Worker's configuration:
+
+```jsonc
+"routes": [{ "pattern": "kiwi.example.com", "custom_domain": true }],
+"workers_dev": false,
+```
+
+and set `KIWI_ORIGIN` to `https://kiwi.example.com`. The origin must be https on the
+default port; Connect refuses anything else.
+
+### 4. Install the GitHub App
+
+Install [Cooly Kiwi](https://github.com/apps/cooly-kiwi) on the account or organisation
+that owns the knowledge repository, and select that repository. It asks for:
+
+| Permission      | Access         | Why                                                                     |
+| --------------- | -------------- | ----------------------------------------------------------------------- |
+| Contents        | read and write | read each commit's tree and documents; write a proposal's branch        |
+| Pull requests   | read and write | open a proposal's pull request                                          |
+| Checks          | read and write | post the pull-request check                                             |
+| Metadata        | read           | required by GitHub                                                      |
+| Members (organisation) | read    | check that the person registering a deployment owns the organisation    |
+| Email addresses (account) | read | sign people in by their verified primary e-mail                         |
+
+The installation's id is the number at the end of its settings page URL
+(`https://github.com/settings/installations/<id>`, or under the organisation's settings);
+it is `KIWI_INSTALLATION_ID`.
+
+### 5. Register with Kiwi Connect
+
+A GitHub App has one webhook URL and one private key, so the Kiwi project runs
+[Kiwi Connect](../apps/connect/README.md) at `https://connect.kiwi.cooly.me` for every
+deployment of the shared App. For your installation, Connect:
+
+- verifies each GitHub webhook and forwards a minimal signed signal (installation,
+  repository id and name, ref, sha, pull request number, event kind) to
+  `<origin>/connect/signal`, never content or commit messages;
+- mints one-hour installation tokens, limited to your installation, for requests your
+  deployment signs with its key; content then flows directly between GitHub and your
+  deployment;
+- signs people in with GitHub and hands your deployment a signed assertion of their
+  GitHub id and verified e-mail.
+
+Every token Connect mints is recorded, and your deployment reads that record through
+`kiwi_admin connect_audit`. [kiwi.cooly.me/privacy](https://kiwi.cooly.me/privacy) states
+what Connect receives and stores.
+
+The deployment proves who it is with an ES256 key. Its private half is the secret
+`KIWI_CONNECT_KEY`, a P-256 private JWK; `npx kiwi connect` registers the public half.
+Registering runs GitHub's device flow, so you prove you are the installation's account or
+an owner of its organisation, and Connect then asks `<origin>/connect/verify` to sign a
+fresh nonce with the key, so nobody can register a site they do not run.
+
+The deployment's variables for Connect:
+
+| Variable               | Value                                  |
+| ---------------------- | -------------------------------------- |
+| `KIWI_ORIGIN`          | `https://kiwi.example.com`             |
+| `KIWI_CORPUS_NAME`     | `default`, or your corpus's name       |
+| `KIWI_FORGE`           | `connect`                              |
+| `KIWI_CONNECT_URL`     | `https://connect.kiwi.cooly.me`        |
+| `KIWI_INSTALLATION_ID` | the installation's id                  |
+
+To make the key yourself and set it as the secret:
 
 ```sh
-#!/bin/sh
-set -eu
-ISS=urn:example:kiwi-issuer
-AUD=http://127.0.0.1:8740/mcp
-b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
-now=$(date +%s)
-header=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
-claims=$(printf '{"iss":"%s","aud":"%s","sub":"%s","azp":"%s","scope":"kiwi:read","iat":%s,"exp":%s}' \
-  "$ISS" "$AUD" "$1" "$2" "$now" "$((now + 86400 * $3))" | b64url)
-signature=$(printf '%s.%s' "$header" "$claims" | openssl dgst -sha256 -sign /etc/kiwi/jwt.pem -binary | b64url)
-printf '%s.%s.%s\n' "$header" "$claims" "$signature"
+node -e 'const {generateKeyPairSync}=require("node:crypto");console.log(JSON.stringify(generateKeyPairSync("ec",{namedCurve:"P-256"}).privateKey.export({format:"jwk"})))' \
+  | npx wrangler secret put KIWI_CONNECT_KEY
 ```
 
-`aud` is the resource URL the server is started with, `sub` a user of
-`principals.yaml`, `azp` an agent of it, and `scope` either `kiwi:read` or
-`kiwi:label:<label>` scopes that narrow every call made with it to those labels. The
-agent sends it as `Authorization: Bearer <token>`.
+If Connect is unreachable, builds, proposals and new sign-ins wait and queries keep
+working; a scheduled reconcile compares GitHub's head with the served commit and catches
+up on any signal that was lost.
+
+### 6. Secrets your governance names
+
+`.kiwi/kiwi.toml` names, never holds, the secrets of its sign-in provider and telemetry
+destinations. Each name starts with `KIWI_USER_`, a prefix no secret of the deployment
+itself uses. Set each one on the Worker:
+
+```sh
+npx wrangler secret put KIWI_USER_SIEM
+```
+
+### 7. Check it
+
+`GET <origin>/healthz` answers `{"ok": true}`, and `GET <origin>/` names the MCP
+endpoint. An admin's agent calls `kiwi_admin` with `action: "status"` to see the origin,
+the served snapshot, the forge and the telemetry destinations.
+
+### Upgrading
+
+A deployment is one Worker, so an upgrade is one deploy of the new release (with the
+button's repository, merge the release into your copy; by hand, `npx wrangler deploy`).
+Nothing else is migrated by hand:
+
+- A deploy resets the Durable Objects' memory, not their SQLite storage, so shards reload
+  their segments locally.
+- Durable Objects switch to new code lazily, within minutes, so for a while a new Worker
+  talks to old objects and the reverse. Every call between them is versioned, and each
+  release reads what the previous one sends.
+- The engine reads the previous segment format and re-encodes in the background; a
+  release that changes how documents compile rebuilds the snapshot in full while the old
+  one keeps serving.
+
+## Self-host with Node
+
+The Node adapter runs the whole deployment in one process: the server, the shards and
+the corpus coordinator as in-process actors over SQLite files (`node:sqlite`), durable
+jobs and an event outbox in SQLite, and timers for the periodic work. Blobs live on the
+filesystem under the data directory or in an S3-compatible bucket.
+
+### Build
+
+Node 22.5 or newer and pnpm:
+
+```sh
+git clone https://github.com/cooly-me/cooly-kiwi && cd cooly-kiwi
+pnpm install
+pnpm --filter @kiwi/adapter-node build    # writes host/packages/adapter-node/dist/kiwi-node.mjs
+```
+
+`kiwi-node.mjs` is one ES module: copy it anywhere and run it with `node`.
+
+### Configure
+
+The process reads everything from its environment. Secrets are environment variables too.
+
+| Variable                                                     | Meaning                                                                       |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------- |
+| `KIWI_ORIGIN`                                                | the https origin your proxy serves (`http://localhost:<port>` for local use)  |
+| `KIWI_DATA_DIR`                                              | where the SQLite files and, by default, the blobs live (required)             |
+| `KIWI_COMPONENTS`                                            | the module that binds the engine: its default export is `(env) => components` |
+| `KIWI_CORPUS_NAME`                                           | the corpus (default `default`)                                                |
+| `KIWI_FORGE`, `KIWI_CONNECT_URL`, `KIWI_INSTALLATION_ID`     | as on Cloudflare                                                              |
+| `KIWI_CONNECT_KEY`                                           | the deployment's ES256 private JWK (secret)                                   |
+| `KIWI_S3_BUCKET`, `KIWI_S3_ENDPOINT`, `KIWI_S3_REGION`, `KIWI_S3_PREFIX` | an S3 bucket instead of the filesystem (`KIWI_S3_REGION` defaults to `auto`) |
+| `KIWI_S3_ACCESS_KEY_ID`, `KIWI_S3_SECRET_ACCESS_KEY`         | its credentials                                                               |
+| `KIWI_INTERNAL_HOSTS`                                        | comma-separated hosts on your private network that outbound requests may reach |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`                                | your OpenTelemetry collector                                                  |
+| `KIWI_USER_*`                                                | the secrets `.kiwi/kiwi.toml` names                                           |
+
+Outbound requests reach public addresses only (resolved addresses are checked and IP
+literals refused), like a Worker with `global_fetch_strictly_public`, so a URL a caller
+names can never reach your network. The S3 endpoint and the OTLP collector are allowed
+automatically; list any other internal host (an OIDC provider, an embedding server) in
+`KIWI_INTERNAL_HOSTS`.
+
+Embeddings and rerank go through an OpenAI-compatible endpoint (`/embeddings`, and
+`/rerank` in the shape vLLM, TEI and Jina serve), so the deployment never runs a model
+itself. Without one, it answers lexically.
+
+### Run
+
+```sh
+node kiwi-node.mjs --port 8787 --host 127.0.0.1    # HTTP, the defaults
+node kiwi-node.mjs --stdio --principal alice       # one person's MCP session over stdio
+```
+
+Over stdio, the person is the one `--principal` names and the client is `--client`
+(default `cli`), with the grant `default_client` gives in `principals.yaml`. Whoever
+starts the process chooses the principal, so stdio is for a person's own machine, never a
+shared service.
+
+Put the HTTP listener behind a reverse proxy that terminates TLS for `KIWI_ORIGIN`
+(Caddy, nginx, a load balancer). `KIWI_ORIGIN` must be https on the default port for
+Connect, OAuth redirects and agents; only `http://localhost` and `http://127.0.0.1` are
+accepted as plain http, for local use.
+
+### systemd
 
 `/etc/systemd/system/kiwi.service`:
 
 ```ini
 [Unit]
-Description=Kiwi knowledge base server
+Description=Kiwi
 After=network-online.target
+Wants=network-online.target
 
 [Service]
 User=kiwi
-Environment=HOME=/var/lib/kiwi GH_CONFIG_DIR=/var/lib/kiwi/gh
-ExecStart=/opt/kiwi/kiwi serve /srv/kb --follow \
-  --packs /var/lib/kiwi/packs/kb --state /var/lib/kiwi/state \
-  --http 127.0.0.1:8740 --auth-rs256-pem /etc/kiwi/jwt-public.pem \
-  --issuer urn:example:kiwi-issuer --resource http://127.0.0.1:8740/mcp
-ExecReload=/bin/kill -HUP $MAINPID
+Group=kiwi
+EnvironmentFile=/etc/kiwi/kiwi.env
+ExecStart=/usr/bin/node /opt/kiwi/kiwi-node.mjs --port 8787 --host 127.0.0.1
 Restart=on-failure
-NoNewPrivileges=yes
+StateDirectory=kiwi
+NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/srv/kb /var/lib/kiwi/state /var/lib/kiwi/gh
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-`systemctl reload kiwi` makes the server check its stores at once. Behind a reverse
-proxy with TLS, use the public URL as `--resource` and in `aud`, and list its host with
-`--allowed-host`.
-
-The endpoint is stateless: each request carries its token and is answered on its own,
-as one JSON body. There is no session to idle out, so an agent that works for an hour
-between two calls is answered like any other, and a restart of the server (a release,
-a `Restart=on-failure`) breaks no connected agent. A proxy needs no sticky routing and
-no streaming support.
-
-**Answer sizes.** A request may name its own token budget; when it names none, Kiwi
-uses these defaults, which suit long research by agents and stay under the
-25,000-token tool-output ceiling of common MCP clients. Set them in the corpus's
-`.kiwi/kiwi.toml` only to change them:
-
-```toml
-[map]
-budget = 4000    # tokens of a kiwi_map answer
-[search]
-budget = 1000    # tokens for each query of a kiwi_search (the answer: this times its queries)
-limit = 10       # results for each query
-[read]
-budget = 12000   # tokens of text of a kiwi_read answer; whole documents, cut section by
-                 # section with a `more` that says how to read on
-```
-
-Every answer is at most 32,000 tokens, whatever is asked.
-
-**Rotating the key.** The public key file is re-read when its content changes, and
-each key in it is tried. Append the new public key to `jwt-public.pem`, sign new
-tokens with the new private key, and remove the old public key once its last token
-has expired. An empty key file revokes every token at once.
-
-## 6. Several corpora
-
-A second corpus, for example a catalogue generated from a database into its own Git
-repository (one small document per record), is served by the same server under its
-own namespace, policy and audit log. With several corpora, `--packs` and `--state` hold
-one directory per namespace:
+`/etc/kiwi/kiwi.env`, readable by root only (`chmod 600`), holds the variables and
+secrets above, with `KIWI_DATA_DIR=/var/lib/kiwi` (`StateDirectory` creates it, owned by
+`kiwi`). Then:
 
 ```sh
-kiwi build /srv/catalogue --packs /var/lib/kiwi/packs/catalogue --no-vec   # its own timer
-kiwi serve /srv/kb /srv/catalogue --follow \
-  --packs /var/lib/kiwi/packs --state /var/lib/kiwi/state …
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin kiwi
+sudo systemctl daemon-reload && sudo systemctl enable --now kiwi
 ```
 
-Each store is followed on its own, so each corpus is rebuilt on its own schedule. When a
-single-corpus server becomes a federated one, its state moves too: stop it and move
-the files of `/var/lib/kiwi/state` into `/var/lib/kiwi/state/kb` before starting it
-with both corpora, so the audit chain continues.
-Ids in answers are qualified (`catalogue:items/svc-00123`), and a search can stay in
-one corpus with `"filters": {"namespace": ["catalogue"]}`. A generated corpus commits
-what it generates (`git add -A && git commit`) before its build, since builds read
-commits. [design.md](design.md#results) has search quality and latency on a
-10,000-record catalogue.
+The process stops cleanly on `SIGTERM`. Jobs and undelivered events are kept in SQLite
+and continue after the restart.
 
-## 7. Audit
+### Container
 
-Every call appends a hash-chained record to `audit.log` in the state directory
-(`<state>/<namespace>` with several corpora; fields in
-[configuration.md](configuration.md#audit-records)). Ship copies with sinks in
-`.kiwi/kiwi.toml`:
+The repository ships no image; a minimal one you build yourself:
 
-```toml
-[[audit.sinks]]
-kind = "http"
-url = "https://collector.example.com/kiwi"
-bearer_env = "KIWI_AUDIT_TOKEN"     # also listed in KIWI_SECRET_ENV
+```dockerfile
+FROM node:22-slim
+WORKDIR /opt/kiwi
+COPY host/packages/adapter-node/dist/kiwi-node.mjs ./
+USER node
+ENV KIWI_DATA_DIR=/data
+VOLUME /data
+EXPOSE 8787
+CMD ["node", "kiwi-node.mjs", "--port", "8787", "--host", "0.0.0.0"]
 ```
 
-Set `KIWI_AUDIT_TOKEN` and `KIWI_SECRET_ENV=KIWI_AUDIT_TOKEN` in the server's
-environment. `stdout`, `stderr` (the journal under systemd) and `syslog` sinks need no
-secret. For batch shipping instead, export verified records after the last sequence
-number you stored:
+Build `kiwi-node.mjs` first (above), add the engine module `KIWI_COMPONENTS` names, pass
+the variables and secrets with `--env-file`, and mount a volume on `/data` (or set the
+`KIWI_S3_*` variables and keep the container stateless apart from its SQLite files).
 
-```sh
-kiwi audit export /var/lib/kiwi/state/audit.log --since 41234 > batch.jsonl
-kiwi audit verify /var/lib/kiwi/state/audit.log --anchor <last hash you stored>
-```
+### Upgrading
 
-`kiwi gaps /srv/kb --state /var/lib/kiwi/state --principal <writer>` lists what agents
-searched for and reported missing.
+Stop the process, replace `kiwi-node.mjs`, start it. The SQLite files and blobs stay; the
+engine reads the previous segment format and re-encodes in the background.
 
-## 8. Upgrading Kiwi
+## Use your own GitHub App
 
-A corpus's `.kiwi/kiwi.toml` may use an option only a newer Kiwi knows. Every unknown
-key is an error, so an older server's build fails on that commit and the previous pack
-keeps serving until the binary is upgraded. Keep the two in step:
+A deployment may skip Kiwi Connect and use a GitHub App of its own: it then holds the
+App's private key, client secret and webhook secret, and talks to GitHub alone.
 
-- **Pin the version** the server runs, and run the same version in the corpus's CI on
-  every pull request:
+1. **Create the App** (GitHub: Settings → Developer settings → GitHub Apps → New GitHub
+   App), under the account or organisation that owns the knowledge repository:
+   - **Callback URL**: `https://kiwi.example.com/oauth/callback`. Keep "Expire user
+     authorization tokens" on, and leave "Request user authorization (OAuth) during
+     installation" off.
+   - **Webhook**: active, URL `https://kiwi.example.com/connect/signal`, with a random
+     secret of at least 32 characters (`openssl rand -hex 32`). The deployment verifies
+     `X-Hub-Signature-256` itself.
+   - **Repository permissions**: Contents read and write, Pull requests read and write,
+     Checks read and write, Metadata read.
+   - **Account permissions**: Email addresses read-only.
+   - **Subscribe to events**: Push, Pull request.
+   - **Where can this App be installed**: only on this account.
+2. **Generate a private key** (a `.pem`) and a **client secret**, and install the App on
+   the knowledge repository.
+3. **Configure the deployment**:
 
-  ```sh
-  kiwi lint . && kiwi policy test . && kiwi build . --no-vec
-  ```
+   | Variable               | Value                                   |
+   | ---------------------- | --------------------------------------- |
+   | `KIWI_FORGE`           | `github-app`                            |
+   | `KIWI_GITHUB_APP_ID`   | the App's id (or its client id)         |
+   | `KIWI_GITHUB_CLIENT_ID`| the App's client id                     |
+   | `KIWI_INSTALLATION_ID` | the installation's id                   |
 
-  A change that needs a newer Kiwi then fails its pull request instead of the server's
-  build.
-- **Upgrade the server first**, then merge changes that use new options. To upgrade:
-  install the new binary beside the old one, run one build of every corpus with it
-  (`systemctl start kiwi-refresh`), switch the path the units run, and restart
-  `kiwi.service` once. Check the download's SHA-256 against the release's `.sha256`
-  file.
-- Earlier packs stay readable for pinned citations (`packs.keep`), and the audit log
-  goes on with the same chain.
+   | Secret                       | Value                                  |
+   | ---------------------------- | -------------------------------------- |
+   | `KIWI_GITHUB_APP_KEY`        | the private key, the whole `.pem`      |
+   | `KIWI_GITHUB_CLIENT_SECRET`  | the client secret                      |
+   | `KIWI_GITHUB_WEBHOOK_SECRET` | the webhook secret                     |
+
+   On Cloudflare: `npx wrangler secret put KIWI_GITHUB_APP_KEY < app.private-key.pem`, and
+   the same for the other two. On Node, the same names as environment variables.
+
+`KIWI_CONNECT_URL` and `KIWI_CONNECT_KEY` are then unused, and `kiwi_admin
+connect_audit` answers that the deployment does not use Connect. `KIWI_FORGE=none` runs
+without GitHub at all: no builds from commits, no proposals and no GitHub sign-in.
+
+## Connect agents
+
+The MCP endpoint is `https://kiwi.example.com/mcp`. People's agents sign in with OAuth
+2.1; the deployment publishes its metadata at
+`/.well-known/oauth-authorization-server` and `/.well-known/oauth-protected-resource`.
+
+- **Claude Code**: `claude mcp add --transport http kiwi https://kiwi.example.com/mcp`,
+  then `/mcp` in a session to sign in.
+- **claude.ai**: Settings → Connectors → Add custom connector, with the same URL.
+
+Only clients listed under `clients` in `.kiwi/principals.yaml` may authorize; there is no
+consent page and no dynamic client registration, so the list is the consent, given in
+review. A client is listed by the URL of its client metadata document (CIMD), or by the
+client id an admin creates with `kiwi_admin` (`action: "register_client"`, with
+`client_name` and `redirect_uris`), which answers the id to list. A client that may carry
+an admin's rights says `admin: true`.
+
+Autonomous agents use Kiwi tokens: an admin issues one with `kiwi_admin`
+(`action: "issue_token"`, for an agent principal with `kind: agent` and an `owner`), and
+the agent sends it as `Authorization: Bearer kiwi_…`. A person whose client has no OAuth
+issues a personal token with `kiwi_token` (at most 90 days). Every token is shown once,
+stored hashed, and revoked at once with `kiwi_admin` (`revoke_token`, or `deny` for a
+principal, a client or one OAuth grant).
