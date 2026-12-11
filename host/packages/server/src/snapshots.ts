@@ -17,7 +17,27 @@ import { readSettings, type ServerSettings } from "./settings.js";
  */
 export const BLOB_LAYOUT = Object.freeze({
   manifest: (id: string): string => `manifests/${id}`,
-  segment: (id: string): string => `segments/${id}`,
+  /**
+   * A segment by its engine id. Engine ids are BLAKE3, so the key does not end in a bare
+   * hex digest, which the shard would check as SHA-256 while hydrating.
+   */
+  segment: (id: string): string => `segments/${id}.seg`,
+  /** The engine id of a segment key, or `null` for another key. */
+  segmentId: (key: string): string | null =>
+    /^segments\/([0-9a-f]{64})\.seg$/.exec(key)?.[1] ?? null,
+  /** A compiled document by its compile key: the compile cache builds, checks and proposals share. */
+  compiled: (key: string): string => `compile/${key}`,
+  /** A build job's scratch (its plan and vectors), removed when the job ends. */
+  scratch: (job: string): string => `builds/${job}/`,
+  /** An open pull request's latest check: its head and base manifest. */
+  openCheck: (corpus: string, pull: number): string => `checks/${corpus}/open/${pull}`,
+  openChecks: (corpus: string): string => `checks/${corpus}/open/`,
+  /** A check's result, keyed by the hash of (head tree, base manifest). */
+  checkResult: (corpus: string, key: string): string => `checks/${corpus}/results/${key}`,
+  /** A reconcile session of a record corpus: its state and the paths each put sent. */
+  ingestSession: (corpus: string, session: string): string => `ingest/${corpus}/${session}/`,
+  /** The keys the last garbage collection found unreferenced, with when. */
+  gcCandidates: "gc/candidates.json",
   /** The governance files of a manifest, extracted once, so a request never reads a manifest. */
   governance: (manifest: string): string => `governance/${manifest}.json`,
   /** The NDJSON archive of a corpus's audit and event batches, by sequence number. */

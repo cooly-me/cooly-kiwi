@@ -1,6 +1,6 @@
 import type { ForgeSignal } from "@kiwi/connect-client";
-import type { AnswerFacts, Governance, View } from "@kiwi/engine";
-import type { JobDefinition, JsonValue, Pointer, TelemetryScope } from "@kiwi/ports";
+import type { AnswerFacts, EngineIdentity, Governance, View } from "@kiwi/engine";
+import type { JobDefinition, JsonValue, Pointer, ScheduledTask, TelemetryScope } from "@kiwi/ports";
 import type { MapArgs, ReadArgs, SearchArgs, TraceArgs, ProposeArgs } from "./mcp/schemas.js";
 
 /**
@@ -59,6 +59,8 @@ export interface QueryOrchestrator {
 export interface Proposer {
   readonly principal: string;
   readonly name: string | null;
+  /** The caller as the policy sees it: proposals are decided on what it may read. */
+  readonly identity: EngineIdentity;
 }
 
 /** `kiwi_propose`: compile into the shared cache, lint on the caller's view, open a PR. */
@@ -85,6 +87,8 @@ export interface SignalRouter {
 /** The job kinds a deployment runs: build, check, flush, backfill, GC, and the server's own. */
 export interface JobCatalog {
   readonly definitions: readonly JobDefinition[];
+  /** Periodic tasks the components need (the reconcile tick, garbage collection). */
+  readonly tasks?: readonly ScheduledTask[];
 }
 
 /** An ingest request of a record corpus, authenticated with `kiwi:ingest:<corpus>`. */

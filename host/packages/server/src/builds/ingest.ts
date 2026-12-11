@@ -1,0 +1,678 @@
+import { encodeVectors } from "@kiwi/engine";
+import {
+  NonRetryableError,
+  PortError,
+  isPortError,
+  randomId,
+  sha256Hex,
+  utf8,
+  type JobContext,
+  type JobDefinition,
+  type JsonValue,
+  type MemtableRow,
+  type MemtableWrite,
+} from "@kiwi/ports";
+import { z } from "zod";
+import type { IngestRequest, IngestService } from "../orchestration.js";
+import { BLOB_LAYOUT } from "../snapshots.js";
+import { BlockCache } from "./blocks.js";
+import { releaseHeld } from "./build-job.js";
+import { JOB_KINDS, type BuildContext } from "./deps.js";
+import {
+  activate,
+  hydrate,
+  manifestBytes,
+  readJson,
+  stepJson,
+  storeSnapshot,
+  writeJson,
+} from "./publish.js";
+import {
+  recordCorpus,
+  servedGovernance,
+  type RecordCorpus,
+  type ServedGovernance,
+} from "./records.js";
+
+/**
+ * Record ingest (`POST /ingest/<corpus>` with a Kiwi token holding `kiwi:ingest:<corpus>`,
+ * or the same calls through an RPC binding on the platform account). A body is one call:
+ *
+ * - `{"op": "write", "records": [{path, version, content} | {path, version, delete: true}]}`
+ *   upserts and deletes records with monotonic versions (a replay or an older version is a
+ *   no-op). Each record compiles into the shard's memtable, where it is searchable once
+ *   embedded; a flush job turns the memtable into a segment.
+ * - `{"op": "begin"}` opens a reconcile session and answers its id; `{"op": "put", session,
+ *   records}` writes like `write` and counts the paths; `{"op": "commit", session, count,
+ *   version}` deletes every record the session did not put, only when the session counted
+ *   exactly `count` records, at least one and at most `max_rows`; `{"op": "abort", session}`.
+ *
+ * Paths fall under the corpus's prefixes; frontmatter `access:` is refused (a record's access
+ * comes from `KIWIOWNERS`). Every refused record emits `kiwi.ingest.rejected`; a committed
+ * session emits `kiwi.reconcile.done`.
+ */
+
+/** Records per call. */
+export const MAX_RECORDS = 500;
+/** Bytes of a request body. */
+export const MAX_BODY = 8 * 1024 * 1024;
+/** How long a reconcile session stays open. */
+export const SESSION_TTL_MS = 24 * 3_600_000;
+/** The shard of a record corpus whose memtable takes its records. */
+export const MEMTABLE_SHARD = 0;
+
+const path = z.string().min(4).max(512);
+const version = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
+const record = z.union([
+  z.object({ path, version, content: z.string().max(1024 * 1024) }).strict(),
+  z.object({ path, version, delete: z.literal(true) }).strict(),
+]);
+const records = z.array(record).min(1).max(MAX_RECORDS);
+const session = z.string().regex(/^[0-9a-f]{32}$/);
+
+export const ingestBodySchema = z.discriminatedUnion("op", [
+  z.object({ op: z.literal("write"), records }).strict(),
+  z.object({ op: z.literal("begin") }).strict(),
+  z.object({ op: z.literal("put"), session, records }).strict(),
+  z.object({ op: z.literal("commit"), session, count: z.number().int().min(0), version }).strict(),
+  z.object({ op: z.literal("abort"), session }).strict(),
+]);
+
+export type IngestBody = z.infer<typeof ingestBodySchema>;
+type IngestRecord = z.infer<typeof record>;
+
+export interface Rejection {
+  readonly path: string;
+  readonly reason: "path" | "access" | "compile";
+  readonly message: string;
+}
+
+/** What an ingest call answers. */
+export type IngestAnswer =
+  | {
+      readonly ok: true;
+      readonly applied?: number;
+      readonly ignored?: number;
+      readonly rejected?: readonly Rejection[];
+      readonly session?: string;
+      readonly deleted?: number;
+      /** The flush job the call started. */
+      readonly flush?: string;
+    }
+  | {
+      readonly ok: false;
+      readonly status: number;
+      readonly error: string;
+      readonly message: string;
+    };
+
+function refuse(status: number, error: string, message: string): IngestAnswer {
+  return { ok: false, status, error, message };
+}
+
+interface SessionMeta {
+  readonly principal: string;
+  readonly started: number;
+}
+
+function documentPath(file: string): string {
+  return file.endsWith(".md") ? file.slice(0, -3) : file;
+}
+
+/** Whether a record path is a document path under one of the corpus's prefixes. */
+export function recordPathAllowed(corpus: RecordCorpus, file: string): boolean {
+  const parts = file.split("/");
+  return (
+    file.endsWith(".md") &&
+    parts.every((part) => part !== "" && part !== "." && part !== ".." && !part.startsWith(".")) &&
+    corpus.prefixes.some((prefix) => file.startsWith(prefix))
+  );
+}
+
+export class RecordIngest implements IngestService {
+  readonly #context: BuildContext;
+
+  constructor(context: BuildContext) {
+    this.#context = context;
+  }
+
+  /** The HTTP entry: the server authenticated the token and checked its scope. */
+  async handle(ingest: IngestRequest): Promise<Response> {
+    if (ingest.request.method !== "POST") {
+      return Response.json(
+        { error: "method_not_allowed" },
+        { status: 405, headers: { allow: "POST" } },
+      );
+    }
+    const length = Number(ingest.request.headers.get("content-length") ?? "0");
+    if (length > MAX_BODY) {
+      return Response.json({ error: "too_large" }, { status: 413 });
+    }
+    const text = await ingest.request.text();
+    if (utf8(text).byteLength > MAX_BODY) {
+      return Response.json({ error: "too_large" }, { status: 413 });
+    }
+    let body: unknown;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      return Response.json(
+        { error: "invalid_request", message: "the body is not JSON" },
+        { status: 400 },
+      );
+    }
+    const answer = await this.ingest(ingest.corpus, ingest.principal, body);
+    if (!answer.ok) {
+      return Response.json(
+        { error: answer.error, message: answer.message },
+        { status: answer.status },
+      );
+    }
+    return Response.json(
+      {
+        ...(answer.applied === undefined ? {} : { applied: answer.applied }),
+        ...(answer.ignored === undefined ? {} : { ignored: answer.ignored }),
+        ...(answer.rejected === undefined ? {} : { rejected: answer.rejected }),
+        ...(answer.session === undefined ? {} : { session: answer.session }),
+        ...(answer.deleted === undefined ? {} : { deleted: answer.deleted }),
+        ...(answer.flush === undefined ? {} : { flush: answer.flush }),
+      },
+      { status: 200 },
+    );
+  }
+
+  /**
+   * The ingest calls, for the HTTP entry and for an RPC binding on the same platform account
+   * (whose caller names an agent of the directory).
+   */
+  async ingest(corpusName: string, principal: string, raw: unknown): Promise<IngestAnswer> {
+    const parsed = ingestBodySchema.safeParse(raw);
+    if (!parsed.success) {
+      return refuse(400, "invalid_request", z.prettifyError(parsed.error));
+    }
+    let target: { governance: ServedGovernance; corpus: RecordCorpus };
+    try {
+      target = await recordCorpus(this.#context, corpusName);
+    } catch (error) {
+      if (isPortError(error, "not_found")) {
+        return refuse(404, "not_found", `${corpusName} is not a record corpus`);
+      }
+      throw error;
+    }
+    const body = parsed.data;
+    switch (body.op) {
+      case "write":
+        return this.#write(target, principal, body.records);
+      case "begin":
+        return this.#begin(target.corpus, principal);
+      case "put": {
+        const meta = await this.#session(target.corpus, body.session);
+        if (meta === null) {
+          return refuse(404, "unknown_session", "the session is unknown or expired");
+        }
+        const paths = new Set(await this.#sessionPaths(target.corpus, body.session));
+        for (const r of body.records) {
+          paths.add(r.path);
+        }
+        if (paths.size > target.corpus.maxRows) {
+          return refuse(
+            413,
+            "too_many_rows",
+            `a session counts at most ${target.corpus.maxRows} records`,
+          );
+        }
+        const answer = await this.#write(target, principal, body.records);
+        if (answer.ok) {
+          const accepted = body.records
+            .filter((r) => !(answer.rejected ?? []).some((x) => x.path === r.path))
+            .map((r) => r.path);
+          await writeJson(
+            this.#context,
+            `${BLOB_LAYOUT.ingestSession(target.corpus.name, body.session)}puts/${randomId(this.#context.deps.random)}`,
+            accepted,
+          );
+        }
+        return answer;
+      }
+      case "commit":
+        return this.#commit(target, body.session, body.count, body.version);
+      case "abort":
+        await this.#drop(target.corpus, body.session);
+        return { ok: true };
+    }
+  }
+
+  async #write(
+    target: { governance: ServedGovernance; corpus: RecordCorpus },
+    principal: string,
+    batch: readonly IngestRecord[],
+  ): Promise<IngestAnswer> {
+    const { engine } = this.#context.deps;
+    const governance = target.governance.files;
+    const kiwiToml = governance[".kiwi/kiwi.toml"] ?? null;
+    const rejected: Rejection[] = [];
+    const writes: MemtableWrite[] = [];
+    const embeds: { path: string; version: number; doc: Uint8Array }[] = [];
+    for (const r of batch) {
+      if (!recordPathAllowed(target.corpus, r.path)) {
+        rejected.push({
+          path: r.path,
+          reason: "path",
+          message: `a record path is a .md path under ${target.corpus.prefixes.join(", ")}`,
+        });
+        continue;
+      }
+      if ("delete" in r) {
+        writes.push({ op: "delete", path: r.path, version: r.version });
+        continue;
+      }
+      let doc: Uint8Array;
+      try {
+        const bytes = utf8(r.content);
+        const plan = engine.build.plan(null, {
+          tree: [[r.path, sha256Hex(bytes)]],
+          governance,
+        });
+        const entry = plan.compile[0];
+        if (entry === undefined) {
+          throw new Error("the record is not a document");
+        }
+        const key = BLOB_LAYOUT.compiled(entry.key);
+        const cached = await this.#context.deps.blobs.get(key);
+        doc = cached ?? engine.build.compile(r.path, bytes, entry.defaults, kiwiToml);
+        if (cached === null) {
+          await this.#context.deps.blobs.put(key, doc, { ifAbsent: true });
+        }
+      } catch (error) {
+        rejected.push({
+          path: r.path,
+          reason: "compile",
+          message: error instanceof Error ? error.message : String(error),
+        });
+        continue;
+      }
+      if (engine.build.docFacts(doc).declaresAccess) {
+        rejected.push({
+          path: r.path,
+          reason: "access",
+          message: "a record's access comes from KIWIOWNERS; frontmatter access: is refused",
+        });
+        continue;
+      }
+      writes.push({ op: "upsert", path: r.path, version: r.version, body: doc });
+      embeds.push({ path: r.path, version: r.version, doc });
+    }
+    for (const rejection of rejected) {
+      await this.#context.emit("kiwi.ingest.rejected", {
+        corpus: target.corpus.name,
+        principal,
+        path: rejection.path,
+        reason: rejection.reason,
+        message: rejection.message.slice(0, 500),
+      });
+    }
+    const shard = this.#context.deps.shards.shard({
+      corpus: target.corpus.name,
+      shard: MEMTABLE_SHARD,
+    });
+    const report = writes.length === 0 ? { applied: 0, ignored: 0 } : await shard.ingest(writes);
+    await this.#embed(target, embeds);
+    const flush =
+      report.applied > 0 ? await startFlush(this.#context, target.corpus.name) : undefined;
+    return {
+      ok: true,
+      applied: report.applied,
+      ignored: report.ignored,
+      rejected,
+      ...(flush === undefined ? {} : { flush }),
+    };
+  }
+
+  /** Embeds written records now, so they are searchable before the next flush. */
+  async #embed(
+    target: { governance: ServedGovernance; corpus: RecordCorpus },
+    docs: readonly { path: string; version: number; doc: Uint8Array }[],
+  ): Promise<void> {
+    const spec = this.#context.embedderSpec();
+    const embedder = this.#context.deps.embedder;
+    if (spec === null || embedder === null || docs.length === 0) {
+      return;
+    }
+    const passages = docs.map((d) => ({
+      ...d,
+      passages: this.#context.deps.engine.build.passages(d.doc, target.governance.files, spec),
+    }));
+    const texts = passages.flatMap((p) => p.passages.map((x) => x.text));
+    if (texts.length === 0) {
+      return;
+    }
+    const result = await embedder.port.embed(texts, { kind: "document", lane: "backfill" });
+    if (result.status !== "ok") {
+      // Left unembedded: the flush counts them missing and a backfill writes them.
+      return;
+    }
+    let at = 0;
+    const writes: MemtableWrite[] = passages.map((p) => {
+      const vectors = p.passages.map((x) => ({ hash: x.hash, vector: result.vectors[at++] ?? [] }));
+      return { op: "vector", path: p.path, version: p.version, vector: encodeVectors(vectors) };
+    });
+    await this.#context.deps.shards
+      .shard({ corpus: target.corpus.name, shard: MEMTABLE_SHARD })
+      .ingest(writes);
+  }
+
+  async #begin(corpus: RecordCorpus, principal: string): Promise<IngestAnswer> {
+    const id = randomId(this.#context.deps.random);
+    const meta: SessionMeta = { principal, started: this.#context.deps.clock.now() };
+    await writeJson(this.#context, `${BLOB_LAYOUT.ingestSession(corpus.name, id)}meta.json`, meta);
+    return { ok: true, session: id };
+  }
+
+  async #session(corpus: RecordCorpus, id: string): Promise<SessionMeta | null> {
+    try {
+      const meta = await readJson<SessionMeta>(
+        this.#context,
+        `${BLOB_LAYOUT.ingestSession(corpus.name, id)}meta.json`,
+      );
+      return this.#context.deps.clock.now() - meta.started > SESSION_TTL_MS ? null : meta;
+    } catch (error) {
+      if (isPortError(error, "not_found")) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async #sessionPaths(corpus: RecordCorpus, id: string): Promise<string[]> {
+    const out: string[] = [];
+    const prefix = `${BLOB_LAYOUT.ingestSession(corpus.name, id)}puts/`;
+    let cursor: string | undefined;
+    do {
+      const page = await this.#context.deps.blobs.list(prefix, {
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+      for (const entry of page.keys) {
+        out.push(...(await readJson<string[]>(this.#context, entry.key)));
+      }
+      cursor = page.cursor;
+    } while (cursor !== undefined);
+    return out;
+  }
+
+  async #drop(corpus: RecordCorpus, id: string): Promise<void> {
+    const prefix = BLOB_LAYOUT.ingestSession(corpus.name, id);
+    let cursor: string | undefined;
+    do {
+      const page = await this.#context.deps.blobs.list(prefix, {
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+      await this.#context.deps.blobs.delete(page.keys.map((entry) => entry.key));
+      cursor = page.cursor;
+    } while (cursor !== undefined);
+  }
+
+  async #commit(
+    target: { governance: ServedGovernance; corpus: RecordCorpus },
+    id: string,
+    count: number,
+    deleteVersion: number,
+  ): Promise<IngestAnswer> {
+    const { corpus } = target;
+    if ((await this.#session(corpus, id)) === null) {
+      return refuse(404, "unknown_session", "the session is unknown or expired");
+    }
+    const seen = new Set(await this.#sessionPaths(corpus, id));
+    if (seen.size === 0) {
+      return refuse(409, "empty_session", "a session that put no record deletes nothing");
+    }
+    if (seen.size > corpus.maxRows) {
+      return refuse(413, "too_many_rows", `a session counts at most ${corpus.maxRows} records`);
+    }
+    if (seen.size !== count) {
+      return refuse(
+        409,
+        "count_mismatch",
+        `the session put ${seen.size} records, not ${count}: nothing was deleted`,
+      );
+    }
+    const existing = new Set<string>();
+    const head = await this.#context.coordinatorOf(corpus.name).head();
+    if (head !== null) {
+      const info = this.#context.deps.engine.build.manifestInfo(
+        await manifestBytes(this.#context, head.manifest),
+      );
+      for (const [docPath] of info.docs) {
+        existing.add(`${docPath}.md`);
+      }
+    }
+    const shard = this.#context.deps.shards.shard({ corpus: corpus.name, shard: MEMTABLE_SHARD });
+    for (const row of await allRows(shard)) {
+      if (row.deleted) {
+        existing.delete(row.path);
+      } else {
+        existing.add(row.path);
+      }
+    }
+    const absent = [...existing].filter((p) => !seen.has(p)).sort();
+    let applied = 0;
+    let ignored = 0;
+    for (let at = 0; at < absent.length; at += MAX_RECORDS) {
+      const report = await shard.ingest(
+        absent
+          .slice(at, at + MAX_RECORDS)
+          .map((p): MemtableWrite => ({ op: "delete", path: p, version: deleteVersion })),
+      );
+      applied += report.applied;
+      ignored += report.ignored;
+    }
+    await this.#drop(corpus, id);
+    await this.#context.emit("kiwi.reconcile.done", {
+      corpus: corpus.name,
+      counted: seen.size,
+      deleted: applied,
+      ignored,
+    });
+    const flush = applied > 0 ? await startFlush(this.#context, corpus.name) : undefined;
+    return { ok: true, deleted: applied, ignored, ...(flush === undefined ? {} : { flush }) };
+  }
+}
+
+/**
+ * Starts the flush of a record corpus's memtable. Flushes are batched by minute and keyed by
+ * the corpus's pointer generation, so records written after a flush published start another.
+ */
+export async function startFlush(context: BuildContext, corpus: string): Promise<string> {
+  const head = await context.coordinatorOf(corpus).head();
+  const minute = new Date(context.deps.clock.now())
+    .toISOString()
+    .slice(0, 16)
+    .replace(/[-:T]/g, "");
+  const id = `flush/${corpus}/${head?.generation ?? 0}/${minute}`;
+  await context.deps.jobs.start(JOB_KINDS.flush, id, { corpus });
+  return id;
+}
+
+async function allRows(shard: {
+  memtable(after: string | null, limit: number): Promise<readonly MemtableRow[]>;
+}): Promise<MemtableRow[]> {
+  const out: MemtableRow[] = [];
+  let after: string | null = null;
+  for (;;) {
+    const page = await shard.memtable(after, 500);
+    out.push(...page);
+    const last = page.at(-1);
+    if (page.length < 500 || last === undefined) {
+      return out;
+    }
+    after = last.path;
+  }
+}
+
+// ---------------------------------------------------------------------------------------
+// Flushes: the memtable becomes a segment of the record corpus.
+// ---------------------------------------------------------------------------------------
+
+const flushInput = z.object({ corpus: z.string().min(1) });
+
+interface FlushState {
+  readonly manifest: string;
+  readonly commit: string;
+  readonly from: string | null;
+  readonly base: string | null;
+  readonly rows: readonly { readonly path: string; readonly version: number }[];
+  readonly mergeDue: boolean;
+}
+
+async function runFlush(context: BuildContext, input: JsonValue, job: JobContext): Promise<string> {
+  const parsed = flushInput.safeParse(input);
+  if (!parsed.success) {
+    throw new NonRetryableError("a flush's input is {corpus}");
+  }
+  const name = parsed.data.corpus;
+  const stateKey = `${context.scratch(job.id)}state.json`;
+  const { blobs, engine } = context.deps;
+  const shard = context.deps.shards.shard({ corpus: name, shard: MEMTABLE_SHARD });
+  const flushed = await job.step("flush", async () => {
+    await context.lease(name, job.id);
+    const governance = await servedGovernance(context);
+    const corpus = governance?.records.get(name);
+    if (governance === null || corpus === undefined) {
+      throw new NonRetryableError(`${name} is not a record corpus`);
+    }
+    const rows = await allRows(shard);
+    if (rows.length === 0) {
+      return "empty";
+    }
+    const head = await context.coordinatorOf(name).head();
+    const previous = head === null ? null : await manifestBytes(context, head.manifest);
+    const known = new Set(
+      previous === null ? [] : engine.build.manifestInfo(previous).docs.map(([p]) => p),
+    );
+    const upserts = rows.filter((row) => !row.deleted && row.body !== null);
+    const removed = rows
+      .filter((row) => row.deleted && known.has(documentPath(row.path)))
+      .map((row) => documentPath(row.path));
+    const vectors = new Uint8Array(
+      upserts.reduce((sum, row) => sum + (row.vector?.byteLength ?? 0), 0),
+    );
+    let at = 0;
+    for (const row of upserts) {
+      if (row.vector !== null) {
+        vectors.set(row.vector, at);
+        at += row.vector.byteLength;
+      }
+    }
+    const commit = sha256Hex(
+      `${name}\n${head?.commit ?? ""}\n${rows.map((row) => `${row.path}@${row.version}`).join("\n")}`,
+    ).slice(0, 40);
+    const out = await new BlockCache(blobs).run((read) =>
+      engine.build.assemble(
+        {
+          source: "records",
+          commit,
+          asOf: context.today(),
+          full: previous === null,
+          governance: governance.files,
+          files: [],
+          docs: upserts.map((row) => ({
+            blob: `v${row.version}`,
+            key: sha256Hex(row.body ?? new Uint8Array()),
+          })),
+          removed,
+          recordPrefixes: corpus.prefixes,
+          embedder: context.embedderSpec(),
+        },
+        previous,
+        upserts.map((row) => row.body ?? new Uint8Array()),
+        vectors,
+        read,
+      ),
+    );
+    if (out.manifest === null || out.manifestId === null) {
+      throw new NonRetryableError(`duplicate ids in ${name}: ${out.keyConflicts.join("; ")}`);
+    }
+    await storeSnapshot(context, {
+      segment: out.segment,
+      segmentId: out.segmentId,
+      manifest: out.manifest,
+      manifestId: out.manifestId,
+    });
+    const state: FlushState = {
+      manifest: out.manifestId,
+      commit,
+      from: head?.commit ?? null,
+      base: head?.manifest ?? null,
+      rows: rows.map((row) => ({ path: row.path, version: row.version })),
+      mergeDue: out.mergeDue,
+    };
+    await writeJson(context, stateKey, state);
+    return stepJson({ manifest: out.manifestId, rows: rows.length });
+  });
+  if (flushed === "empty") {
+    return "nothing to flush";
+  }
+  const state = await readJson<FlushState>(context, stateKey);
+  const segments = engine.build
+    .manifestInfo(await manifestBytes(context, state.manifest))
+    .segments.map((s) => s.id);
+  await job.step("hydrate", async () =>
+    stepJson({ bytes: await hydrate(context, name, segments) }),
+  );
+  const published = await job.step("publish", async () => {
+    const lease = await context.lease(name, job.id);
+    const coordinator = context.coordinatorOf(name);
+    const result = await coordinator.publish({
+      lease,
+      from: state.from,
+      commit: state.commit,
+      manifest: state.manifest,
+      lineage: state.from === null ? [] : [state.from],
+    });
+    await coordinator.releaseLease(lease);
+    if (!result.ok) {
+      throw new PortError("superseded", `the flush of ${name} lost its base (${result.reason})`);
+    }
+    return String(result.pointer.generation);
+  });
+  const generation = Number(published);
+  await job.step("activate", async () => {
+    await activate(context, name, state.manifest, generation, segments);
+    return "activated";
+  });
+  await job.step("mark", async () => {
+    const dropped = await shard.markFlushed(generation, state.rows);
+    // Records written while this flush ran start the next one.
+    if ((await shard.status()).memtableRows > 0) {
+      await startFlush(context, name);
+    }
+    if (state.mergeDue) {
+      await context.deps.jobs.start(JOB_KINDS.merge, `merge/${name}/${state.manifest}`, {
+        corpus: name,
+      });
+    }
+    await blobs.delete([stateKey]);
+    return stepJson({ dropped });
+  });
+  return `flushed ${state.manifest}`;
+}
+
+export function flushJob(context: BuildContext): JobDefinition {
+  return {
+    kind: JOB_KINDS.flush,
+    retries: { limit: 10, delayMs: 2_000, backoff: "exponential" },
+    run: async (input, job) => {
+      try {
+        return await runFlush(context, input, job);
+      } catch (error) {
+        const corpus = flushInput.safeParse(input).data?.corpus;
+        if (corpus !== undefined) {
+          await job.step("release", async () => {
+            await releaseHeld(context, corpus, job.id);
+            return "released";
+          });
+        }
+        throw error;
+      }
+    },
+  };
+}
