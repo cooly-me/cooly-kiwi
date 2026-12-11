@@ -1,5 +1,6 @@
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { defineWorkersConfig } from "@cloudflare/vitest-pool-workers/config";
+import { unstable_readConfig } from "wrangler";
 
 // Keys made for this run only: the App key in PKCS#1 as GitHub issues it, Connect's
 // signing key as a JWK. Nothing here is a real credential.
@@ -11,6 +12,14 @@ const appKey = generateKeyPairSync("rsa", {
 const signingKey = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({
   format: "jwk",
 });
+
+// The rate limits wrangler.jsonc declares, so the tests' deterministic limiters
+// (test/rate-limit.ts) enforce exactly what production does.
+const rateLimits = Object.fromEntries(
+  unstable_readConfig({ config: "wrangler.jsonc" }).ratelimits.map(
+    (binding: { name: string; simple: { limit: number } }) => [binding.name, binding.simple.limit],
+  ),
+);
 
 export default defineWorkersConfig({
   test: {
@@ -33,6 +42,7 @@ export default defineWorkersConfig({
             GITHUB_WEBHOOK_SECRET: "test-webhook-secret-0123456789",
             CONNECT_SIGNING_KEYS: JSON.stringify([signingKey]),
             DO_NAME_KEY: randomBytes(32).toString("hex"),
+            TEST_RATE_LIMITS: JSON.stringify(rateLimits),
           },
         },
       },

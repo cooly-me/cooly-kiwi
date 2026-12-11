@@ -187,4 +187,6 @@ pnpm --filter @kiwi/connect typecheck
 ```
 
 The tests never call GitHub or Cloudflare. A fake stands in for GitHub's API and for the
-deployments that signals are relayed to. Every key the tests use is generated for the run.
+deployments that signals are relayed to, and counting stand-ins with `wrangler.jsonc`'s limits
+replace the rate-limit bindings, so every limit is checked to the exact request. Every key the
+tests use is generated for the run.

@@ -1,4 +1,4 @@
-import { SELF, env } from "cloudflare:test";
+import { env } from "cloudflare:test";
 import { vi } from "vitest";
 import {
   ConnectForgeCredentials,
@@ -10,7 +10,10 @@ import {
   utf8Bytes,
 } from "@kiwi/connect-client";
 import type { ConnectDO } from "../src/connect-do.js";
+import type { Env } from "../src/env.js";
+import worker from "../src/index.js";
 import { FakeGitHub, type FakeUser } from "./fake-github.js";
+import { countingRateLimits } from "./rate-limit.js";
 
 export const ISSUER = "https://connect.test";
 
@@ -24,6 +27,9 @@ export function freshInstallationId(): number {
 
 let callerIp = "198.51.100.1";
 
+/** The environment the Worker runs with: the test bindings, with deterministic limiters. */
+let workerEnv: Env = { ...env, ...countingRateLimits(env.TEST_RATE_LIMITS) };
+
 /** A fresh documentation-range address, as if the next requests came from elsewhere. */
 export function newCallerIp(): string {
   const [a = 0, b = 0] = crypto.getRandomValues(new Uint8Array(2));
@@ -31,9 +37,13 @@ export function newCallerIp(): string {
   return callerIp;
 }
 
-/** Each test starts from its own address, so per-IP limits never carry across tests. */
+/**
+ * Each test starts from its own address and fresh rate limiters, so no limit carries
+ * across tests.
+ */
 export function installFakeGitHub(): FakeGitHub {
   newCallerIp();
+  workerEnv = { ...env, ...countingRateLimits(env.TEST_RATE_LIMITS) };
   const fake = new FakeGitHub(
     env.TEST_APP_PUBLIC_KEY,
     env.GITHUB_CLIENT_ID,
@@ -43,11 +53,16 @@ export function installFakeGitHub(): FakeGitHub {
   return fake;
 }
 
-/** Calls the Worker under test the way a deployment or GitHub would. */
+/**
+ * Calls the Worker under test the way a deployment or GitHub would. The handler is called
+ * directly, as Cloudflare would call it, with the deterministic rate limiters in its
+ * environment (test/rate-limit.ts); the Durable Objects are the runtime's own.
+ */
 export function connectFetch(input: Request | string | URL, init?: RequestInit): Promise<Response> {
   const request = new Request(input, init);
   if (!request.headers.has("cf-connecting-ip")) request.headers.set("cf-connecting-ip", callerIp);
-  return SELF.fetch(request);
+  // A request made here has no `cf` properties; Connect reads none.
+  return worker.fetch(request as Parameters<typeof worker.fetch>[0], workerEnv);
 }
 
 export function user(id: number, login: string, verified = true): FakeUser {
@@ -159,23 +174,23 @@ export async function installationStub(
 }
 
 /**
- * Sends until refused with 429 and answers the statuses before the refusal. Workers Rate
- * Limiting counts in fixed windows aligned to the clock, so a run that straddles two
- * windows is refused after at least `limit` and at most `2 * limit` requests.
+ * Sends until refused with 429 and answers the statuses before the refusal. The test
+ * limiters never roll their window over, so the refusal comes at request `limit + 1`;
+ * sending stops one request past it.
  */
 export async function untilLimited(limit: number, send: () => Promise<number>): Promise<number[]> {
   const statuses: number[] = [];
-  for (let i = 0; i <= 2 * limit; i++) {
+  for (let i = 0; i <= limit + 1; i++) {
     const status = await send();
     if (status === 429) return statuses;
     statuses.push(status);
   }
-  throw new Error(`no 429 within ${2 * limit + 1} requests`);
+  throw new Error(`no 429 within ${limit + 2} requests`);
 }
 
 export function expectLimitedAfter(statuses: number[], limit: number, expected: number): void {
-  if (statuses.length < limit || statuses.length > 2 * limit) {
-    throw new Error(`refused after ${statuses.length} requests, expected ${limit} to ${2 * limit}`);
+  if (statuses.length !== limit) {
+    throw new Error(`refused after ${statuses.length} requests, expected exactly ${limit}`);
   }
   if (!statuses.every((status) => status === expected)) {
     throw new Error(
