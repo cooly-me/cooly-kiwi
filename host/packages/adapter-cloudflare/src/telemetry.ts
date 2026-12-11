@@ -151,8 +151,8 @@ export class WorkersTelemetry implements Telemetry {
         trace_id: traceId,
         span_id: spanId,
         parent_span_id: parentSpanId,
-        start_time_unix_nano: String(start * 1e6),
-        end_time_unix_nano: String(end * 1e6),
+        start_time_unix_nano: `${start}000000`,
+        end_time_unix_nano: `${end}000000`,
         duration_ms: end - start,
         attributes: recorded,
         status: failed ? { code: "ERROR", message: exception.message } : { code: "OK" },
@@ -180,7 +180,7 @@ export class WorkersTelemetry implements Telemetry {
   ): void {
     this.#emit(level, {
       kind: "log",
-      time_unix_nano: String(this.#options.clock.now() * 1e6),
+      time_unix_nano: `${this.#options.clock.now()}000000`,
       severity_text: level.toUpperCase(),
       body,
       attributes: attributes ?? {},
@@ -230,7 +230,7 @@ export class WorkersTelemetry implements Telemetry {
                 ? { intValue: String(value) }
                 : { doubleValue: value },
       }));
-    const times = { startTimeUnixNano: String(start * 1e6), timeUnixNano: String(end * 1e6) };
+    const times = { startTimeUnixNano: `${start}000000`, timeUnixNano: `${end}000000` };
     const byName = new Map<string, Aggregate[]>();
     for (const aggregate of aggregates) {
       byName.set(aggregate.name, [...(byName.get(aggregate.name) ?? []), aggregate]);
