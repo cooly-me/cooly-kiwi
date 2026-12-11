@@ -93,7 +93,7 @@ pub struct SearchRequest {
     /// With `literal`: match regardless of case.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ignore_case: bool,
-    /// With `literal`: the last match of the previous page (`id:line`); copy `next`.
+    /// With `literal`: where the previous page stopped; copy it from `next`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
 }
@@ -132,7 +132,8 @@ pub struct ReadRequest {
     /// how to read it; raise the budget to get more in one answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<u32>,
-    /// Continue the first id's text after this section: copy it from `more.next`.
+    /// Continue the first id's text after where the previous answer stopped: copy it
+    /// from `more.next`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
 }

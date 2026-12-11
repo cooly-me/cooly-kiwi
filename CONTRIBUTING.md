@@ -25,7 +25,10 @@ sockets, a clock or randomness: the host hands them bytes and a block reader. Th
 equivalence property test (`crates/kiwi-engine/tests/equivalence.rs`) builds random
 commit sequences incrementally and fresh and requires the same snapshot;
 `PROPTEST_CASES=2000 cargo test --release -p kiwi-engine --test equivalence` runs it
-longer. The build bench measures what one changed document costs at 10,000 and 100,000
+longer; it also requires every tool to answer byte for byte alike on the fresh build,
+the incremental snapshot spread over shards at random and that snapshot merged. The leak
+suites (`crates/kiwi-engine/tests/leak.rs`, `federation.rs`) rebuild the corpus without
+what each principal may not read and require every answer to stay the same. The build bench measures what one changed document costs at 10,000 and 100,000
 atoms: `cargo bench -p kiwi-engine --bench build`.
 
 The TypeScript host and apps are a pnpm workspace (`pnpm install`, `pnpm lint`,
@@ -46,10 +49,10 @@ The TypeScript host and apps are a pnpm workspace (`pnpm install`, `pnpm lint`,
   fixed field order, rounded scores).
 - Public items carry rustdoc; library code does not `unwrap()` on input.
 - Run the benchmark suite before and after changes to ranking, retrieval, builds or
-  serving, and report both outputs: `cargo build --release && bench/run.sh` (a few
-  minutes; `--models` adds the embedding-model and rerank runs). It fails when a result
-  falls behind `bench/baselines/` by more than the tolerances written there; update a
-  baseline in the same pull request as a change that moves it on purpose.
+  serving, and report both outputs: `cargo build --release -p kiwi-cli && bench/run.sh`
+  (a few minutes). It fails when a result falls behind `bench/baselines/` by more than
+  the tolerances written there; update a baseline in the same pull request as a change
+  that moves it on purpose.
 
 ## Reporting bugs
 

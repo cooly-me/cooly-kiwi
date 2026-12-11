@@ -175,7 +175,9 @@ pub struct ScaleReport {
     pub cold_search_ms: f64,
     /// Per tool.
     pub tools: BTreeMap<String, ToolTiming>,
-    /// The most heap the shard held above what it held when opened, over every call.
+    /// The most heap the process held above what it held once the shard was open (its
+    /// decoded snapshot shared with the coordinator), over every call: the shard's
+    /// caches and working set, and the coordinator's.
     pub peak_shard_bytes: usize,
 }
 
@@ -745,8 +747,8 @@ fn scale_run(atoms: usize, calls: usize) -> Result<ScaleReport> {
     )?;
     let cold_search_ms = ms(start);
     drop(cold);
-    let baseline = reset_peak();
     let served = Served::new(manifest, Rc::clone(&blocks), 1)?;
+    let baseline = reset_peak();
     let mut samples: BTreeMap<&str, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
     let calls = scale_calls(atoms, calls);
     // One warm-up pass, then the timed one.
@@ -767,11 +769,12 @@ fn scale_run(atoms: usize, calls: usize) -> Result<ScaleReport> {
         entry.0.push(elapsed);
         entry.1.push((served.bytes_read() - before) as f64);
         if *name == "search" {
+            let before = served.bytes_read();
             let start = Instant::now();
             served.answer_lexical(&view, tool)?;
             let lexical = samples.entry("search (lexical)").or_default();
             lexical.0.push(ms(start));
-            lexical.1.push(0.0);
+            lexical.1.push((served.bytes_read() - before) as f64);
         }
     }
     let peak_shard_bytes = peak().saturating_sub(baseline);

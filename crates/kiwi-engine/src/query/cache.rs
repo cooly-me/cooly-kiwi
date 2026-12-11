@@ -84,7 +84,14 @@ impl CachedBlocks {
         Ok(bytes.into_owned())
     }
 
-    fn block(&self, segment: &ContentId, size: u64, index: u64) -> Result<Rc<Vec<u8>>> {
+    /// `len` bytes at `offset` read straight from the host, not kept: for scattered
+    /// reads that would each pull a whole block into the cache.
+    pub fn read_direct(&self, segment: &ContentId, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.fetch(segment, offset, len)
+    }
+
+    /// Block `index` (of [`BLOCK_BYTES`]) of segment `segment` of `size` bytes.
+    pub fn block(&self, segment: &ContentId, size: u64, index: u64) -> Result<Rc<Vec<u8>>> {
         if let Some(block) = self.blocks.borrow().map.get(&(*segment, index)) {
             return Ok(Rc::clone(block));
         }

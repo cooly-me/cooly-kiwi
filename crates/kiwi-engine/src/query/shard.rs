@@ -19,6 +19,7 @@ use kiwi_core::segment::{AtomRow, DocRow, NO_ATOM, section};
 use kiwi_core::{ClassId, ContentId, KiwiError, Result};
 use kiwi_index::SegmentReader;
 use kiwi_index::vectors::{CODE_BYTES, DIMS};
+use roaring::RoaringBitmap;
 
 use super::api::Filters;
 use super::cache::{CachedBlocks, CachedSegment, RowCache};
@@ -40,11 +41,15 @@ type VectorClass = (u32, u32, u32);
 /// A dense candidate: `(Hamming distance, ordinal)`.
 type Near = (u32, u32);
 
-/// Vector entries read per range during a scan.
-const SCAN_CHUNK: u32 = 2_048;
+/// Vector entries read per range during a scan; their codes are read straight from the
+/// host, so a scan never evicts what other reads keep.
+const SCAN_CHUNK: u32 = 4_096;
 
 struct Held {
     reader: SegmentReader<'static, CachedSegment>,
+    /// The segment's id and size.
+    id: ContentId,
+    size: u64,
     /// The segment's class table.
     classes: Vec<ClassId>,
     /// The live documents it holds: `(first local atom, atom count, manifest index)`,
@@ -182,6 +187,79 @@ fn u32_le(bytes: &[u8], at: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(out))
 }
 
+/// A scored atom ordered worst first: a lower score, then a higher ordinal.
+#[derive(Debug, Clone, Copy)]
+struct Best(f64, u32);
+
+impl PartialEq for Best {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Best {}
+
+impl PartialOrd for Best {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Best {
+    /// The greater is the worse, so a max-heap keeps the worst kept on top.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.0.total_cmp(&self.0).then(self.1.cmp(&other.1))
+    }
+}
+
+/// The best `k` atoms seen, without holding the others.
+struct TopK(BinaryHeap<Best>, usize);
+
+impl TopK {
+    fn offer(&mut self, item: Best) {
+        if self.0.len() < self.1 {
+            self.0.push(item);
+        } else if self.0.peek().is_some_and(|worst| item < *worst) {
+            self.0.pop();
+            self.0.push(item);
+        }
+    }
+}
+
+/// Field lengths read through the block cache, keeping the block of the last read:
+/// postings come in atom order, so consecutive atoms' lengths share a block.
+struct FieldLengths {
+    base: u64,
+    current: Option<(u64, Rc<Vec<u8>>)>,
+}
+
+impl FieldLengths {
+    fn new(held: &Held) -> Result<Self> {
+        Ok(Self {
+            base: held.reader.header().require(section::FIELD_LENGTHS)?.offset,
+            current: None,
+        })
+    }
+
+    /// The length of field `field` of atom `local`.
+    fn get(&mut self, blocks: &CachedBlocks, held: &Held, local: u32, field: usize) -> Result<u32> {
+        use super::cache::BLOCK_BYTES;
+        let at = self.base + (u64::from(local) * 4 + field as u64) * 4;
+        let index = at / BLOCK_BYTES;
+        let start = (at - index * BLOCK_BYTES) as usize;
+        if start + 4 > BLOCK_BYTES as usize {
+            return Ok(held.reader.lengths(local)?[field]);
+        }
+        if self.current.as_ref().is_none_or(|(i, _)| *i != index) {
+            self.current = Some((index, blocks.block(&held.id, held.size, index)?));
+        }
+        match &self.current {
+            Some((_, block)) => u32_le(block, start),
+            None => Err(KiwiError::Corrupt("field lengths are missing".into())),
+        }
+    }
+}
+
 /// A query embedding cut to [`DIMS`], normalised, with its sign bits.
 pub struct QueryVector {
     values: [f32; DIMS],
@@ -265,6 +343,8 @@ impl ShardEngine {
                 index as u32,
                 Held {
                     reader,
+                    id: entry.id,
+                    size: entry.bytes,
                     classes,
                     docs,
                     tombstones: !entry.tombstones.is_empty(),
@@ -746,9 +826,10 @@ impl ShardEngine {
                 let atoms =
                     held.reader
                         .range(section::VECTORS, atoms_base + 4 * u64::from(at), 4 * u64::from(n))?;
-                let codes = held.reader.range(
-                    section::VECTORS,
-                    codes_base + CODE_BYTES as u64 * u64::from(at),
+                let section_base = held.reader.header().require(section::VECTORS)?.offset;
+                let codes = self.blocks.read_direct(
+                    &held.id,
+                    section_base + codes_base + CODE_BYTES as u64 * u64::from(at),
                     CODE_BYTES as u64 * u64::from(n),
                 )?;
                 for i in 0..n as usize {
@@ -820,12 +901,13 @@ impl ShardEngine {
         let n = stats.atoms as f64;
         let average: [f64; 4] = std::array::from_fn(|f| stats.lengths[f] as f64 / n);
         let docs: Option<BTreeSet<u32>> = query.docs.as_ref().map(|d| d.iter().copied().collect());
-        let mut hits: Vec<Scored> = Vec::new();
+        let mut best = TopK(BinaryHeap::new(), limit);
         for (&segment, held) in &self.segments {
             let atoms = self.manifest().segments[segment as usize].atoms as usize;
             let mut scores: Vec<f64> = Vec::new();
             let mut touched: Vec<u32> = Vec::new();
-            let mut lengths: HashMap<u32, [u32; 4]> = HashMap::new();
+            let mut lengths = FieldLengths::new(held)?;
+
             for (term, weight) in &query.terms {
                 let Some(df) = stats.df.get(term) else {
                     continue;
@@ -859,14 +941,7 @@ impl ShardEngine {
                         if !filter.is_open() && !self.passes(filter, doc)? {
                             return Ok(());
                         }
-                        let dl = match lengths.get(&local) {
-                            Some(l) => l[field],
-                            None => {
-                                let l = held.reader.lengths(local)?;
-                                lengths.insert(local, l);
-                                l[field]
-                            }
-                        };
+                        let dl = lengths.get(&self.blocks, held, local, field)?;
                         let tf = f64::from(tf);
                         let score = w * tf / (tf + base + norm * f64::from(dl));
                         if scores.is_empty() {
@@ -885,17 +960,62 @@ impl ShardEngine {
             }
             for local in touched {
                 if let Some((ord, _)) = self.ord_of(segment, local)? {
-                    hits.push((ord, scores[local as usize]));
+                    best.offer(Best(scores[local as usize], ord));
                 }
             }
         }
-        let order = |a: &Scored, b: &Scored| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
-        if hits.len() > limit {
-            hits.select_nth_unstable_by(limit, order);
-            hits.truncate(limit);
-        }
-        hits.sort_by(order);
+        let mut hits: Vec<Scored> = best.0.into_iter().map(|Best(score, ord)| (ord, score)).collect();
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         Ok(hits)
+    }
+
+    /// The int8 score of the stored vector of `local` (of class index `class`) against
+    /// `query`: the entry is found by binary search over the class's atoms (cached), its
+    /// values and scale read straight from the host.
+    fn rescore(&self, segment: u32, local: u32, class: u32, query: &QueryVector) -> Result<Option<f64>> {
+        let held = self.held(segment)?;
+        let (table, total) = self.vector_table(held)?;
+        let Some(&(_, first, count)) = table.iter().find(|(c, _, _)| *c == class) else {
+            return Ok(None);
+        };
+        let atoms_base = 12 + 12 * table.len() as u64;
+        let (mut lo, mut hi) = (first, first + count);
+        let mut entry = None;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let atom = u32_le(
+                &held
+                    .reader
+                    .range(section::VECTORS, atoms_base + 4 * u64::from(mid), 4)?,
+                0,
+            )?;
+            match atom.cmp(&local) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    entry = Some(u64::from(mid));
+                    break;
+                }
+            }
+        }
+        let Some(i) = entry else {
+            return Ok(None);
+        };
+        let total = u64::from(total);
+        let section_base = held.reader.header().require(section::VECTORS)?.offset;
+        let values_base = atoms_base + 4 * total + CODE_BYTES as u64 * total;
+        let scales_base = values_base + DIMS as u64 * total;
+        let values = self.blocks.read_direct(
+            &held.id,
+            section_base + values_base + DIMS as u64 * i,
+            DIMS as u64,
+        )?;
+        let scale = held.reader.range(section::VECTORS, scales_base + 4 * i, 4)?;
+        let mut stored = [0i8; DIMS];
+        for (slot, byte) in stored.iter_mut().zip(&values) {
+            *slot = *byte as i8;
+        }
+        Ok(Some(query.dot(&stored, f32::from_bits(u32_le(&scale, 0)?))))
     }
 
     fn search(&self, req: &SearchOpRequest) -> Result<SearchOpResponse> {
@@ -920,8 +1040,8 @@ impl ShardEngine {
                     if !vector_access.allows(segment, atom.class) {
                         continue;
                     }
-                    if let Some(stored) = self.held(segment)?.reader.vector(local, atom.class)? {
-                        scored.push((ord, query.dot(&stored.values, stored.scale)));
+                    if let Some(score) = self.rescore(segment, local, atom.class, &query)? {
+                        scored.push((ord, score));
                     }
                 }
                 out.dense.push(scored);
@@ -1050,7 +1170,7 @@ impl ShardEngine {
 
     /// The local atoms of a segment whose lowercased lines hold every trigram of
     /// `needle`, or `None` when the needle is too short to filter by.
-    fn trigram_candidates(&self, held: &Held, needle: &str) -> Result<Option<BTreeSet<u32>>> {
+    fn trigram_candidates(&self, held: &Held, needle: &str) -> Result<Option<RoaringBitmap>> {
         let lowered = needle.to_lowercase();
         // Lower case depends on context for a capital sigma; such a needle is not
         // filtered.
@@ -1068,7 +1188,7 @@ impl ShardEngine {
         let count = u32_le(&held.reader.range(kind, 0, 4)?, 0)?;
         let offsets_base = 4 + 4 * u64::from(count);
         let data_base = offsets_base + 4 * (u64::from(count) + 1);
-        let mut out: Option<BTreeSet<u32>> = None;
+        let mut out: Option<RoaringBitmap> = None;
         for gram in grams {
             let (mut lo, mut hi) = (0u32, count);
             let mut found = None;
@@ -1085,7 +1205,7 @@ impl ShardEngine {
                 }
             }
             let Some(index) = found else {
-                return Ok(Some(BTreeSet::new()));
+                return Ok(Some(RoaringBitmap::new()));
             };
             let bounds = held.reader.range(kind, offsets_base + 4 * u64::from(index), 8)?;
             let (start, end) = (u32_le(&bounds, 0)?, u32_le(&bounds, 4)?);
@@ -1096,7 +1216,7 @@ impl ShardEngine {
                 .reader
                 .range(kind, data_base + u64::from(start), u64::from(end - start))?;
             let mut r = Reader::new(&bytes);
-            let mut atoms = BTreeSet::new();
+            let mut atoms = RoaringBitmap::new();
             let mut atom = 0u32;
             while !r.is_done() {
                 atom = atom
@@ -1106,7 +1226,7 @@ impl ShardEngine {
             }
             out = Some(match out {
                 None => atoms,
-                Some(before) => before.intersection(&atoms).copied().collect(),
+                Some(before) => before & atoms,
             });
         }
         Ok(out)
@@ -1116,7 +1236,7 @@ impl ShardEngine {
         let access = self.access(&req.view)?;
         let filter = Filter::new(req.filters.as_ref());
         let lower = req.ignore_case.then(|| req.needle.to_lowercase());
-        let mut candidates: BTreeMap<u32, Option<BTreeSet<u32>>> = BTreeMap::new();
+        let mut candidates: BTreeMap<u32, Option<RoaringBitmap>> = BTreeMap::new();
         for (&segment, held) in &self.segments {
             candidates.insert(segment, self.trigram_candidates(held, &req.needle)?);
         }
@@ -1139,14 +1259,14 @@ impl ShardEngine {
                 continue;
             }
             let held = self.held(entry.segment)?;
-            let wanted = candidates.get(&entry.segment).cloned().flatten();
+            let wanted = candidates.get(&entry.segment).and_then(Option::as_ref);
             for i in 0..entry.atom_count {
                 let ord = start + i;
                 if ord < from_ord {
                     continue;
                 }
                 let local = entry.first_atom + i;
-                if wanted.as_ref().is_some_and(|w| !w.contains(&local)) {
+                if wanted.is_some_and(|w| !w.contains(local)) {
                     continue;
                 }
                 let atom = self.atom_row(entry.segment, local)?;
