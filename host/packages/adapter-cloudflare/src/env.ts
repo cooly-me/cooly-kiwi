@@ -2,7 +2,7 @@ import type { KiwiQueueMessage } from "./events.js";
 
 /**
  * The bindings a Kiwi Worker declares. One Worker holds the server and every class, so a
- * deployment is one `wrangler deploy` (wrangler.template.jsonc lists them).
+ * deployment is one `wrangler deploy` (wrangler.jsonc at the repository root lists them).
  */
 export interface KiwiEnv {
   /** Segments, manifests, compile cache, archives, dead letters. */

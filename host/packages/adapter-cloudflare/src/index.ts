@@ -24,6 +24,7 @@ import { DurableCorpusCoordinator, DurableShardHost } from "./durable.js";
 import type { KiwiEnv } from "./env.js";
 import { QueueEventBus } from "./events.js";
 import { WorkflowJobRunner } from "./jobs.js";
+import { residentEnv } from "./jurisdiction.js";
 import { WorkerSecrets } from "./secrets.js";
 import { WorkersTelemetry } from "./telemetry.js";
 
@@ -36,6 +37,7 @@ export * from "./durable.js";
 export * from "./env.js";
 export * from "./events.js";
 export * from "./jobs.js";
+export * from "./jurisdiction.js";
 export * from "./scheduler.js";
 export * from "./secrets.js";
 export * from "./sql.js";
@@ -71,9 +73,11 @@ export interface WorkerPorts {
 /**
  * Builds the ports for one invocation. Everything is per invocation (no module state);
  * what must be shared lives in Durable Objects (the AI gate, job records). Flush the
- * telemetry with `ctx.waitUntil(ports.telemetry.flush())`.
+ * telemetry with `ctx.waitUntil(ports.telemetry.flush())`. The deployment's jurisdiction is
+ * applied to the bindings here (`residentEnv`).
  */
-export function createWorkerPorts(env: KiwiEnv, options: WorkerPortsOptions): WorkerPorts {
+export function createWorkerPorts(bindings: KiwiEnv, options: WorkerPortsOptions): WorkerPorts {
+  const env = residentEnv(bindings);
   const clock = new SystemClock();
   const random = new CryptoRandom();
   const blobs = new R2BlobStore(env.KIWI_BLOBS);
