@@ -1,5 +1,5 @@
 import type { ForgeCredentials, ForgeSignal, InstallationToken } from "@kiwi/connect-client";
-import { fromUtf8, sha256Hex, utf8 } from "@kiwi/ports";
+import { fromUtf8, gitBlobId, sha256Hex, utf8 } from "@kiwi/ports";
 
 /**
  * A fake GitHub for tests of builds, PR checks and proposals: an in-memory object store
@@ -77,6 +77,8 @@ export class FakeGitHub {
   readonly checkRuns: FakeCheckRun[] = [];
   /** Requests served, as `METHOD path`. */
   readonly requests: string[] = [];
+  /** Paths whose bytes in a commit's archive are not the blob's (a damaged download). */
+  readonly damagedInArchive = new Set<string>();
   /** A recursive tree listing answers `truncated`, so it is walked subtree by subtree. */
   truncate = false;
   /** The next requests answered 429, with `retry-after` seconds. */
@@ -119,8 +121,9 @@ export class FakeGitHub {
   readonly fetch = async (input: Request | string | URL, init?: RequestInit): Promise<Response> =>
     this.handle(new Request(input, init));
 
+  /** A blob, named by its Git id as GitHub names it. */
   #blob(bytes: Uint8Array): string {
-    const sha = id("blob", base64(bytes));
+    const sha = gitBlobId(bytes);
     this.blobs.set(sha, bytes);
     return sha;
   }
@@ -471,7 +474,11 @@ export class FakeGitHub {
       const top = `${this.owner}-${this.repo}-${(match[1] ?? "").slice(0, 7)}`;
       const entries: [string, Uint8Array][] = [];
       for (const [file, sha] of this.files(commit.tree)) {
-        entries.push([`${top}/${file}`, this.blobs.get(sha) ?? new Uint8Array()]);
+        const bytes = this.blobs.get(sha) ?? new Uint8Array();
+        entries.push([
+          `${top}/${file}`,
+          this.damagedInArchive.has(file) ? utf8(`${fromUtf8(bytes)}\ndamaged\n`) : bytes,
+        ]);
       }
       return new Response(gzip(tar(entries, `${match[1] ?? ""}`)), {
         headers: { "content-type": "application/x-gzip" },

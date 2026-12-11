@@ -53,6 +53,13 @@ export interface CallRecord {
   readonly tokens?: number;
   readonly budget?: number;
   readonly degraded?: boolean;
+  /** For a call that read several corpora: what each returned, withheld and degraded. */
+  readonly corpora?: readonly {
+    readonly namespace: string;
+    readonly sections: readonly string[];
+    readonly blocked: number;
+    readonly degraded?: boolean;
+  }[];
   /** Only with `[telemetry] record_requests`. */
   readonly queries?: readonly string[];
   /** For a `failed` call: the reference the caller was given. */

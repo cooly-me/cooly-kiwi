@@ -1,5 +1,5 @@
 import type { ForgeCredentials, InstallationToken } from "@kiwi/connect-client";
-import { NonRetryableError, type Clock } from "@kiwi/ports";
+import { NonRetryableError, gitBlobId, type Clock } from "@kiwi/ports";
 import { z } from "zod";
 import { extractArchive, type ArchiveFile } from "./archive.js";
 
@@ -345,6 +345,10 @@ export class ForgeClient {
     const bytes = fromBase64(blob.content);
     if (bytes.byteLength > BLOB_MAX * 10) {
       throw new NonRetryableError(`blob ${sha} is larger than a document may be`);
+    }
+    // The bytes are the blob's only when they hash to its id; anything else is retried.
+    if (gitBlobId(bytes) !== sha) {
+      throw new ForgeError(`blob ${sha} came with bytes of another blob`, 502);
     }
     return bytes;
   }

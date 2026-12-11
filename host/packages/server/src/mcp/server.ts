@@ -274,11 +274,16 @@ export function buildMcpServer(context: CallContext): McpServer {
       const rev = typeof variables.rev === "string" ? variables.rev : "";
       let text = "";
       const result = await read("resource", async (call, telemetry) => {
-        const answer = await query.resource(callScope(context, call, telemetry), { id, rev });
-        if (answer === null) {
-          throw new ToolRefusal("not_found", `No visible atom ${id} at ${rev}.`);
+        try {
+          return await query.resource(callScope(context, call, telemetry), { id, rev });
+        } catch (error) {
+          // Whatever the engine says of a missing atom, the caller learns only that it is
+          // not there for them.
+          if (error instanceof ToolRefusal && error.reason === "invalid_request") {
+            throw new ToolRefusal("not_found", `No visible atom ${id} at ${rev}.`);
+          }
+          throw error;
         }
-        return answer;
       });
       text = result.content[0]?.text ?? "";
       if (result.isError === true) {

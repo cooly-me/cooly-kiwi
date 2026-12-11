@@ -1,4 +1,4 @@
-import type { View } from "@kiwi/engine";
+import type { EngineIdentity } from "@kiwi/engine";
 import {
   METRICS,
   errorMessage,
@@ -13,10 +13,12 @@ import {
 import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import type { Caller } from "../identity/caller.js";
 import { readLabels } from "../identity/scopes.js";
-import type { CallScope, ToolAnswer } from "../orchestration.js";
+import { MEMTABLE_SHARD } from "../builds/ingest.js";
+import { recordCorpora } from "../builds/records.js";
+import type { CallScope, ScopeCorpus, ToolAnswer } from "../orchestration.js";
 import type { Runtime } from "../runtime.js";
 import type { ServedSnapshot } from "../snapshots.js";
-import type { CallRecord, CallStatus } from "../telemetry/audit.js";
+import type { CallRecord, CallStatus, EventRecord } from "../telemetry/audit.js";
 
 /** A refusal the caller can act on: answered as a tool error and audited as `refused`. */
 export class ToolRefusal extends Error {
@@ -98,14 +100,44 @@ export function requireSnapshot(context: CallContext): ServedSnapshot {
   return context.snapshot;
 }
 
-/** The caller's view of the served snapshot. */
-export function viewOf(context: CallContext, snapshot: ServedSnapshot): View {
-  return context.runtime.deps.components.engine.view(snapshot.governance, {
+/** The caller as the policy sees them. */
+export function identityOf(context: CallContext): EngineIdentity {
+  return {
     principal: context.caller.principal.id,
     client: context.caller.client,
     channel: context.caller.channel,
     labels: readLabels(context.caller.scopes),
-  });
+  };
+}
+
+/**
+ * Every corpus a call may read: the primary corpus, then each record corpus its governance
+ * declares that has published a snapshot, named by its corpus.
+ */
+async function corporaOf(runtime: Runtime, primary: ServedSnapshot): Promise<ScopeCorpus[]> {
+  const out: ScopeCorpus[] = [
+    {
+      name: primary.corpus,
+      snapshot: primary,
+      namespace: null,
+      memtable: null,
+      retrieval: primary.settings.retrieval,
+    },
+  ];
+  const records = recordCorpora(primary.settings.records, primary.corpus);
+  for (const name of [...records.keys()].sort()) {
+    const served = await runtime.snapshots.current(name);
+    if (served !== null) {
+      out.push({
+        name,
+        snapshot: served,
+        namespace: name,
+        memtable: MEMTABLE_SHARD,
+        retrieval: served.settings.retrieval,
+      });
+    }
+  }
+  return out;
 }
 
 /** The scope an orchestrated call runs in. */
@@ -115,7 +147,28 @@ export function callScope(
   telemetry: CallScope["telemetry"],
 ): CallScope {
   const snapshot = requireSnapshot(context);
-  return { call, snapshot, view: viewOf(context, snapshot), telemetry };
+  const runtime = context.runtime;
+  let resolved = false;
+  return {
+    call,
+    snapshot,
+    identity: identityOf(context),
+    telemetry,
+    ports: {
+      shards: runtime.deps.shards,
+      blobs: runtime.deps.blobs,
+      coordinator: runtime.deps.coordinator,
+    },
+    cursors: runtime.cursors,
+    async corpora(): Promise<readonly ScopeCorpus[]> {
+      // The request resolved the primary snapshot already; a call run again reads it anew.
+      const primary = resolved
+        ? ((await runtime.snapshots.current(snapshot.corpus)) ?? snapshot)
+        : snapshot;
+      resolved = true;
+      return corporaOf(runtime, primary);
+    },
+  };
 }
 
 /**
@@ -208,6 +261,16 @@ export async function runCall(
           tokens: facts.tokens,
           ...(facts.budget === null ? {} : { budget: facts.budget }),
           ...(facts.degraded ? { degraded: true } : {}),
+          ...(facts.corpora === undefined
+            ? {}
+            : {
+                corpora: facts.corpora.map((part) => ({
+                  namespace: part.namespace,
+                  sections: part.sections,
+                  blocked: part.blocked,
+                  ...(part.degraded ? { degraded: true } : {}),
+                })),
+              }),
         }),
     ...(settings?.telemetry.recordRequests === true && outcome?.queries !== undefined
       ? { queries: outcome.queries }
@@ -216,7 +279,27 @@ export async function runCall(
     ...(reason === undefined ? {} : { reason }),
     ...(note === undefined ? {} : { note_mac: await keepNote(runtime, call, note) }),
   };
-  await runtime.audit.append(corpus, [record]);
+  // A degraded answer is a product event too, in the same batch as its call.
+  const degraded: EventRecord[] =
+    facts?.degraded === true
+      ? [
+          {
+            v: 1,
+            kind: "event",
+            ts: record.ts,
+            corpus,
+            type: "kiwi.ai.degraded",
+            data: {
+              call,
+              tool,
+              namespaces: (facts.corpora ?? [])
+                .filter((part) => part.degraded)
+                .map((part) => part.namespace),
+            },
+          },
+        ]
+      : [];
+  await runtime.audit.append(corpus, [record, ...degraded]);
   context.waitUntil(runtime.audit.flush(corpus, settings?.telemetry.archive ?? true));
   return result;
 }

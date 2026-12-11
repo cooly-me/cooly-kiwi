@@ -17,6 +17,7 @@ import {
   type Telemetry,
 } from "@kiwi/ports";
 import type { DeploymentConfig } from "../config.js";
+import { shardLayout } from "../layout.js";
 import { BLOB_LAYOUT } from "../snapshots.js";
 import { AuditLog, type EventRecord } from "../telemetry/audit.js";
 import { ForgeClient, parseRepository } from "./forge.js";
@@ -277,9 +278,6 @@ export class BuildContext {
 
   /** The segments each shard serves: the manifest's order, dealt round-robin. */
   layout(segments: readonly string[]): readonly (readonly string[])[] {
-    const count = Math.max(1, this.deps.shardCount ?? 1);
-    const out: string[][] = Array.from({ length: count }, () => []);
-    segments.forEach((segment, index) => out[index % count]?.push(segment));
-    return out;
+    return shardLayout(segments, this.deps.shardCount ?? 1);
   }
 }
