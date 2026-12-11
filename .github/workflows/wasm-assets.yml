@@ -1,0 +1,52 @@
+name: wasm-assets
+
+# Attaches the engine's wasm modules to a release, named by the fingerprint of the sources
+# they are built from, so a deployment builds without Rust: `pnpm build` (the Deploy to
+# Cloudflare button's build command, and the Node image's) downloads the ones matching its
+# checkout (host/packages/engine-wasm/scripts/fetch.mjs).
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release tag (vX.Y.Z) to attach the modules to"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  attach:
+    name: attach the wasm modules
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95"
+          targets: wasm32-unknown-unknown
+      - name: Read the locked wasm-bindgen version
+        run: >-
+          echo "WASM_BINDGEN_VERSION=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock
+          | sed -n 's/^version = "\(.*\)"$/\1/p')" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ env.WASM_BINDGEN_VERSION }}
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @kiwi/engine-wasm build
+      - run: node host/packages/engine-wasm/scripts/fetch.mjs --stage "$RUNNER_TEMP/assets"
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "$RUNNER_TEMP"/assets/* --clobber
