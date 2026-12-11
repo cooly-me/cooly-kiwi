@@ -38,6 +38,7 @@ export * from "./env.js";
 export * from "./events.js";
 export * from "./jobs.js";
 export * from "./jurisdiction.js";
+export * from "./residency.js";
 export * from "./scheduler.js";
 export * from "./secrets.js";
 export * from "./sql.js";

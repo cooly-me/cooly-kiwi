@@ -6,9 +6,9 @@
 // (a custom domain, a jurisdiction's bucket).
 //
 // `main` is the deployment's module: the handlers and classes of the Cloudflare adapter over
-// the engine's wasm modules, which are committed (host/packages/engine-wasm/wasm), so a build
-// needs Node and pnpm only. KiwiEnv in host/packages/adapter-cloudflare/src/env.ts lists the
-// bindings.
+// the engine's wasm modules. `pnpm build` downloads those a release built from these sources,
+// checked against host/packages/engine-wasm/wasm.lock, so a build needs Node and pnpm only.
+// KiwiEnv in host/packages/adapter-cloudflare/src/env.ts lists the bindings.
 //
 // Variables (`npx @cooly/kiwi connect` sets the forge's):
 //   KIWI_ORIGIN           the deployment's https origin (its custom domain or workers.dev URL)
@@ -20,11 +20,16 @@
 //   KIWI_REPOSITORY       the knowledge repository, owner/name (builds, PR checks, proposals)
 //   KIWI_BRANCH           the branch served (default "main")
 //   KIWI_JURISDICTION     "eu", "us" or "fedramp": every Durable Object runs and stores there,
-//                         and Workers AI is off unless KIWI_WORKERS_AI is "on"; empty for none
+//                         and Workers AI is off unless KIWI_WORKERS_AI is "on". Set it before
+//                         the first deploy, with the same "jurisdiction" on the KIWI_BLOBS
+//                         bucket (created in it beforehand; R2 has eu and fedramp) and on the
+//                         KIWI_JOBS Workflow. Every coordinator records it and refuses to serve
+//                         if it changes later (docs/deploy.md, "Choose where data lives").
 //
 // Secrets (`npx @cooly/kiwi secret set NAME`, or `wrangler secret put NAME`):
 //   KIWI_CONNECT_KEY      the deployment's ES256 private JWK (with "connect"; `kiwi connect`
-//                         generates and sets it)
+//                         generates it, sets it as KIWI_CONNECT_KEY_NEXT, and makes it
+//                         KIWI_CONNECT_KEY once Connect has registered it)
 //   KIWI_GITHUB_APP_KEY, KIWI_GITHUB_CLIENT_SECRET, KIWI_GITHUB_WEBHOOK_SECRET  (with "github-app")
 //   and every secret .kiwi/kiwi.toml names: [signin.oidc] client_secret, [telemetry.otlp]
 //   headers_secret, [telemetry.webhooks.<name>] secret.
@@ -45,7 +50,6 @@
     "KIWI_CONNECT_URL": "https://connect.kiwi.cooly.me",
     "KIWI_REPOSITORY": "acme/knowledge",
     "KIWI_BRANCH": "main",
-    "KIWI_JURISDICTION": "",
   },
   "durable_objects": {
     "bindings": [
@@ -60,6 +64,7 @@
   ],
   // For a jurisdiction, create the bucket in it first and name it here:
   // { "binding": "KIWI_BLOBS", "bucket_name": "kiwi-blobs-eu", "jurisdiction": "eu" }
+  // and give the Workflow below the same "jurisdiction" (set when the Workflow is created).
   "r2_buckets": [{ "binding": "KIWI_BLOBS", "bucket_name": "kiwi-blobs" }],
   "kv_namespaces": [{ "binding": "KIWI_OAUTH_KV" }],
   "queues": {

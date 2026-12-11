@@ -61,7 +61,6 @@ describe("the deployment's Worker configuration (wrangler.jsonc at the repositor
       "KIWI_CONNECT_URL",
       "KIWI_REPOSITORY",
       "KIWI_BRANCH",
-      "KIWI_JURISDICTION",
     ]);
   });
 
@@ -69,7 +68,8 @@ describe("the deployment's Worker configuration (wrangler.jsonc at the repositor
     expect(config.main).toBe("./host/packages/adapter-cloudflare/src/main.ts");
     const vars = config.vars as Record<string, string>;
     expect(vars.KIWI_FORGE).toBe("none");
-    expect(vars.KIWI_JURISDICTION).toBe("");
+    // No jurisdiction on the button's form: it is chosen with the bucket, before the first deploy.
+    expect(vars.KIWI_JURISDICTION).toBeUndefined();
     expect(() => readConfig(vars)).not.toThrow();
     // Every binding names a resource or nothing, so the button provisions it.
     expect(config.kv_namespaces).toEqual([{ binding: "KIWI_OAUTH_KV" }]);
