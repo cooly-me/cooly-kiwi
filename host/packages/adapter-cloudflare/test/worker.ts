@@ -68,6 +68,7 @@ export const buildComponents = (env: KiwiEnv) =>
     fetch: (input, init) => buildState.github.fetch(input, init),
     githubApi: FAKE_GITHUB_API,
     archiveThreshold: 3,
+    rewriteBatch: 1,
     embedder,
     reranker: {
       get model() {

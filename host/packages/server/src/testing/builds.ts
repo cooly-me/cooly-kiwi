@@ -267,8 +267,15 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
       expect(status.segments).toEqual(info.segments.map((s) => BLOB_LAYOUT.segment(s.id)));
       const published = await events(harness, "kiwi.build.published");
       expect(published).toMatchObject([{ commit: sha, manifest: pointer.manifest, compiled: 3 }]);
-      // A build of many documents reads the commit's archive, not each blob.
-      expect(harness.github.requests.filter((r) => r.includes("/tarball/"))).toHaveLength(1);
+      // A build of many documents reads the commit's archive, not each blob, unless another
+      // test of the same storage compiled them already (the compile cache is shared): the
+      // archive test below holds the archive path with documents of its own.
+      expect(
+        harness.github.requests.filter((r) => r.includes("/tarball/")).length,
+      ).toBeLessThanOrEqual(1);
+      expect(
+        harness.github.requests.filter((r) => /\/git\/blobs\/[0-9a-f]{40}$/.test(r)).length,
+      ).toBeLessThanOrEqual(Object.keys(BUILD_GOVERNANCE).length);
       expect(pointer.governance).toMatch(/^[0-9a-f]{64}$/);
       // Building the served commit again does nothing, and leaves the lease free.
       const again = `${harness.corpus}/${sha}/again`;

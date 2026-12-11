@@ -27,7 +27,9 @@ import { compileRecord, compileStamp, servedGovernance, unpackSource } from "./r
  * to (`KIWIOWNERS`, `kiwi.toml`): every memtable record compiled under another governance
  * is compiled again from its source (until then no shard shows it), and the corpus's
  * snapshot is built again from every record's kept source and published, so the server
- * reads the corpus again (it reads none built under another governance). A record with no
+ * reads the corpus again (it reads none built under another governance). The records are
+ * compiled in batches of at most {@link REWRITE_BATCH}, one job step each (its output kept
+ * as a blob), so no step's work grows with the corpus but the assembly. A record with no
  * source left is dropped, and said so. Keyed by the corpus and the governance's stamp, so
  * a change starts one rewrite, which a retry runs again idempotently; ends with
  * `kiwi.reconcile.done`.
@@ -64,6 +66,24 @@ export async function scheduleRewrites(context: BuildContext): Promise<readonly 
   return started;
 }
 
+/** Records one compile step of a rewrite compiles at most. */
+export const REWRITE_BATCH = 2_000;
+
+function batchSize(context: BuildContext): number {
+  return Math.max(1, context.deps.rewriteBatch ?? REWRITE_BATCH);
+}
+
+/** What a rewrite's plan step decided. */
+interface RewritePlan {
+  readonly stamp: string;
+  readonly from: string;
+  readonly base: string;
+  readonly batches: number;
+}
+
+/** A compile step's output: each record's path and the key its compiled form is kept under. */
+type CompiledBatch = [string, string | null][];
+
 interface RebuildState {
   readonly manifest: string;
   readonly governance: string;
@@ -85,7 +105,8 @@ async function runRewrite(
   }
   const name = parsed.data.corpus;
   const { blobs, engine } = context.deps;
-  const stateKey = `${context.scratch(job.id)}state.json`;
+  const scratch = context.scratch(job.id);
+  const stateKey = `${scratch}state.json`;
   const shard = context.deps.shards.shard({ corpus: name, shard: MEMTABLE_SHARD });
 
   // The memtable's records compiled under another governance, compiled again.
@@ -101,7 +122,7 @@ async function runRewrite(
         if (row.deleted || row.stamp === stamp || row.source === null) {
           continue;
         }
-        const body = await compileRecord(
+        const { doc: body } = await compileRecord(
           context,
           governance.files,
           row.path,
@@ -116,15 +137,15 @@ async function runRewrite(
     return String(count);
   });
 
-  // The snapshot built again from the records' kept sources.
-  const rebuilt = await job.step("rebuild", () =>
+  // The snapshot built again from the records' kept sources: planned, compiled batch by
+  // batch (each a step of its own, its output a blob), then assembled and published.
+  const planned = await job.step("plan", () =>
     context.holding(
       name,
       job.id,
       async () => {
         const governance = await servedGovernance(context);
-        const corpus = governance?.records.get(name);
-        if (governance === null || corpus === undefined) {
+        if (governance?.records.get(name) === undefined) {
           throw new NonRetryableError(`${name} is not a record corpus`);
         }
         const stamp = compileStamp(governance.files);
@@ -136,85 +157,131 @@ async function runRewrite(
         if (compileStamp(info.governanceFiles) === stamp) {
           return "current";
         }
-        const docs: Uint8Array[] = [];
-        const refs: { blob: string; key: string }[] = [];
-        let dropped = 0;
-        for (const [path] of info.docs) {
-          const file = `${path}.md`;
-          const source = await blobs.get(BLOB_LAYOUT.recordSource(name, file));
-          let body: Uint8Array | null = null;
-          if (source !== null) {
-            try {
-              body = await compileRecord(
-                context,
-                governance.files,
-                file,
-                await unpackSource(source),
-              );
-            } catch {
-              body = null;
-            }
-          }
-          if (body === null) {
-            dropped += 1;
-            await context.emit("kiwi.ingest.rejected", {
-              corpus: name,
-              principal: null,
-              path: file,
-              reason: "compile",
-              message: "the governance changed and the record has no source to compile again",
-            });
-            continue;
-          }
-          docs.push(body);
-          refs.push({ blob: "rewrite", key: sha256Hex(body) });
-        }
-        const commit = sha256Hex(`${name}\nrewrite\n${stamp}\n${head.commit}`).slice(0, 40);
-        const out = engine.build.assemble(
-          {
-            source: "records",
-            commit,
-            asOf: context.today(),
-            full: true,
-            governance: governance.files,
-            files: [],
-            docs: refs,
-            removed: [],
-            recordPrefixes: corpus.prefixes,
-            embedder: context.embedderSpec(),
-          },
-          null,
-          docs,
-          new Uint8Array(),
-          () => new Uint8Array(),
-        );
-        if (out.manifest === null || out.manifestId === null) {
-          throw new NonRetryableError(`duplicate ids in ${name}: ${out.keyConflicts.join("; ")}`);
-        }
-        const stored = await storeSnapshot(context, {
-          segment: out.segment,
-          segmentId: out.segmentId,
-          manifest: out.manifest,
-          manifestId: out.manifestId,
-        });
-        const state: RebuildState = {
-          manifest: out.manifestId,
-          governance: stored.governance,
-          commit,
+        const paths = info.docs.map(([path]) => `${path}.md`);
+        const plan: RewritePlan = {
+          stamp,
           from: head.commit,
           base: head.manifest,
-          rewritten: docs.length,
-          dropped,
+          batches: Math.ceil(paths.length / batchSize(context)),
         };
-        await writeJson(context, stateKey, state);
-        return "rebuilt";
+        await writeJson(context, `${scratch}paths.json`, paths);
+        await writeJson(context, `${scratch}plan.json`, plan);
+        return String(plan.batches);
       },
-      { release: (outcome) => outcome !== "rebuilt" },
+      { release: (outcome) => outcome === "none" || outcome === "current" },
     ),
   );
   let rewritten = 0;
   let dropped = 0;
-  if (rebuilt === "rebuilt") {
+  let batches = 0;
+  if (planned !== "none" && planned !== "current") {
+    const plan = await readJson<RewritePlan>(context, `${scratch}plan.json`);
+    batches = plan.batches;
+    for (let batch = 0; batch < plan.batches; batch += 1) {
+      await job.step(`compile/${batch}`, async () => {
+        const governance = await servedGovernance(context);
+        if (governance === null || compileStamp(governance.files) !== plan.stamp) {
+          // The governance moved on: the rewrite of the newer stamp takes over.
+          throw new NonRetryableError(`the governance of ${name} changed during its rewrite`);
+        }
+        const all = await readJson<string[]>(context, `${scratch}paths.json`);
+        const size = batchSize(context);
+        const compiled: CompiledBatch = [];
+        for (const file of all.slice(batch * size, (batch + 1) * size)) {
+          const source = await blobs.get(BLOB_LAYOUT.recordSource(name, file));
+          let key: string | null = null;
+          if (source !== null) {
+            try {
+              key = (
+                await compileRecord(context, governance.files, file, await unpackSource(source))
+              ).key;
+            } catch {
+              key = null;
+            }
+          }
+          compiled.push([file, key]);
+        }
+        await writeJson(context, `${scratch}batch-${batch}.json`, compiled);
+        return stepJson({ batch, records: compiled.length });
+      });
+    }
+    await job.step("assemble", () =>
+      context.holding(
+        name,
+        job.id,
+        async () => {
+          const governance = await servedGovernance(context);
+          const corpus = governance?.records.get(name);
+          if (governance === null || corpus === undefined) {
+            throw new NonRetryableError(`${name} is not a record corpus`);
+          }
+          const docs: Uint8Array[] = [];
+          const refs: { blob: string; key: string }[] = [];
+          let lost = 0;
+          for (let batch = 0; batch < plan.batches; batch += 1) {
+            for (const [file, key] of await readJson<CompiledBatch>(
+              context,
+              `${scratch}batch-${batch}.json`,
+            )) {
+              const body = key === null ? null : await blobs.get(key);
+              if (body === null) {
+                lost += 1;
+                await context.emit("kiwi.ingest.rejected", {
+                  corpus: name,
+                  principal: null,
+                  path: file,
+                  reason: "compile",
+                  message: "the governance changed and the record has no source to compile again",
+                });
+                continue;
+              }
+              docs.push(body);
+              refs.push({ blob: "rewrite", key: sha256Hex(body) });
+            }
+          }
+          const commit = sha256Hex(`${name}\nrewrite\n${plan.stamp}\n${plan.from}`).slice(0, 40);
+          const out = engine.build.assemble(
+            {
+              source: "records",
+              commit,
+              asOf: context.today(),
+              full: true,
+              governance: governance.files,
+              files: [],
+              docs: refs,
+              removed: [],
+              recordPrefixes: corpus.prefixes,
+              embedder: context.embedderSpec(),
+            },
+            null,
+            docs,
+            new Uint8Array(),
+            () => new Uint8Array(),
+          );
+          if (out.manifest === null || out.manifestId === null) {
+            throw new NonRetryableError(`duplicate ids in ${name}: ${out.keyConflicts.join("; ")}`);
+          }
+          const stored = await storeSnapshot(context, {
+            segment: out.segment,
+            segmentId: out.segmentId,
+            manifest: out.manifest,
+            manifestId: out.manifestId,
+          });
+          const state: RebuildState = {
+            manifest: out.manifestId,
+            governance: stored.governance,
+            commit,
+            from: plan.from,
+            base: plan.base,
+            rewritten: docs.length,
+            dropped: lost,
+          };
+          await writeJson(context, stateKey, state);
+          return "assembled";
+        },
+        { release: false },
+      ),
+    );
     const state = await readJson<RebuildState>(context, stateKey);
     rewritten = state.rewritten;
     dropped = state.dropped;
@@ -265,11 +332,13 @@ async function runRewrite(
       restamped: Number(restamped),
       rewritten,
       dropped,
+      batches,
     });
-    await blobs.delete([stateKey]);
+    const page = await blobs.list(scratch);
+    await blobs.delete(page.keys.map((entry) => entry.key));
     return "done";
   });
-  return rebuilt === "rebuilt" ? `rewrote ${name}` : `restamped ${restamped}`;
+  return batches > 0 ? `rewrote ${name}` : `restamped ${restamped}`;
 }
 
 export function rewriteJob(context: BuildContext): JobDefinition {

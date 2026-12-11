@@ -41,6 +41,7 @@ describeQueries("Node", async (): Promise<QueryHarness> => {
     embedder,
     reranker,
     archiveThreshold: 3,
+    rewriteBatch: 1,
   });
   const node = await KiwiNode.create({
     env: {

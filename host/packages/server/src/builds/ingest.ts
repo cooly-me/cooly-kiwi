@@ -678,12 +678,14 @@ async function runFlush(context: BuildContext, input: JsonValue, job: JobContext
           let body: Uint8Array | null = null;
           if (row.source !== null) {
             try {
-              body = await compileRecord(
-                context,
-                governance.files,
-                row.path,
-                await unpackSource(row.source),
-              );
+              body = (
+                await compileRecord(
+                  context,
+                  governance.files,
+                  row.path,
+                  await unpackSource(row.source),
+                )
+              ).doc;
             } catch {
               body = null;
             }

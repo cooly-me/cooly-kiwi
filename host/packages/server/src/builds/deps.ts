@@ -66,6 +66,8 @@ export interface BuildDeps {
   readonly sleep?: (ms: number) => Promise<void>;
   /** Documents a build compiles before it reads the commit's archive instead of each blob. */
   readonly archiveThreshold?: number;
+  /** Records one step of a record corpus's rewrite compiles (tests make it small). */
+  readonly rewriteBatch?: number;
 }
 
 /** How long a writer holds the corpus lease between steps. */

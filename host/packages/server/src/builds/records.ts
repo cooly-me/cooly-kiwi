@@ -64,15 +64,15 @@ async function pipe(
 }
 
 /**
- * Compiles a record's text under `files`, through the shared compile cache; fails when the
- * text is not a document.
+ * Compiles a record's text under `files`, through the shared compile cache (answering the
+ * key it is kept under); fails when the text is not a document.
  */
 export async function compileRecord(
   context: BuildContext,
   files: Readonly<Record<string, string>>,
   path: string,
   bytes: Uint8Array,
-): Promise<Uint8Array> {
+): Promise<{ readonly doc: Uint8Array; readonly key: string }> {
   const { engine, blobs } = context.deps;
   const plan = engine.build.plan(null, { tree: [[path, sha256Hex(bytes)]], governance: files });
   const entry = plan.compile[0];
@@ -82,11 +82,11 @@ export async function compileRecord(
   const key = BLOB_LAYOUT.compiled(entry.key);
   const cached = await blobs.get(key);
   if (cached !== null) {
-    return cached;
+    return { doc: cached, key };
   }
   const doc = engine.build.compile(path, bytes, entry.defaults, files[".kiwi/kiwi.toml"] ?? null);
   await blobs.put(key, doc, { ifAbsent: true });
-  return doc;
+  return { doc, key };
 }
 
 /** Reads `[records]`; a table that does not validate declares no record corpus. */

@@ -57,6 +57,8 @@ export interface WorkerComposition {
   readonly reranker?: Reranker | null;
   /** Documents a build compiles before it reads the commit's archive (tests make it small). */
   readonly archiveThreshold?: number;
+  /** Records one step of a record corpus's rewrite compiles (tests make it small). */
+  readonly rewriteBatch?: number;
   /** Variables beside the bindings (tests name another corpus or repository). */
   readonly vars?: Readonly<Record<string, string>>;
 }
@@ -119,6 +121,7 @@ export function wasmWorkerComponents(
       ...(composition.archiveThreshold === undefined
         ? {}
         : { archiveThreshold: composition.archiveThreshold }),
+      ...(composition.rewriteBatch === undefined ? {} : { rewriteBatch: composition.rewriteBatch }),
     };
   });
   runner.bind(

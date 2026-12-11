@@ -372,7 +372,10 @@ export function describeQueries(name: string, make: () => Promise<QueryHarness>)
       expect((await push(harness, first)).state).toBe("succeeded");
       const flushedOne = await ingest(harness, {
         op: "write",
-        records: [{ path: "tickets/1.md", version: 1, content: "# One\n\nThe printer jams.\n" }],
+        records: [
+          { path: "tickets/1.md", version: 1, content: "# One\n\nThe printer jams.\n" },
+          { path: "tickets/3.md", version: 1, content: "# Three\n\nThe kettle hums.\n" },
+        ],
       });
       await flushed(harness, flushedOne);
       // A second record stays in the memtable: its flush is not waited for.
@@ -388,7 +391,7 @@ export function describeQueries(name: string, make: () => Promise<QueryHarness>)
       const alice = await token(harness, "alice");
       const words = { queries: ["printer jams", "toaster smokes"] };
       expect(ticketIds(await call(harness, bob, "kiwi_search", words))).toEqual(
-        [`${records}:tickets/1`, `${records}:tickets/2`].sort(),
+        expect.arrayContaining([`${records}:tickets/1`, `${records}:tickets/2`]),
       );
       // Tickets become restricted; no record is written again.
       const second = harness.github.commit("main", { ...governance("restricted"), ...docs });
@@ -414,11 +417,20 @@ export function describeQueries(name: string, make: () => Promise<QueryHarness>)
       const done = (await audit(harness)).filter(
         (record) => record.kind === "event" && record.type === "kiwi.reconcile.done",
       );
-      expect(done.map((record) => (record.data as { corpus?: string }).corpus)).toContain(records);
+      const rewrite = done
+        .map((record) => record.data as { corpus?: string; batches?: number; rewritten?: number })
+        .find((data) => data.corpus === records);
+      // The harness compiles one record a step: every flushed record took a step of its own
+      // (the second record's own flush may have run before the change).
+      expect(rewrite?.batches).toBeGreaterThanOrEqual(2);
+      expect(rewrite?.rewritten).toBe(rewrite?.batches);
       // Restricted now: finance reads them, staff alone does not.
       expect(ticketIds(await call(harness, alice, "kiwi_search", words))).toEqual(
-        [`${records}:tickets/1`, `${records}:tickets/2`].sort(),
+        expect.arrayContaining([`${records}:tickets/1`, `${records}:tickets/2`]),
       );
+      expect(
+        ticketIds(await call(harness, alice, "kiwi_search", { queries: ["kettle hums"] })),
+      ).toEqual([`${records}:tickets/3`]);
       expect((await call(harness, bob, "kiwi_search", words)).text).not.toContain("tickets/");
       const status = await harness.shards
         .shard({ corpus: records, shard: MEMTABLE_SHARD })

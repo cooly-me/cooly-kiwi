@@ -34,6 +34,8 @@ export interface NodeComposition {
   readonly reranker?: Reranker | null;
   /** Documents a build compiles before it reads the commit's archive (tests make it small). */
   readonly archiveThreshold?: number;
+  /** Records one step of a record corpus's rewrite compiles (tests make it small). */
+  readonly rewriteBatch?: number;
 }
 
 export function wasmNodeComponents(
@@ -89,6 +91,9 @@ export function wasmNodeComponents(
         ...(composition.archiveThreshold === undefined
           ? {}
           : { archiveThreshold: composition.archiveThreshold }),
+        ...(composition.rewriteBatch === undefined
+          ? {}
+          : { rewriteBatch: composition.rewriteBatch }),
       };
     },
   };
