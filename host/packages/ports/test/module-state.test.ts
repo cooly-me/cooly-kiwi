@@ -21,6 +21,13 @@ describe("module-scope state rule", () => {
       "export const seen: string[] = [];\n",
       "export const config = { retries: 3 };\n",
       "export const list = [1, 2] as const;\n",
+      "const makeCache = (): Map<string, number> => new Map();\nexport const cache = makeCache();\n",
+      "export const registry = (() => new Set<string>())();\n",
+      "export const bag = Object.create(null);\n",
+      "export class Counter {\n  static count = 0;\n}\n",
+      "export class Cache {\n  static readonly entries = new Map<string, number>();\n}\n",
+      "export class Boot {\n  static {\n    Boot.name.toString();\n  }\n}\n",
+      "export default { fetch: (): number => 1 };\n",
     ]) {
       expect(await lint(code), code).not.toEqual([]);
     }
@@ -32,7 +39,8 @@ describe("module-scope state rule", () => {
       "export const TABLE = Object.freeze([1, 2, 3]);",
       "export const NAME = `kiwi-${LIMIT}`;",
       "export function make(): Map<string, number> {\n  const local = new Map<string, number>();\n  return local;\n}",
-      "export class Holder {\n  readonly items: number[] = [];\n}",
+      "export class Holder {\n  readonly items: number[] = [];\n  static readonly LIMIT = 3;\n}",
+      "export const FROZEN = Object.freeze({ a: 1 });",
       "",
     ].join("\n");
     expect(await lint(code)).toEqual([]);

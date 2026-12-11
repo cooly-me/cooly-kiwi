@@ -141,6 +141,11 @@ export function describeBlobStore(name: string, make: () => Promise<BlobStore> |
       await expect(store.get(`${prefix}k`, { offset: -1, length: 1 })).rejects.toSatisfy((e) =>
         isPortError(e, "invalid_argument"),
       );
+      for (const prefixOutside of ["..", "../", `${prefix}../`, `${prefix}..`, "/", "./x"]) {
+        await expect(store.list(prefixOutside)).rejects.toSatisfy((e) =>
+          isPortError(e, "invalid_argument"),
+        );
+      }
       await expect(store.list(prefix, { limit: 0 })).rejects.toSatisfy((e) =>
         isPortError(e, "invalid_argument"),
       );

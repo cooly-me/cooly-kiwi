@@ -17,7 +17,8 @@ export type MakeScheduler = (
 ) => Promise<SchedulerHarness> | SchedulerHarness;
 
 const MINUTE = 60_000;
-const START = Date.UTC(2026, 4, 1, 23, 50);
+/** 2026-05-01T23:50:00Z */
+const START = 1777679400000;
 
 class Counting implements ScheduledTask {
   readonly ticks: Tick[] = [];

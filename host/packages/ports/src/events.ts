@@ -65,6 +65,12 @@ export const DEFAULT_DELIVERY: DeliveryPolicy = Object.freeze({
   batchSize: 50,
 });
 
+/**
+ * Most bytes of an event's data, as UTF-8 JSON. It leaves room for the envelope within the
+ * smallest transport's message limit (Cloudflare Queues: 128 KB per message).
+ */
+export const EVENT_DATA_MAX = 64 * 1024;
+
 const TOPIC = /^[a-z][a-z0-9_.-]{0,127}$/;
 const DESTINATION = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -80,7 +86,10 @@ export function assertEvents(events: readonly PublishedEvent[]): void {
       event.time === undefined || Number.isSafeInteger(event.time),
       "an event time is an integer",
     );
-    check(JSON.stringify(event.data).length <= 64 * 1024, "event data is at most 64 KiB of JSON");
+    check(
+      utf8(JSON.stringify(event.data)).byteLength <= EVENT_DATA_MAX,
+      "event data is at most 64 KiB of JSON (UTF-8)",
+    );
   }
 }
 

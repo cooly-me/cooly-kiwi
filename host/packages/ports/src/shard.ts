@@ -120,9 +120,12 @@ export interface ShardClient {
   hydrate(segments: readonly string[]): Promise<HydrateReport>;
   /**
    * Makes `manifest` and its segments the ones queries run on, and drops every other
-   * segment's blocks. Every segment must be hydrated (`not_found` otherwise).
+   * segment's blocks. Every segment must be hydrated (`not_found` otherwise). `generation`
+   * is the coordinator pointer's generation that published the manifest: an activation
+   * older than the active one fails with `superseded` and changes nothing, so a late caller
+   * can never move a shard back; the same generation again is a no-op.
    */
-  activate(manifest: string, segments: readonly string[]): Promise<ShardStatus>;
+  activate(manifest: string, generation: number, segments: readonly string[]): Promise<ShardStatus>;
   status(): Promise<ShardStatus>;
   /**
    * Runs an engine operation against the active manifest. Fails with `stale_manifest` when
@@ -137,14 +140,22 @@ export interface ShardClient {
   ingest(writes: readonly MemtableWrite[]): Promise<IngestReport>;
   /** Memtable rows after `after` (by path), for a flush into a segment. */
   memtable(after: string | null, limit: number): Promise<readonly MemtableRow[]>;
-  /** Drops rows a published segment now holds, when their version did not move since. */
-  markFlushed(rows: readonly FlushedRow[]): Promise<number>;
+  /**
+   * Drops rows the segment of the manifest at `generation` holds, when their version did not
+   * move since. That manifest must be active or older than the active one (`superseded`
+   * otherwise), so a flush whose manifest was never published cannot lose records.
+   */
+  markFlushed(generation: number, rows: readonly FlushedRow[]): Promise<number>;
   /** Appends a hash-chained batch of audit records and returns its receipt. */
   appendAudit(records: readonly Uint8Array[]): Promise<AuditReceipt>;
   /** Batches with `seq > afterSeq`, oldest first, at most `limit` (1 to 100). */
   auditBatches(afterSeq: number, limit: number): Promise<readonly AuditBatch[]>;
-  /** Forgets delivered batches up to `throughSeq`, keeping the chain head. */
-  trimAudit(throughSeq: number): Promise<number>;
+  /**
+   * Forgets batches up to and including `anchored`, the receipt the corpus coordinator
+   * anchored (its `seq` and `chain` must match this shard's batch: `invalid_argument`
+   * otherwise). Unanchored batches are never trimmed; the chain head is kept.
+   */
+  trimAudit(anchored: AuditReceipt): Promise<number>;
 }
 
 export interface HydrateReport {
@@ -157,6 +168,8 @@ export interface HydrateReport {
 
 export interface ShardStatus {
   readonly manifest: string | null;
+  /** The pointer generation of the active manifest (0 before the first activation). */
+  readonly generation: number;
   readonly segments: readonly string[];
   readonly hydrated: readonly string[];
   readonly memtableRows: number;
@@ -198,15 +211,18 @@ export interface FlushedRow {
 
 export interface ShardOps {
   hydrate: { args: { segments: readonly string[] }; result: HydrateReport };
-  activate: { args: { manifest: string; segments: readonly string[] }; result: ShardStatus };
+  activate: {
+    args: { manifest: string; generation: number; segments: readonly string[] };
+    result: ShardStatus;
+  };
   status: { args: Record<never, never>; result: ShardStatus };
   query: { args: { manifest: string; query: string; request: Uint8Array }; result: Uint8Array };
   ingest: { args: { writes: readonly MemtableWrite[] }; result: IngestReport };
   memtable: { args: { after: string | null; limit: number }; result: readonly MemtableRow[] };
-  markFlushed: { args: { rows: readonly FlushedRow[] }; result: number };
+  markFlushed: { args: { generation: number; rows: readonly FlushedRow[] }; result: number };
   appendAudit: { args: { records: readonly Uint8Array[] }; result: AuditReceipt };
   auditBatches: { args: { afterSeq: number; limit: number }; result: readonly AuditBatch[] };
-  trimAudit: { args: { throughSeq: number }; result: number };
+  trimAudit: { args: { anchored: AuditReceipt }; result: number };
 }
 
 export type ShardOp = keyof ShardOps;
@@ -234,8 +250,12 @@ export class RpcShardClient implements ShardClient {
   hydrate(segments: readonly string[]): Promise<HydrateReport> {
     return this.#call("hydrate", { segments });
   }
-  activate(manifest: string, segments: readonly string[]): Promise<ShardStatus> {
-    return this.#call("activate", { manifest, segments });
+  activate(
+    manifest: string,
+    generation: number,
+    segments: readonly string[],
+  ): Promise<ShardStatus> {
+    return this.#call("activate", { manifest, generation, segments });
   }
   status(): Promise<ShardStatus> {
     return this.#call("status", {});
@@ -249,8 +269,8 @@ export class RpcShardClient implements ShardClient {
   memtable(after: string | null, limit: number): Promise<readonly MemtableRow[]> {
     return this.#call("memtable", { after, limit });
   }
-  markFlushed(rows: readonly FlushedRow[]): Promise<number> {
-    return this.#call("markFlushed", { rows });
+  markFlushed(generation: number, rows: readonly FlushedRow[]): Promise<number> {
+    return this.#call("markFlushed", { generation, rows });
   }
   appendAudit(records: readonly Uint8Array[]): Promise<AuditReceipt> {
     return this.#call("appendAudit", { records });
@@ -258,8 +278,8 @@ export class RpcShardClient implements ShardClient {
   auditBatches(afterSeq: number, limit: number): Promise<readonly AuditBatch[]> {
     return this.#call("auditBatches", { afterSeq, limit });
   }
-  trimAudit(throughSeq: number): Promise<number> {
-    return this.#call("trimAudit", { throughSeq });
+  trimAudit(anchored: AuditReceipt): Promise<number> {
+    return this.#call("trimAudit", { anchored });
   }
 }
 
@@ -297,7 +317,7 @@ const SHARD_SCHEMA: readonly Migration[] = Object.freeze([
       "CREATE TABLE shard_identity (id INTEGER PRIMARY KEY CHECK (id = 1), corpus TEXT NOT NULL, shard INTEGER NOT NULL)",
       "CREATE TABLE segments (key TEXT PRIMARY KEY, size INTEGER NOT NULL, complete INTEGER NOT NULL)",
       "CREATE TABLE blocks (segment TEXT NOT NULL, idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (segment, idx)) WITHOUT ROWID",
-      "CREATE TABLE active (id INTEGER PRIMARY KEY CHECK (id = 1), manifest TEXT NOT NULL, segments TEXT NOT NULL)",
+      "CREATE TABLE active (id INTEGER PRIMARY KEY CHECK (id = 1), manifest TEXT NOT NULL, generation INTEGER NOT NULL, segments TEXT NOT NULL)",
       "CREATE TABLE memtable (path TEXT PRIMARY KEY, version INTEGER NOT NULL, deleted INTEGER NOT NULL, body BLOB, vector BLOB) WITHOUT ROWID",
       "CREATE TABLE record_versions (path TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID",
       "CREATE TABLE audit_head (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL, chain TEXT NOT NULL)",
@@ -331,7 +351,7 @@ export class ShardCore {
         case "hydrate":
           return this.hydrate(request.segments);
         case "activate":
-          return this.activate(request.manifest, request.segments);
+          return this.activate(request.manifest, request.generation, request.segments);
         case "status":
           return this.status();
         case "query":
@@ -341,13 +361,13 @@ export class ShardCore {
         case "memtable":
           return this.memtable(request.after, request.limit);
         case "markFlushed":
-          return this.markFlushed(request.rows);
+          return this.markFlushed(request.generation, request.rows);
         case "appendAudit":
           return this.appendAudit(request.records);
         case "auditBatches":
           return this.auditBatches(request.afterSeq, request.limit);
         case "trimAudit":
-          return this.trimAudit(request.throughSeq);
+          return this.trimAudit(request.anchored);
         default:
           throw new PortError("invalid_argument", "unknown shard operation");
       }
@@ -445,13 +465,30 @@ export class ShardCore {
     return head.size;
   }
 
-  activate(manifest: string, segments: readonly string[]): ShardStatus {
+  activate(manifest: string, generation: number, segments: readonly string[]): ShardStatus {
     assertBlobKey(manifest);
+    checkGeneration(generation);
     for (const key of segments) {
       assertBlobKey(key);
     }
     check(new Set(segments).size === segments.length, "segments repeat");
-    this.#sql.transaction(() => {
+    const changed = this.#sql.transaction(() => {
+      const active = this.#active();
+      if (active !== null && generation < active.generation) {
+        throw new PortError(
+          "superseded",
+          `generation ${generation} is older than the active ${active.generation}`,
+        );
+      }
+      if (active !== null && generation === active.generation) {
+        if (active.manifest !== manifest) {
+          throw new PortError(
+            "superseded",
+            `generation ${generation} is already ${active.manifest}`,
+          );
+        }
+        return false;
+      }
       for (const key of segments) {
         const row = this.#sql.exec("SELECT complete FROM segments WHERE key = ?", key)[0];
         if (row?.complete !== 1) {
@@ -459,9 +496,11 @@ export class ShardCore {
         }
       }
       this.#sql.exec(
-        "INSERT INTO active (id, manifest, segments) VALUES (1, ?, ?) " +
-          "ON CONFLICT (id) DO UPDATE SET manifest = excluded.manifest, segments = excluded.segments",
+        "INSERT INTO active (id, manifest, generation, segments) VALUES (1, ?, ?, ?) " +
+          "ON CONFLICT (id) DO UPDATE SET manifest = excluded.manifest, " +
+          "generation = excluded.generation, segments = excluded.segments",
         manifest,
+        generation,
         JSON.stringify(segments),
       );
       // Segments still being hydrated (complete = 0) belong to a manifest on its way in.
@@ -473,8 +512,11 @@ export class ShardCore {
           this.#sql.exec("DELETE FROM segments WHERE key = ?", key);
         }
       }
+      return true;
     });
-    this.close();
+    if (changed) {
+      this.close();
+    }
     return this.status();
   }
 
@@ -483,6 +525,7 @@ export class ShardCore {
     const head = this.#auditHead();
     return {
       manifest: active?.manifest ?? null,
+      generation: active?.generation ?? 0,
       segments: active?.segments ?? [],
       hydrated: this.#sql
         .exec("SELECT key FROM segments WHERE complete = 1 ORDER BY key")
@@ -587,9 +630,17 @@ export class ShardCore {
       .map(memtableRow);
   }
 
-  markFlushed(rows: readonly FlushedRow[]): number {
+  markFlushed(generation: number, rows: readonly FlushedRow[]): number {
+    checkGeneration(generation);
     let removed = 0;
     this.#sql.transaction(() => {
+      const active = this.#active()?.generation ?? 0;
+      if (generation > active) {
+        throw new PortError(
+          "superseded",
+          `generation ${generation} is not active yet (the shard serves ${active})`,
+        );
+      }
       for (const row of rows) {
         removed += this.#sql.exec(
           "DELETE FROM memtable WHERE path = ? AND version = ? RETURNING path",
@@ -658,21 +709,32 @@ export class ShardCore {
       });
   }
 
-  trimAudit(throughSeq: number): number {
+  trimAudit(anchored: AuditReceipt): number {
     return this.#sql.transaction(() => {
-      this.#sql.exec("DELETE FROM audit_records WHERE seq <= ?", throughSeq);
-      return this.#sql.exec("DELETE FROM audit_batches WHERE seq <= ? RETURNING seq", throughSeq)
+      const batch = this.#sql.exec(
+        "SELECT chain FROM audit_batches WHERE seq = ?",
+        anchored.seq,
+      )[0];
+      if (batch === undefined || batch.chain !== anchored.chain) {
+        throw new PortError(
+          "invalid_argument",
+          `batch ${anchored.seq} is not on this shard with chain ${anchored.chain}`,
+        );
+      }
+      this.#sql.exec("DELETE FROM audit_records WHERE seq <= ?", anchored.seq);
+      return this.#sql.exec("DELETE FROM audit_batches WHERE seq <= ? RETURNING seq", anchored.seq)
         .length;
     });
   }
 
-  #active(): { manifest: string; segments: string[] } | null {
-    const row = this.#sql.exec("SELECT manifest, segments FROM active")[0];
+  #active(): { manifest: string; generation: number; segments: string[] } | null {
+    const row = this.#sql.exec("SELECT manifest, generation, segments FROM active")[0];
     if (row === undefined) {
       return null;
     }
     return {
       manifest: asString(row.manifest),
+      generation: asNumber(row.generation),
       segments: JSON.parse(asString(row.segments)) as string[],
     };
   }
@@ -688,6 +750,10 @@ export class ShardCore {
     const row = this.#sql.exec("SELECT corpus, shard FROM shard_identity")[0];
     return { corpus: asString(row?.corpus), shard: asNumber(row?.shard) };
   }
+}
+
+function checkGeneration(generation: number): void {
+  check(Number.isSafeInteger(generation) && generation >= 1, "a generation is a positive integer");
 }
 
 function memtableRow(row: SqlRow): MemtableRow {
@@ -751,9 +817,16 @@ class SqlBlockSource implements BlockSource {
       first,
       last,
     );
-    for (const row of rows) {
+    if (rows.length !== last - first + 1) {
+      throw new PortError("integrity", `segment ${segment} is missing blocks ${first} to ${last}`);
+    }
+    for (const [position, row] of rows.entries()) {
       const index = asNumber(row.idx);
       const data = asBytes(row.data);
+      const expected = Math.min(BLOCK_SIZE, size - index * BLOCK_SIZE);
+      if (index !== first + position || data.byteLength !== expected) {
+        throw new PortError("integrity", `block ${index} of segment ${segment} is damaged`);
+      }
       const blockStart = index * BLOCK_SIZE;
       const from = Math.max(offset, blockStart);
       const to = Math.min(offset + length, blockStart + data.byteLength);

@@ -88,62 +88,107 @@ export interface LaneGateOptions {
   readonly backfillCooldownMs?: number;
   /** Backfill calls in flight at once. */
   readonly backfillConcurrency?: number;
+  /** How long a backfill slot is held when its caller never releases it (a crash). */
+  readonly slotLeaseMs?: number;
+}
+
+/** An admitted call holds its lane until it releases; a refused one says why. */
+export type Admission =
+  | { readonly admitted: true; release(): Promise<void> }
+  | { readonly admitted: false; readonly degraded: Degraded };
+
+/**
+ * Admission to the AI lanes. Hosts share one admission per account where the provider's
+ * quota is per account: a process-wide {@link LaneGate} on Node, a Durable Object on
+ * Cloudflare.
+ */
+export interface LaneAdmission {
+  admit(lane: AiLane): Promise<Admission>;
+  /** Reports a quota or rate signal a call met. */
+  signal(reason: DegradedReason, retryAfterMs: number | null): Promise<void>;
 }
 
 /**
- * Admission per lane. A quota or rate signal pauses the backfill lane for the cooldown (or
- * twice the provider's retry-after, whichever is longer); it pauses the query lane only for
- * the provider's retry-after. A backfill call never runs while another `backfillConcurrency`
- * are in flight.
+ * The lane rules, as synchronous state an actor can host. A quota or rate signal pauses the
+ * backfill lane for the cooldown (or twice the provider's retry-after, whichever is longer);
+ * it pauses the query lane only for the provider's retry-after. At most
+ * `backfillConcurrency` backfill calls hold a slot at once; a slot not released within
+ * `slotLeaseMs` is freed.
  */
-export class LaneGate {
-  readonly #clock: Clock;
+export class LaneGateState {
   readonly #cooldownMs: number;
   readonly #concurrency: number;
-  #queryPausedUntil = 0;
-  #backfillPausedUntil = 0;
-  #backfillInFlight = 0;
+  readonly #slotLeaseMs: number;
+  readonly #slots = new Map<string, number>();
+  #nextSlot = 0;
+  queryPausedUntil = 0;
+  backfillPausedUntil = 0;
 
-  constructor(clock: Clock, options: LaneGateOptions = {}) {
-    this.#clock = clock;
+  constructor(options: LaneGateOptions = {}) {
     this.#cooldownMs = options.backfillCooldownMs ?? 60_000;
     this.#concurrency = options.backfillConcurrency ?? 2;
+    this.#slotLeaseMs = options.slotLeaseMs ?? 5 * 60_000;
   }
 
-  /** Admits a call, or answers why not. Pair an admission with {@link release}. */
-  admit(lane: AiLane): Degraded | null {
-    const now = this.#clock.now();
+  /** A slot id for an admitted call, or why it is refused. */
+  admit(lane: AiLane, now: number): { slot: string } | Degraded {
     if (lane === "query") {
-      return now < this.#queryPausedUntil
-        ? degraded("rate_limited", this.#queryPausedUntil - now)
-        : null;
+      return now < this.queryPausedUntil
+        ? degraded("rate_limited", this.queryPausedUntil - now)
+        : { slot: "query" };
     }
-    if (now < this.#backfillPausedUntil) {
-      return degraded("rate_limited", this.#backfillPausedUntil - now);
+    if (now < this.backfillPausedUntil) {
+      return degraded("rate_limited", this.backfillPausedUntil - now);
     }
-    if (this.#backfillInFlight >= this.#concurrency) {
+    for (const [slot, expires] of this.#slots) {
+      if (expires <= now) {
+        this.#slots.delete(slot);
+      }
+    }
+    if (this.#slots.size >= this.#concurrency) {
       return degraded("rate_limited", null);
     }
-    this.#backfillInFlight += 1;
-    return null;
+    const slot = `backfill-${++this.#nextSlot}`;
+    this.#slots.set(slot, now + this.#slotLeaseMs);
+    return { slot };
   }
 
-  release(lane: AiLane): void {
-    if (lane === "backfill") {
-      this.#backfillInFlight = Math.max(0, this.#backfillInFlight - 1);
-    }
+  release(slot: string): void {
+    this.#slots.delete(slot);
   }
 
-  signal(reason: DegradedReason, retryAfterMs: number | null): void {
+  signal(reason: DegradedReason, retryAfterMs: number | null, now: number): void {
     if (reason === "unavailable") {
       return;
     }
-    const now = this.#clock.now();
     const backfillPause = Math.max(this.#cooldownMs, 2 * (retryAfterMs ?? 0));
-    this.#backfillPausedUntil = Math.max(this.#backfillPausedUntil, now + backfillPause);
+    this.backfillPausedUntil = Math.max(this.backfillPausedUntil, now + backfillPause);
     if (retryAfterMs !== null) {
-      this.#queryPausedUntil = Math.max(this.#queryPausedUntil, now + retryAfterMs);
+      this.queryPausedUntil = Math.max(this.queryPausedUntil, now + retryAfterMs);
     }
+  }
+}
+
+/** The lane rules in this process ({@link LaneGateState} on a clock). */
+export class LaneGate implements LaneAdmission {
+  readonly #clock: Clock;
+  readonly #state: LaneGateState;
+
+  constructor(clock: Clock, options: LaneGateOptions = {}) {
+    this.#clock = clock;
+    this.#state = new LaneGateState(options);
+  }
+
+  async admit(lane: AiLane): Promise<Admission> {
+    const result = this.#state.admit(lane, this.#clock.now());
+    if ("status" in result) {
+      return { admitted: false, degraded: result };
+    }
+    return { admitted: true, release: async () => this.#state.release(result.slot) };
+  }
+
+  async signal(reason: DegradedReason, retryAfterMs: number | null): Promise<void> {
+    this.#state.signal(reason, retryAfterMs, this.#clock.now());
   }
 }
 
@@ -185,12 +230,12 @@ const MAX_TEXT = 32 * 1024;
 export class GatedEmbedder implements Embedder {
   readonly model: string;
   readonly #transport: EmbeddingTransport;
-  readonly #gate: LaneGate;
+  readonly #gate: LaneAdmission;
 
   constructor(
     transport: EmbeddingTransport,
     readonly dimensions: number,
-    gate: LaneGate,
+    gate: LaneAdmission,
   ) {
     check(
       Number.isInteger(dimensions) && dimensions >= 1 && dimensions <= 4096,
@@ -216,9 +261,9 @@ export class GatedEmbedder implements Embedder {
     const vectors: Float32Array[] = [];
     for (let start = 0; start < texts.length; start += this.#transport.maxBatch) {
       const batch = texts.slice(start, start + this.#transport.maxBatch);
-      const refused = this.#gate.admit(options.lane);
-      if (refused !== null) {
-        return refused;
+      const admission = await this.#gate.admit(options.lane);
+      if (!admission.admitted) {
+        return admission.degraded;
       }
       try {
         const raw = await this.#transport.embed(batch, options.kind);
@@ -230,10 +275,10 @@ export class GatedEmbedder implements Embedder {
         }
       } catch (error) {
         const failure = classify(error);
-        this.#gate.signal(failure.reason, failure.retryAfterMs);
+        await this.#gate.signal(failure.reason, failure.retryAfterMs);
         return degraded(failure.reason, failure.retryAfterMs);
       } finally {
-        this.#gate.release(options.lane);
+        await admission.release();
       }
     }
     return { status: "ok", vectors };
@@ -244,9 +289,9 @@ export class GatedEmbedder implements Embedder {
 export class GatedReranker implements Reranker {
   readonly model: string;
   readonly #transport: RerankTransport;
-  readonly #gate: LaneGate;
+  readonly #gate: LaneAdmission;
 
-  constructor(transport: RerankTransport, gate: LaneGate) {
+  constructor(transport: RerankTransport, gate: LaneAdmission) {
     this.model = transport.model;
     this.#transport = transport;
     this.#gate = gate;
@@ -265,9 +310,9 @@ export class GatedReranker implements Reranker {
     if (documents.length === 0) {
       return { status: "ok", scores: [] };
     }
-    const refused = this.#gate.admit(options.lane);
-    if (refused !== null) {
-      return refused;
+    const admission = await this.#gate.admit(options.lane);
+    if (!admission.admitted) {
+      return admission.degraded;
     }
     try {
       const scores = await this.#transport.rerank(query, documents);
@@ -277,10 +322,10 @@ export class GatedReranker implements Reranker {
       return { status: "ok", scores: [...scores] };
     } catch (error) {
       const failure = classify(error);
-      this.#gate.signal(failure.reason, failure.retryAfterMs);
+      await this.#gate.signal(failure.reason, failure.retryAfterMs);
       return degraded(failure.reason, failure.retryAfterMs);
     } finally {
-      this.#gate.release(options.lane);
+      await admission.release();
     }
   }
 }

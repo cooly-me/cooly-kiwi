@@ -36,8 +36,9 @@ export interface CorpusClient {
 
   /**
    * Takes the lease for `ttlMs` (100 ms to 1 h) when it is free, expired, or already held by
-   * `holder` (then renewed, same token). Each new holding gets a larger fencing token.
-   * Resolves `null` while another holder's lease is live.
+   * `holder`. Every acquire mints a larger fencing token, so of two callers sharing a holder
+   * name only the last one holds the lease. Resolves `null` while another holder's lease is
+   * live.
    */
   acquireLease(holder: string, ttlMs: number): Promise<Lease | null>;
   /** Extends a live lease this holder still owns; `null` once it was lost. */
@@ -52,8 +53,9 @@ export interface CorpusClient {
    * Moves the pointer forward, compare-and-set on `from` (the commit the writer built on),
    * only to a descendant: `lineage` lists the commits from the new commit's parent back to
    * `from`, so its last element is `from`. Publishing the served commit again (a rebuilt
-   * manifest) takes an empty lineage. The first publish has `from = null`. Requires the
-   * live lease.
+   * manifest) takes an empty lineage. The first publish has `from = null`. A commit
+   * published before (other than the served one) is never a descendant: going back takes
+   * {@link reroot}. Requires the live lease.
    */
   publish(request: PublishRequest): Promise<PublishResult>;
   /** Moves the pointer to any commit (a force-push), explicitly. Requires the live lease. */
@@ -431,9 +433,7 @@ export class CoordinatorCore {
       if (current !== null && current.expiresAt > now && current.holder !== holder) {
         return null;
       }
-      const token =
-        current !== null && current.expiresAt > now ? current.token : this.#nextLeaseToken();
-      const lease = { holder, token, expiresAt: now + ttlMs };
+      const lease = { holder, token: this.#nextLeaseToken(), expiresAt: now + ttlMs };
       this.#writeLease(lease);
       return lease;
     });
@@ -532,6 +532,9 @@ export class CoordinatorCore {
         return { ok: false, reason: "conflict", head };
       }
       if (head !== null && !descends(request.commit, request.lineage, head.commit)) {
+        return { ok: false, reason: "not_descendant", head };
+      }
+      if (request.commit !== head?.commit && this.manifestOf(request.commit) !== null) {
         return { ok: false, reason: "not_descendant", head };
       }
       return { ok: true, pointer: this.#advance(request.commit, request.manifest, null) };

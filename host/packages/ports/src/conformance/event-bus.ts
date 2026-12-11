@@ -128,6 +128,36 @@ export function describeEventBus(name: string, make: MakeEventBus): void {
       expect(Math.max(...batches)).toBeLessThanOrEqual(10);
     });
 
+    it("delivers large events to many destinations", async () => {
+      const sinks = ["a", "b", "c", "d", "e"].map(
+        (name) => new Recorder(`sink-${name}`, ["kiwi.audit"]),
+      );
+      const letters: DeadLetter[] = [];
+      const { bus, settle } = await make(
+        sinks,
+        async (letter) => void letters.push(letter),
+        POLICY,
+      );
+      // Each event's data is close to the limit; five destinations multiply it.
+      const big = "é".repeat(32_000);
+      await bus.publish(
+        "kiwi.audit",
+        Array.from({ length: 6 }, (_, i) => ({ id: `big-${i}`, data: { i, big } })),
+      );
+      await settle();
+      expect(letters).toEqual([]);
+      for (const sink of sinks) {
+        expect(sink.ids()).toEqual(["big-0", "big-1", "big-2", "big-3", "big-4", "big-5"]);
+      }
+    });
+
+    it("refuses event data over 64 KiB of UTF-8", async () => {
+      const { bus } = await make([new Recorder("ok", ["kiwi.audit"])], async () => {}, POLICY);
+      await expect(
+        bus.publish("kiwi.audit", [{ id: "x", data: "é".repeat(33_000) }]),
+      ).rejects.toSatisfy((e) => isPortError(e, "invalid_argument"));
+    });
+
     it("accepts publishes nobody subscribes to", async () => {
       const sink = new Recorder("sink", ["kiwi.audit"]);
       const { bus, settle } = await make([sink], async () => {}, POLICY);

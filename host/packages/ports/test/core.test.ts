@@ -5,7 +5,10 @@ import {
   GatedEmbedder,
   LaneGate,
   PortError,
-  RPC_MIN_VERSION,
+  RPC_READS,
+  RPC_RELEASES,
+  releasesInterlock,
+  assertBlobPrefix,
   RPC_VERSION,
   Sha256,
   TickDispatcher,
@@ -126,11 +129,45 @@ describe("blob keys", () => {
 });
 
 describe("rpc versions", () => {
-  it("reads the current and the previous version only", () => {
+  it("reads what it sends and refuses what it does not read", () => {
+    expect(RPC_READS).toContain(RPC_VERSION);
     expect(() => assertRpcVersion({ v: RPC_VERSION })).not.toThrow();
-    expect(() => assertRpcVersion({ v: RPC_MIN_VERSION })).not.toThrow();
-    expect(() => assertRpcVersion({ v: RPC_VERSION + 1 })).toThrow(PortError);
-    expect(RPC_MIN_VERSION).toBeGreaterThanOrEqual(Math.max(1, RPC_VERSION - 1));
+    expect(() => assertRpcVersion({ v: Math.max(...RPC_READS) + 1 })).toThrow(PortError);
+  });
+
+  it("lets every consecutive release run side by side (expand, then contract)", () => {
+    const last = RPC_RELEASES.at(-1);
+    expect(last?.sends).toBe(RPC_VERSION);
+    expect(last?.reads).toEqual(RPC_READS);
+    for (let i = 1; i < RPC_RELEASES.length; i++) {
+      const older = RPC_RELEASES[i - 1];
+      const newer = RPC_RELEASES[i];
+      if (older !== undefined && newer !== undefined) {
+        expect(releasesInterlock(older, newer), `${older.release} → ${newer.release}`).toBe(true);
+      }
+    }
+  });
+
+  it("catches a release that sends a version the previous one cannot read", () => {
+    const current = { release: "0.3.0", sends: 1, reads: [1] };
+    // A new Worker sending v2 to an object still on 0.3.0 would be refused mid-rollout.
+    expect(releasesInterlock(current, { release: "0.3.1", sends: 2, reads: [1, 2] })).toBe(false);
+    // Expand first (read 2, send 1), then contract (send 2).
+    const expand = { release: "0.3.1", sends: 1, reads: [1, 2] };
+    const contract = { release: "0.3.2", sends: 2, reads: [1, 2] };
+    expect(releasesInterlock(current, expand)).toBe(true);
+    expect(releasesInterlock(expand, contract)).toBe(true);
+  });
+});
+
+describe("blob prefixes", () => {
+  it("never leave the namespace", () => {
+    for (const ok of ["", "segments/", "segments/ab", "a/b/c"]) {
+      expect(() => assertBlobPrefix(ok)).not.toThrow();
+    }
+    for (const bad of ["..", "../", "a/../", "a/..", "./", "/a", "a//b", "a/./b"]) {
+      expect(() => assertBlobPrefix(bad), bad).toThrow(PortError);
+    }
   });
 });
 
@@ -203,7 +240,7 @@ describe("ai", () => {
     expect(await embedder.embed(["b"], { kind: "document", lane: "backfill" })).toMatchObject({
       status: "degraded",
     });
-    expect(gate.admit("query")).toBeNull();
+    expect((await gate.admit("query")).admitted).toBe(true);
     release();
     expect((await first).status).toBe("ok");
     expect((await embedder.embed(["c"], { kind: "document", lane: "backfill" })).status).toBe("ok");

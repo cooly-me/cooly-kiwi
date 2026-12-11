@@ -13,7 +13,7 @@ import { concat, fromHex, sha256, toHex, u64 } from "./bytes.js";
  * coordinator anchors each batch's receipt and refuses a gap or a fork, so a shard cannot
  * rewrite a batch once it is anchored.
  */
-export const GENESIS_CHAIN = toHex(new Uint8Array(32));
+export const GENESIS_CHAIN = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /** The receipt a shard returns for an appended batch and the coordinator anchors. */
 export interface AuditReceipt {

@@ -81,12 +81,19 @@ export function assertBlobKey(key: string): void {
   );
 }
 
+/**
+ * A prefix follows the key rules, except that its last segment may be empty (a prefix
+ * ending in `/`) or partial. No segment may be `.` or `..`, so a prefix never leaves the
+ * store's namespace.
+ */
 export function assertBlobPrefix(prefix: string): void {
+  const segments = prefix.split("/");
+  const last = segments.length - 1;
   check(
     prefix === "" ||
       (/^[A-Za-z0-9._\-/]{1,512}$/.test(prefix) &&
-        !prefix.startsWith("/") &&
-        !prefix.includes("//")),
+        segments.every((s, i) => s !== "." && s !== ".." && (s !== "" || i === last)) &&
+        segments[0] !== ""),
     `invalid blob prefix: ${JSON.stringify(prefix)}`,
   );
 }

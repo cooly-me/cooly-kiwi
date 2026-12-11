@@ -53,6 +53,7 @@ export function describeShardHost(
       const { shard } = await setup();
       expect(await shard.status()).toEqual({
         manifest: null,
+        generation: 0,
         segments: [],
         hydrated: [],
         memtableRows: 0,
@@ -70,7 +71,7 @@ export function describeShardHost(
       expect(first.bytes).toBe(big.bytes.byteLength + 10);
       const second = await shard.hydrate([big.key]);
       expect(second).toEqual({ fetched: [], present: [big.key], bytes: 0 });
-      await shard.activate("manifests/m1", [big.key, small.key]);
+      await shard.activate("manifests/m1", 1, [big.key, small.key]);
       for (const [offset, length] of [
         [0, 5],
         [BLOCK_SIZE - 3, 10],
@@ -93,7 +94,7 @@ export function describeShardHost(
       const { harness, shard } = await setup();
       const empty = await segment(harness.blobs, 0);
       await shard.hydrate([empty.key]);
-      await shard.activate("manifests/e", [empty.key]);
+      await shard.activate("manifests/e", 2, [empty.key]);
       expect(parse(await shard.query("manifests/e", "size", json({ segment: empty.key })))).toEqual(
         { size: 0 },
       );
@@ -104,7 +105,7 @@ export function describeShardHost(
       const a = await segment(harness.blobs, 100);
       const b = await segment(harness.blobs, 100, 9);
       await shard.hydrate([a.key, b.key]);
-      await shard.activate("manifests/m", [a.key]);
+      await shard.activate("manifests/m", 3, [a.key]);
       await expect(
         shard.query("manifests/m", "read", json({ segment: a.key, offset: 90, length: 20 })),
       ).rejects.toThrow();
@@ -133,7 +134,7 @@ export function describeShardHost(
         shard.hydrate([seg.key]),
       ]);
       expect(reports.flatMap((r) => r.fetched)).toEqual([seg.key]);
-      await shard.activate("manifests/c", [seg.key]);
+      await shard.activate("manifests/c", 4, [seg.key]);
       const all = await shard.query(
         "manifests/c",
         "read",
@@ -146,11 +147,11 @@ export function describeShardHost(
       const { harness, shard } = await setup();
       const a = await segment(harness.blobs, 50, 1);
       const b = await segment(harness.blobs, 50, 2);
-      await expect(shard.activate("manifests/x", [a.key])).rejects.toSatisfy((e) =>
+      await expect(shard.activate("manifests/x", 5, [a.key])).rejects.toSatisfy((e) =>
         isPortError(e, "not_found"),
       );
       await shard.hydrate([a.key, b.key]);
-      const status = await shard.activate("manifests/x", [a.key]);
+      const status = await shard.activate("manifests/x", 6, [a.key]);
       expect(status.manifest).toBe("manifests/x");
       expect(status.segments).toEqual([a.key]);
       expect(status.hydrated).toEqual([a.key]);
@@ -163,11 +164,11 @@ export function describeShardHost(
         (e) => isPortError(e, "stale_manifest"),
       );
       await shard.hydrate([a.key]);
-      await shard.activate("manifests/one", [a.key]);
+      await shard.activate("manifests/one", 7, [a.key]);
       expect(fromUtf8(await shard.query("manifests/one", "manifest", new Uint8Array()))).toBe(
         "manifests/one",
       );
-      await shard.activate("manifests/two", [a.key]);
+      await shard.activate("manifests/two", 8, [a.key]);
       await expect(shard.query("manifests/one", "manifest", new Uint8Array())).rejects.toSatisfy(
         (e) => isPortError(e, "stale_manifest"),
       );
@@ -179,11 +180,37 @@ export function describeShardHost(
       ]);
     });
 
+    it("refuses an older activation and changes nothing", async () => {
+      const { harness, shard } = await setup();
+      const a = await segment(harness.blobs, 30, 1);
+      const b = await segment(harness.blobs, 30, 2);
+      await shard.hydrate([a.key, b.key]);
+      await shard.activate("manifests/new", 5, [b.key]);
+      await shard.hydrate([a.key]);
+      await expect(shard.activate("manifests/old", 4, [a.key])).rejects.toSatisfy((e) =>
+        isPortError(e, "superseded"),
+      );
+      await expect(shard.activate("manifests/other", 5, [a.key])).rejects.toSatisfy((e) =>
+        isPortError(e, "superseded"),
+      );
+      const status = await shard.activate("manifests/new", 5, [b.key]);
+      expect(status).toMatchObject({ manifest: "manifests/new", generation: 5, segments: [b.key] });
+      expect(fromUtf8(await shard.query("manifests/new", "manifest", new Uint8Array()))).toBe(
+        "manifests/new",
+      );
+      const read = await shard.query(
+        "manifests/new",
+        "read",
+        json({ segment: b.key, offset: 0, length: 30 }),
+      );
+      expect(read).toEqual(b.bytes);
+    });
+
     it("passes engine errors through and stays usable", async () => {
       const { harness, shard } = await setup();
       const a = await segment(harness.blobs, 20);
       await shard.hydrate([a.key]);
-      await shard.activate("manifests/f", [a.key]);
+      await shard.activate("manifests/f", 9, [a.key]);
       await expect(shard.query("manifests/f", "fail", new Uint8Array())).rejects.toThrow();
       await expect(shard.query("manifests/f", "Bad-Op", new Uint8Array())).rejects.toSatisfy((e) =>
         isPortError(e, "invalid_argument"),
@@ -197,7 +224,7 @@ export function describeShardHost(
       const { harness, shard } = await setup();
       const a = await segment(harness.blobs, 1);
       await shard.hydrate([a.key]);
-      await shard.activate("manifests/r", [a.key]);
+      await shard.activate("manifests/r", 10, [a.key]);
       expect(
         await shard.ingest([
           { op: "upsert", path: "rec/a", version: 2, body: utf8("a2") },
@@ -235,7 +262,7 @@ export function describeShardHost(
     });
 
     it("pages the memtable and drops only rows flushed at their current version", async () => {
-      const { shard } = await setup();
+      const { harness, shard } = await setup();
       await shard.ingest(
         ["p/1", "p/2", "p/3"].map((path) => ({
           op: "upsert" as const,
@@ -249,8 +276,14 @@ export function describeShardHost(
       const rest = await shard.memtable("p/2", 2);
       expect(rest.map((row) => row.path)).toEqual(["p/3"]);
       await shard.ingest([{ op: "upsert", path: "p/2", version: 2, body: utf8("newer") }]);
+      const seg = await segment(harness.blobs, 1);
+      await shard.hydrate([seg.key]);
+      await shard.activate("manifests/flushed", 7, [seg.key]);
+      await expect(shard.markFlushed(8, [{ path: "p/1", version: 1 }])).rejects.toSatisfy((e) =>
+        isPortError(e, "superseded"),
+      );
       expect(
-        await shard.markFlushed([
+        await shard.markFlushed(7, [
           { path: "p/1", version: 1 },
           { path: "p/2", version: 1 },
         ]),
@@ -291,7 +324,10 @@ export function describeShardHost(
       const { shard } = await setup();
       const r1 = await shard.appendAudit([utf8("a")]);
       await shard.appendAudit([utf8("b")]);
-      expect(await shard.trimAudit(1)).toBe(1);
+      await expect(shard.trimAudit({ ...r1, chain: "f".repeat(64) })).rejects.toSatisfy((e) =>
+        isPortError(e, "invalid_argument"),
+      );
+      expect(await shard.trimAudit(r1)).toBe(1);
       expect((await shard.auditBatches(0, 10)).map((b) => b.seq)).toEqual([2]);
       const r3 = await shard.appendAudit([utf8("c")]);
       expect(r3.seq).toBe(3);
@@ -338,12 +374,12 @@ export function describeShardHost(
       if (harness.rawRequest === undefined) {
         return;
       }
-      const { RPC_VERSION, RPC_MIN_VERSION } = await import("../rpc.js");
-      const ok = (await harness.rawRequest(ref, { v: RPC_MIN_VERSION, ref, op: "status" })) as {
-        ok: boolean;
-      };
-      expect(ok.ok).toBe(true);
-      for (const v of [RPC_VERSION + 1, RPC_MIN_VERSION - 1]) {
+      const { RPC_VERSION, RPC_READS } = await import("../rpc.js");
+      for (const v of RPC_READS) {
+        const ok = (await harness.rawRequest(ref, { v, ref, op: "status" })) as { ok: boolean };
+        expect(ok.ok).toBe(true);
+      }
+      for (const v of [Math.max(...RPC_READS) + 1, Math.min(...RPC_READS) - 1]) {
         const refused = (await harness.rawRequest(ref, { v, ref, op: "status" })) as {
           ok: boolean;
           error?: { code: string };

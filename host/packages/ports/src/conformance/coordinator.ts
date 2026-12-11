@@ -44,13 +44,17 @@ export function describeCorpusCoordinator(
     };
 
     describe("lease", () => {
-      it("grants one holder at a time and re-grants the same holder", async () => {
+      it("grants one holder at a time, with a fresh fencing token on every acquire", async () => {
         const { corpus } = await setup();
         const a = await corpus.acquireLease("a", 60_000);
         expect(a?.holder).toBe("a");
         expect(await corpus.acquireLease("b", 60_000)).toBeNull();
         const again = await corpus.acquireLease("a", 60_000);
-        expect(again?.token).toBe(a?.token);
+        expect(again?.token ?? 0).toBeGreaterThan(a?.token ?? 0);
+        // Two processes that share a holder name cannot both write: the first one's lease
+        // is gone once the second acquires.
+        expect(a === null ? null : await corpus.renewLease(a, 60_000)).toBeNull();
+        expect(again === null ? null : await corpus.renewLease(again, 60_000)).not.toBeNull();
       });
 
       it("frees an expired lease with a larger fencing token", async () => {
@@ -155,6 +159,41 @@ export function describeCorpusCoordinator(
         });
         expect(noLease).toMatchObject({ ok: false, reason: "lease" });
         expect((await corpus.head())?.generation).toBe(1);
+      });
+
+      it("refuses to go back to a commit published earlier, except by re-rooting", async () => {
+        const { corpus } = await setup();
+        const lease = await leased(corpus);
+        await corpus.publish({
+          lease,
+          from: null,
+          commit: commit(1),
+          manifest: "manifests/1",
+          lineage: [],
+        });
+        await corpus.publish({
+          lease,
+          from: commit(1),
+          commit: commit(2),
+          manifest: "manifests/2",
+          lineage: [commit(1)],
+        });
+        const back = await corpus.publish({
+          lease,
+          from: commit(2),
+          commit: commit(1),
+          manifest: "manifests/1b",
+          lineage: [commit(2)],
+        });
+        expect(back).toMatchObject({ ok: false, reason: "not_descendant" });
+        const rerooted = await corpus.reroot({
+          lease,
+          from: commit(2),
+          commit: commit(1),
+          manifest: "manifests/1c",
+          reason: "revert",
+        });
+        expect(rerooted).toMatchObject({ ok: true, pointer: { commit: commit(1), generation: 3 } });
       });
 
       it("republishes the served commit with a new manifest", async () => {
@@ -459,20 +498,24 @@ export function describeCorpusCoordinator(
       });
     });
 
-    it("reads RPC version N−1 and refuses other versions", async () => {
+    it("reads the RPC versions it declares and refuses others", async () => {
       const { harness, corpusName } = await setup();
       if (harness.rawRequest === undefined) {
         return;
       }
-      const { RPC_VERSION, RPC_MIN_VERSION } = await import("../rpc.js");
-      const ok = (await harness.rawRequest(corpusName, {
-        v: RPC_MIN_VERSION,
-        corpus: corpusName,
-        op: "head",
-      })) as { ok: boolean };
-      expect(ok).toEqual({ ok: true, value: null });
+      const { RPC_VERSION, RPC_READS } = await import("../rpc.js");
+      for (const v of RPC_READS) {
+        const ok = (await harness.rawRequest(corpusName, {
+          v,
+          corpus: corpusName,
+          op: "head",
+        })) as {
+          ok: boolean;
+        };
+        expect(ok).toEqual({ ok: true, value: null });
+      }
       const refused = (await harness.rawRequest(corpusName, {
-        v: RPC_VERSION + 1,
+        v: Math.max(...RPC_READS) + 1,
         corpus: corpusName,
         op: "head",
       })) as {

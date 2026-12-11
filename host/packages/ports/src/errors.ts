@@ -15,7 +15,9 @@ export type PortErrorCode =
   /** Stored bytes did not match the hash their key names. */
   | "integrity"
   /** A shard or corpus actor was addressed with another actor's identity. */
-  | "misrouted";
+  | "misrouted"
+  /** A write carried a generation older than the one the actor already holds. */
+  | "superseded";
 
 export class PortError extends Error {
   override readonly name = "PortError";
