@@ -8,10 +8,11 @@
 //   wasm/manifest.json     the sources' fingerprint (`sourceFingerprint`), the toolchain, and
 //                          each file's SHA-256
 //
-// A deployment needs no Rust toolchain: each release carries these files as assets named by
-// the sources' fingerprint, and `scripts/fetch.mjs` downloads the ones matching a checkout
-// (Workers Builds behind the Deploy to Cloudflare button, the Node image). Paths are
-// remapped out of the modules. Needs cargo with the wasm32-unknown-unknown target and
+// A deployment needs no Rust toolchain: each release commit records these files' hashes in
+// `wasm.lock` and the release carries them as assets, which `scripts/fetch.mjs` downloads and
+// checks against the checkout's lock (Workers Builds behind the Deploy to Cloudflare button,
+// the Node image). Paths are remapped out of the modules, so CI's fresh build of a released
+// tree reproduces the lock (`fetch.mjs --check`). Needs cargo with the wasm32-unknown-unknown target and
 // wasm-bindgen-cli at the crate's locked version (`WASM_BINDGEN` names another binary);
 // `wasm-opt` is the binaryen package's (`WASM_OPT` names another binary).
 //

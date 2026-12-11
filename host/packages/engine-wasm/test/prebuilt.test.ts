@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +7,8 @@ import * as buildScript from "../scripts/build.mjs";
 // @ts-expect-error -- the build scripts are plain JavaScript.
 import * as fetchScript from "../scripts/fetch.mjs";
 
-interface Manifest {
+interface Lock {
+  readonly version: string;
   readonly sources: string;
   readonly files: Readonly<Record<string, string>>;
 }
@@ -16,19 +16,22 @@ interface Manifest {
 const build = buildScript as {
   readonly OUTPUTS: readonly string[];
   sourceFingerprint(workspace: string): string;
-  writeManifest(directory: string, fields: Record<string, string>): Manifest;
+  writeManifest(directory: string, fields: Record<string, string>): unknown;
 };
 const prebuilt = fetchScript as {
   assetName(fingerprint: string, file: string): string;
-  holds(directory: string, fingerprint: string): boolean;
-  stageAssets(directory: string, target: string): Manifest;
+  readLock(path: string): Lock | null;
+  holds(directory: string, fingerprint: string, lock: Lock | null): boolean;
+  lockOf(directory: string, version: string): Lock;
+  lockMismatch(directory: string, lock: Lock | null): string[] | null;
+  stageAssets(directory: string, target: string): unknown;
   fetchPrebuilt(options: {
     fingerprint: string;
-    version: string;
+    lock: Lock | null;
     directory: string;
     base: string;
     fetchImpl: (url: string) => Promise<Response>;
-  }): Promise<Manifest>;
+  }): Promise<unknown>;
 };
 
 const scratch = mkdtempSync(join(tmpdir(), "kiwi-wasm-prebuilt-"));
@@ -53,17 +56,17 @@ function workspace(): string {
   return root;
 }
 
-/** A build directory with every output and its manifest. */
-function buildDirectory(fingerprint: string): string {
+/** A fresh build directory with every output and its manifest. */
+function buildDirectory(fingerprint: string, flavour = ""): string {
   const directory = mkdtempSync(join(scratch, "wasm-"));
   for (const name of build.OUTPUTS) {
-    writeFileSync(join(directory, name), `${name} of ${fingerprint}`);
+    writeFileSync(join(directory, name), `${name} of ${fingerprint}${flavour}`);
   }
   build.writeManifest(directory, { sources: fingerprint });
   return directory;
 }
 
-/** A release server holding the staged assets of `directory`. */
+/** A release server holding the staged assets of `staged` under `v<version>`. */
 function release(staged: string, version: string): (url: string) => Promise<Response> {
   return async (url: string) => {
     const prefix = `https://releases.example/v${version}/`;
@@ -76,6 +79,13 @@ function release(staged: string, version: string): (url: string) => Promise<Resp
       return new Response(null, { status: 404 });
     }
   };
+}
+
+function releaseOf(fingerprint: string): { built: string; staged: string; lock: Lock } {
+  const built = buildDirectory(fingerprint);
+  const staged = mkdtempSync(join(scratch, "staged-"));
+  prebuilt.stageAssets(built, staged);
+  return { built, staged, lock: prebuilt.lockOf(built, "0.3.0") };
 }
 
 describe("the engine's prebuilt modules", () => {
@@ -91,60 +101,65 @@ describe("the engine's prebuilt modules", () => {
     expect(build.sourceFingerprint(root)).not.toBe(first);
   });
 
-  it("stages a build under its asset names and downloads it back, checked", async () => {
+  it("downloads a release's files and accepts them by the checkout's lock", async () => {
     const fingerprint = "a".repeat(64);
-    const built = buildDirectory(fingerprint);
-    const staged = mkdtempSync(join(scratch, "staged-"));
-    expect(prebuilt.stageAssets(built, staged).sources).toBe(fingerprint);
+    const { staged, lock } = releaseOf(fingerprint);
+    expect(lock.version).toBe("0.3.0");
     expect(prebuilt.assetName(fingerprint, "kiwi_build.wasm")).toBe(
       "kiwi-wasm-aaaaaaaaaaaaaaaa-kiwi_build.wasm",
     );
     const target = join(scratch, "fetched");
-    expect(prebuilt.holds(target, fingerprint)).toBe(false);
+    expect(prebuilt.holds(target, fingerprint, lock)).toBe(false);
     await prebuilt.fetchPrebuilt({
       fingerprint,
-      version: "0.3.0",
+      lock,
       directory: target,
       base: "https://releases.example/",
       fetchImpl: release(staged, "0.3.0"),
     });
-    expect(prebuilt.holds(target, fingerprint)).toBe(true);
+    expect(prebuilt.holds(target, fingerprint, lock)).toBe(true);
     expect(readFileSync(join(target, "kiwi_query.wasm"), "utf8")).toBe(
       `kiwi_query.wasm of ${fingerprint}`,
     );
   });
 
-  it("refuses sources no release built, and a file that does not match its manifest", async () => {
+  it("refuses sources the lock does not record, and any file the lock does not hash", async () => {
     const fingerprint = "b".repeat(64);
-    const staged = mkdtempSync(join(scratch, "staged-"));
-    prebuilt.stageAssets(buildDirectory(fingerprint), staged);
+    const { staged, lock } = releaseOf(fingerprint);
     const options = {
       fingerprint,
-      version: "0.3.0",
       directory: join(scratch, "refused"),
       base: "https://releases.example",
+      fetchImpl: release(staged, "0.3.0"),
     };
+    await expect(prebuilt.fetchPrebuilt({ ...options, lock: null })).rejects.toThrow(
+      /records no released build/,
+    );
     await expect(
-      prebuilt.fetchPrebuilt({
-        ...options,
-        fingerprint: "c".repeat(64),
-        fetchImpl: release(staged, "0.3.0"),
-      }),
-    ).rejects.toThrow(/no engine build of these sources/);
-    writeFileSync(join(staged, prebuilt.assetName(fingerprint, "kiwi_build.wasm")), "tampered");
-    await expect(
-      prebuilt.fetchPrebuilt({ ...options, fetchImpl: release(staged, "0.3.0") }),
-    ).rejects.toThrow(/does not match its manifest/);
-    expect(prebuilt.holds(options.directory, fingerprint)).toBe(false);
+      prebuilt.fetchPrebuilt({ ...options, fingerprint: "c".repeat(64), lock }),
+    ).rejects.toThrow(/records no released build/);
+    // A release whose assets were replaced, however consistent with each other.
+    prebuilt.stageAssets(buildDirectory(fingerprint, " forged"), staged);
+    await expect(prebuilt.fetchPrebuilt({ ...options, lock })).rejects.toThrow(
+      /does not match wasm.lock/,
+    );
+    expect(prebuilt.holds(options.directory, fingerprint, lock)).toBe(false);
   });
 
-  it("records each output's SHA-256 in the manifest", () => {
+  it("checks a fresh build against the lock of the same sources only", () => {
     const fingerprint = "d".repeat(64);
-    const directory = buildDirectory(fingerprint);
-    const manifest = JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8")) as Manifest;
-    const expected = createHash("sha256")
-      .update(readFileSync(join(directory, "kiwi_build.js")))
-      .digest("hex");
-    expect(manifest.files["kiwi_build.js"]).toBe(expected);
+    const { built, lock } = releaseOf(fingerprint);
+    expect(prebuilt.lockMismatch(built, lock)).toBeNull();
+    expect(prebuilt.lockMismatch(built, null)).toBeNull();
+    expect(prebuilt.lockMismatch(buildDirectory("e".repeat(64)), lock)).toBeNull();
+    expect(prebuilt.lockMismatch(buildDirectory(fingerprint, " drifted"), lock)).toEqual([
+      ...build.OUTPUTS,
+    ]);
+    const lockPath = join(scratch, "wasm.lock");
+    writeFileSync(lockPath, JSON.stringify(lock));
+    expect(prebuilt.readLock(lockPath)).toEqual(lock);
+    writeFileSync(lockPath, JSON.stringify({ ...lock, version: "latest" }));
+    expect(() => prebuilt.readLock(lockPath)).toThrow(/is not a wasm lock/);
+    expect(prebuilt.readLock(join(scratch, "none.lock"))).toBeNull();
   });
 });

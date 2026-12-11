@@ -71,6 +71,8 @@ jobs:
           tool: wasm-bindgen@${{ env.WASM_BINDGEN_VERSION }}
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @kiwi/engine-wasm build
+      # A released tree's wasm.lock must be what a fresh build of its sources produces.
+      - run: node host/packages/engine-wasm/scripts/fetch.mjs --check
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
