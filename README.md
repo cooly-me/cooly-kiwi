@@ -100,7 +100,8 @@ npx @cooly/kiwi serve --env-file kiwi.env --port 8787
 
 It reads its configuration from the environment
 ([`deploy/node/kiwi.env.example`](deploy/node/kiwi.env.example) lists it: the origin, the
-data directory or S3 bucket, the forge, the secrets), serves HTTP behind your TLS proxy,
+data directory or S3 bucket, the forge) and its secrets from files under the data directory
+(`npx @cooly/kiwi secret set` writes them), serves HTTP behind your TLS proxy,
 or serves one person's session over stdio (`--stdio --principal <id>`). Embeddings and
 rerank go through OpenAI-compatible endpoints (`KIWI_EMBED_URL`, `KIWI_RERANK_URL`), so a
 self-hosted deployment needs no model of its own.

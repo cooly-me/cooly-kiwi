@@ -542,7 +542,10 @@ Cloudflare-specific notes:
   backfill is throttled first.
 - **Jurisdiction**: `KIWI_JURISDICTION` (`eu`, `us`, `fedramp`) restricts every Kiwi
   Durable Object to it (`residentEnv` applies it to the bindings wherever ports are built),
-  and the R2 bucket is created in a jurisdiction (`eu`, `fedramp`) named in its binding.
+  and the R2 bucket and the Workflow are created in the same one (their bindings'
+  `jurisdiction`). The bucket (`residency.json`) and each corpus coordinator record it on
+  the first call, and a coordinator refuses to serve when the records and the configuration
+  disagree.
   With a jurisdiction, Workers AI is off unless `KIWI_WORKERS_AI` is `on`, so Kiwi answers
   lexically and sends no text to a model.
 
