@@ -37,6 +37,7 @@ import {
   resolveCaller,
   stdioCaller,
   grantPropsSchema,
+  tokenPropsSchema,
   type Caller,
   type GrantProps,
   type TokenProps,
@@ -278,13 +279,14 @@ export class KiwiServer {
         503,
       );
     }
-    const tokenScopes = (ctx.props as Partial<TokenProps> | undefined)?.scopes;
+    // A Kiwi token carries its scopes in its props; an OAuth token's are the grant's.
+    const token = tokenPropsSchema.safeParse(ctx.props);
     let caller: Caller;
     try {
       caller = await resolveCaller(
         ctx.props,
         {
-          scopes: ctx.auth?.scope.length ? ctx.auth.scope : (tokenScopes ?? []),
+          scopes: token.success ? token.data.scopes : (ctx.auth?.scope ?? []),
           clientId: ctx.auth?.clientId ?? null,
         },
         snapshot.governance.directory,
