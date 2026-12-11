@@ -80,6 +80,7 @@ forward anything beyond its minimal signals is a vulnerability.
   [kiwi.cooly.me/privacy](https://kiwi.cooly.me/privacy) what Connect stores. A deployment
   that must not depend on it uses a GitHub App of its own
   ([docs/deploy.md](docs/deploy.md#use-your-own-github-app)).
-- **Embeddings** are a principal too (`plugin:<name>`): an embedding service receives only
-  the classes the policy lets it read; other content is searched lexically. Query text is
-  sent to the embedding service when the deployment uses one.
+- **Models are principals too** (`plugin:embedder`, `plugin:reranker`): an embedding or
+  rerank service receives only the classes the policy lets it read; other content is
+  searched lexically and keeps its fused rank. Query text is sent to them when the
+  deployment uses them.
