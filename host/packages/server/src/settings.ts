@@ -4,7 +4,7 @@ import { z } from "zod";
 /**
  * The server's tables of `.kiwi/kiwi.toml`. They are reviewed like any governance change and
  * applied with the snapshot that carries them, without a redeploy. Secrets are named, never
- * written: each `*secret*` key names a platform secret (`npx kiwi secret set`) whose name
+ * written: each `*secret*` key names a platform secret (`npx @cooly/kiwi secret set`) whose name
  * starts with {@link GOVERNANCE_SECRET_PREFIX}.
  *
  * ```toml

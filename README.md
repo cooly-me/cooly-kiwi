@@ -66,40 +66,46 @@ Kiwi runs as one Cloudflare Worker, or as one Node process on a machine of your 
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cooly-me/cooly-kiwi)
 
-1. **Deploy.** The button copies the repository into your GitHub account and creates the
-   Worker with what it binds: an R2 bucket, a KV namespace, a queue, a Workflow, four
-   Durable Object classes, Workers AI and an Analytics Engine dataset. Give the Worker a
-   custom domain; that origin is your deployment's address.
+1. **Deploy.** The button copies the repository into your GitHub account and deploys the
+   Worker its root [`wrangler.jsonc`](wrangler.jsonc) describes, with what it binds: an R2
+   bucket, a KV namespace, a queue, a Workflow, four Durable Object classes, Workers AI and
+   an Analytics Engine dataset. It needs the Workers Paid plan. Give the Worker a custom
+   domain; that origin is your deployment's address.
 2. **Install the GitHub App.** Install [Cooly Kiwi](https://github.com/apps/cooly-kiwi) on
    the repository that holds your knowledge base, and protect its `main` branch.
-3. **Connect.** `npx kiwi connect` proves, with GitHub's device flow, that you administer
-   the installation, and registers your deployment's origin and public key with
-   [Kiwi Connect](apps/connect/README.md). Connect relays GitHub's signals to your
-   deployment, mints its short-lived installation tokens and signs people in with GitHub.
-   It never receives your content; [its privacy notice](https://kiwi.cooly.me/privacy) says
-   exactly what it handles.
+3. **Connect.** In a clone of your copy (`pnpm install`, signed in with `npx wrangler
+   login`), `npx @cooly/kiwi connect --origin https://<your deployment>` proves, with
+   GitHub's device flow, that you administer the installation, gives the Worker its key,
+   waits until the deployment serves it, and registers your deployment's origin and
+   public key with [Kiwi Connect](apps/connect/README.md). Connect relays GitHub's signals
+   to your deployment, mints its short-lived installation tokens and signs people in with
+   GitHub. It never receives your content; [its privacy notice](https://kiwi.cooly.me/privacy)
+   says exactly what it handles.
 4. **Connect your agents** to `https://<your deployment>/mcp` ([below](#connect-an-agent)).
 
-[docs/deploy.md](docs/deploy.md) goes through each step: the configuration, a custom
-domain, data jurisdiction, upgrades, and a GitHub App of your own instead of Connect.
+[docs/deploy.md](docs/deploy.md) goes through each step: what the button provisions and
+what stays manual, a custom domain, data jurisdiction, upgrades (`npx @cooly/kiwi
+upgrade`), and a GitHub App of your own instead of Connect.
 
 ## Self-host with Node
 
 The same server runs as one Node process (Node 22.5 or newer), with its state in SQLite
 files under a data directory and its blobs on the filesystem or in an S3-compatible
-bucket:
+bucket. Build the container, or run it from the operator CLI:
 
 ```sh
-pnpm install && pnpm --filter @kiwi/adapter-node build
-node host/packages/adapter-node/dist/kiwi-node.mjs --port 8787
+docker build -t kiwi . && docker run -p 8787:8787 -v kiwi-data:/data --env-file kiwi.env kiwi
+npx @cooly/kiwi serve --env-file kiwi.env --port 8787
 ```
 
-It reads its configuration from the environment (`KIWI_ORIGIN`, `KIWI_DATA_DIR`, the
-forge, the secrets), serves HTTP behind your TLS proxy, or serves one person's session
-over stdio (`--stdio --principal <id>`). Embeddings and rerank go through an
-OpenAI-compatible endpoint, so a self-hosted deployment needs no model of its own.
+It reads its configuration from the environment
+([`deploy/node/kiwi.env.example`](deploy/node/kiwi.env.example) lists it: the origin, the
+data directory or S3 bucket, the forge, the secrets), serves HTTP behind your TLS proxy,
+or serves one person's session over stdio (`--stdio --principal <id>`). Embeddings and
+rerank go through OpenAI-compatible endpoints (`KIWI_EMBED_URL`, `KIWI_RERANK_URL`), so a
+self-hosted deployment needs no model of its own.
 [docs/deploy.md](docs/deploy.md#self-host-with-node) has the variables, a systemd unit
-and a container.
+and the bundle.
 
 ## Connect an agent
 
@@ -124,7 +130,8 @@ clients:
 For claude.ai or any other client, list its CIMD URL the same way; a client without one
 gets an id an admin registers with `kiwi_admin register_client`. The person must be
 listed too, with `sso: true`. Autonomous agents (a bot, CI, a scheduled job) use Kiwi tokens an admin
-issues; a person can issue a token of their own for a client without OAuth.
+issues (`kiwi_admin`, or `npx @cooly/kiwi token create|list|revoke` from a terminal); a
+person can issue a token of their own for a client without OAuth.
 
 ## The tools
 
@@ -194,7 +201,8 @@ Three streams, each in an open standard, each sent only where your deployment sa
   credential, which tool, which snapshot, which atoms came back); audit is never sampled
   and never holds the text it returned.
 
-Destinations are named in `.kiwi/kiwi.toml`. No telemetry ever goes to the Kiwi project.
+Destinations are named in `.kiwi/kiwi.toml`, and their secrets set with
+`npx @cooly/kiwi secret set KIWI_USER_<NAME>`. No telemetry ever goes to the Kiwi project.
 
 ## Skills for agents
 

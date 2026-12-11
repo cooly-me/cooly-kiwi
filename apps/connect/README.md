@@ -15,7 +15,7 @@ opaque. Connect does three things for the deployment registered on an installati
   secret, so the secret stays in Connect. It then sends the person back to the deployment with
   a signed identity assertion.
 
-Deployments register without a web page. `npx kiwi connect` uses GitHub's device flow to prove
+Deployments register without a web page. `npx @cooly/kiwi connect` uses GitHub's device flow to prove
 that the person administers the installation. The deployment side of every exchange is
 [`@kiwi/connect-client`](../../host/packages/connect-client).
 

@@ -216,10 +216,12 @@ The deployment's own configuration: on Cloudflare, the Worker's `vars` and secre
 | `KIWI_GITHUB_APP_ID`, `KIWI_GITHUB_CLIENT_ID` | Your own App's id (or client id) and client id, with `github-app`. |
 | `KIWI_REPOSITORY` | The knowledge repository, `owner/name`: builds, PR checks and proposals need it. |
 | `KIWI_BRANCH` | The branch whose head is served (default `main`). |
+| `KIWI_JURISDICTION` | Cloudflare: `eu`, `us` or `fedramp` creates every Kiwi Durable Object in that jurisdiction; empty for none. Any other value fails every request. |
+| `KIWI_WORKERS_AI` | Cloudflare, with a jurisdiction: `on` keeps Workers AI, which is otherwise off. |
 
 | Secret | Meaning |
 | --- | --- |
-| `KIWI_CONNECT_KEY` | The deployment's ES256 private key, a P-256 JWK, with `connect`. |
+| `KIWI_CONNECT_KEY` | The deployment's ES256 private key, a P-256 JWK, with `connect`. `kiwi connect` makes it: on Cloudflare a Worker secret, on Node the file `<KIWI_DATA_DIR>/connect-key.jwk`, read when the variable is unset. |
 | `KIWI_GITHUB_APP_KEY`, `KIWI_GITHUB_CLIENT_SECRET`, `KIWI_GITHUB_WEBHOOK_SECRET` | Your own App's private key (PEM), client secret and webhook secret, with `github-app`. |
 | `KIWI_USER_*` | The secrets `.kiwi/kiwi.toml` names. |
 
@@ -228,11 +230,15 @@ The Node process also reads:
 | Variable | Meaning |
 | --- | --- |
 | `KIWI_DATA_DIR` | Where the SQLite files and, with the filesystem store, the blobs live (required). |
-| `KIWI_COMPONENTS` | The module whose default export is `(env) => components`: the engine binding. |
 | `KIWI_S3_BUCKET`, `KIWI_S3_ENDPOINT`, `KIWI_S3_REGION` (default `auto`), `KIWI_S3_PREFIX` | An S3-compatible bucket instead of the filesystem. |
-| `KIWI_S3_ACCESS_KEY_ID`, `KIWI_S3_SECRET_ACCESS_KEY` | Its credentials. |
-| `KIWI_INTERNAL_HOSTS` | Comma-separated hosts on a private network outbound requests may reach; every other request reaches public addresses only. |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | The deployment's own OpenTelemetry collector. |
+| `KIWI_S3_ACCESS_KEY_ID`, `KIWI_S3_SECRET_ACCESS_KEY` | Its credentials (the key is a secret). |
+| `KIWI_EMBED_URL`, `KIWI_EMBED_MODEL`, `KIWI_EMBED_DIMENSIONS` | An OpenAI-compatible embedding endpoint (`POST <url>/embeddings`), its model and vector length (1 to 8192). Without it, answers are lexical. |
+| `KIWI_EMBED_API_KEY` | Its bearer key (secret). |
+| `KIWI_EMBED_QUERY_PREFIX`, `KIWI_EMBED_DOCUMENT_PREFIX` | Text put before each query and each passage, for models with task prompts. |
+| `KIWI_RERANK_URL`, `KIWI_RERANK_MODEL`, `KIWI_RERANK_API_KEY` | A rerank endpoint (`POST <url>/rerank`: `{model, query, documents, top_n}`, as vLLM, TEI and Jina serve), its model and bearer key (secret). |
+| `KIWI_INTERNAL_HOSTS` | Comma-separated hosts on a private network outbound requests may reach; every other request reaches public addresses only. The hosts of `KIWI_S3_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `KIWI_EMBED_URL` and `KIWI_RERANK_URL` are allowed without it. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` | The deployment's own OpenTelemetry collector, and its headers (`name=value,…`, values URL-encoded). |
+| `KIWI_COMPONENTS` | A module whose default export is `(env) => components`, replacing the engine binding; by default the engine's wasm modules in `wasm/` beside the bundle's directory. |
 
 and takes `--port` (default `8787`) and `--host` (default `127.0.0.1`) for HTTP, or
 `--stdio --principal <id>` (with `--client`, default `cli`) for one person's session over
@@ -281,7 +287,31 @@ expires after 24 hours), `register_client` (`client_name`, `redirect_uris`; answ
 list), and `connect_audit` (every token Kiwi Connect minted for the deployment, and every
 registration change).
 
-## Command line
+## Operator CLI
+
+`npx @cooly/kiwi <command>` (the `kiwi` command of the `@cooly/kiwi` package; `pnpm kiwi
+<command>` in a clone) operates a deployment. Each command takes `--help`. A command acts on
+the deployment of `wrangler.jsonc` in the current directory (`--config <path>` names
+another), or with `--env-file <path>` on a Node deployment's environment file
+(`--platform cloudflare|node` decides when both could apply). Exit codes: 0 done, 1 failed,
+2 a usage error.
+
+| Command | Does |
+| --- | --- |
+| `kiwi connect [--origin <url>] [--installation <id>] [--repository <owner/name>] [--connect-url <url>] [--data-dir <dir>] [--deploy] [--timeout <seconds>]` | Registers the deployment with Kiwi Connect: GitHub's device flow, the choice of an installation you administer and its repository, a new key (`KIWI_CONNECT_KEY`), the forge variables, a wait (default 900 s) until `<origin>/connect/verify` answers with the key, then the registration. `--deploy` runs `wrangler deploy` after writing the variables. |
+| `kiwi token create --agent <id> --scopes <a,b> --days <n> [--client <id>]` | Issues an agent's Kiwi token through `kiwi_admin` (1 to 365 days); the token alone on standard output. |
+| `kiwi token list [--owner <id>] [--json]`, `kiwi token revoke <id>` | Lists or revokes tokens through `kiwi_admin`. |
+| `kiwi secret set <NAME>` | Sets a secret from standard input or a prompt without echo: `KIWI_USER_*`, `KIWI_GITHUB_APP_KEY`, `KIWI_GITHUB_CLIENT_SECRET`, `KIWI_GITHUB_WEBHOOK_SECRET`, and on Node `KIWI_S3_SECRET_ACCESS_KEY`, `KIWI_EMBED_API_KEY`, `KIWI_RERANK_API_KEY`. |
+| `kiwi serve [--env-file <path>] [--port 8787] [--host 127.0.0.1]`, `kiwi serve --stdio --principal <id> [--client cli]` | Runs the Node server; the file's variables fill in what the environment lacks. |
+| `kiwi upgrade [--tag vX.Y.Z] [--repository <owner/name>]` | In a clean copy of the repository: fetches the release's tag (default the latest), merges it into a new branch `kiwi-upgrade/<tag>` and prints the changes. Never deploys. |
+
+The `token` commands call `<origin>/mcp` (`--origin`, else `KIWI_ORIGIN` from the
+environment, `wrangler.jsonc` or `--env-file`) with `KIWI_ADMIN_TOKEN` when it is set,
+and otherwise sign the admin in through the browser with the CLI's OAuth client
+`https://kiwi.cooly.me/cli/client.json` (`--client-id` names another), which
+`principals.yaml` lists with `admin: true`.
+
+## Authoring command line
 
 The `kiwi` CLI (`cargo install --path crates/kiwi-cli`) is for authors and CI. Each
 command takes the corpus directory (default `.`) and:
