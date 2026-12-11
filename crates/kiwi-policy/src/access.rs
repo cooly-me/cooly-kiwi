@@ -172,6 +172,11 @@ impl KiwiOwners {
             .filter(move |rule| rule.matchers.iter().any(|m| m.is_match(path)))
     }
 
+    /// Every access declaration the rules make, in rule order (duplicates kept).
+    pub fn declarations(&self) -> impl Iterator<Item = &AccessDecl> {
+        self.rules.iter().filter_map(|rule| rule.decl.as_ref())
+    }
+
     /// Number of rules.
     pub fn len(&self) -> usize {
         self.rules.len()

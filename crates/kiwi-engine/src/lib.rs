@@ -26,6 +26,8 @@ pub mod logical;
 pub mod merge;
 pub mod passages;
 pub mod plan;
+#[cfg(feature = "compile")]
+pub mod propose;
 pub mod snapshot;
 
 pub use assemble::{
