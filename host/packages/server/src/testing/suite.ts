@@ -54,7 +54,9 @@ export async function harnessSecrets(): Promise<Record<string, string>> {
 const CIMD = "https://client.example/kiwi.json";
 const CIMD_PUBLIC = "https://narrow.example/kiwi.json";
 const CIMD_UNLISTED = "https://unlisted.example/kiwi.json";
-const REDIRECT = "https://client.example/callback";
+/** A native client's loopback redirect, and a web client's. */
+const REDIRECT = "http://127.0.0.1:43123/callback";
+const WEB_REDIRECT = "https://client.example/callback";
 
 export const SUITE_PRINCIPALS = `
 principals:
@@ -126,7 +128,7 @@ async function cimdDocument(harness: ServerHarness, url: string): Promise<void> 
   await harness.serveCimd(url, {
     client_id: url,
     client_name: "Test client",
-    redirect_uris: [REDIRECT],
+    redirect_uris: [REDIRECT, WEB_REDIRECT],
     token_endpoint_auth_method: "none",
     grant_types: ["authorization_code", "refresh_token"],
     response_types: ["code"],
@@ -138,12 +140,13 @@ async function authorize(
   harness: ServerHarness,
   clientId: string,
   scope: string,
+  redirectUri = REDIRECT,
 ): Promise<{ redirect: URL; verifier: string }> {
   const verifier = randomToken(32);
   const url = new URL(`${harness.origin}/authorize`);
   url.searchParams.set("response_type", "code");
   url.searchParams.set("client_id", clientId);
-  url.searchParams.set("redirect_uri", REDIRECT);
+  url.searchParams.set("redirect_uri", redirectUri);
   url.searchParams.set("scope", scope);
   url.searchParams.set("state", "client-state");
   url.searchParams.set("code_challenge", await pkceChallenge(verifier));
@@ -410,6 +413,23 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
           expect(refused.headers.get("location")).toBeNull();
         }
         expect(harness.connect.seen.filter((path) => path === "/login").length).toBe(logins);
+        // An admin-capable client gets kiwi:admin only through a loopback redirect; through a
+        // web redirect it is refused on the spot, and signs in without the admin scope.
+        const web = new URL(`${harness.origin}/authorize`);
+        web.searchParams.set("response_type", "code");
+        web.searchParams.set("client_id", CIMD);
+        web.searchParams.set("redirect_uri", WEB_REDIRECT);
+        web.searchParams.set("scope", "kiwi:read kiwi:admin");
+        web.searchParams.set("state", "s");
+        web.searchParams.set("code_challenge", await pkceChallenge(randomToken(32)));
+        web.searchParams.set("code_challenge_method", "S256");
+        web.searchParams.set("resource", `${harness.origin}/mcp`);
+        const adminOverWeb = await harness.fetch(new Request(web, { redirect: "manual" }));
+        expect(adminOverWeb.status).toBe(400);
+        expect(adminOverWeb.headers.get("location")).toBeNull();
+        expect(harness.connect.seen.filter((path) => path === "/login").length).toBe(logins);
+        const readOverWeb = await authorize(harness, CIMD, "kiwi:read", WEB_REDIRECT);
+        expect(readOverWeb.redirect.origin + readOverWeb.redirect.pathname).toBe(WEB_REDIRECT);
         // There is no dynamic client registration.
         const registered = await harness.fetch(
           new Request(`${harness.origin}/oauth/register`, {

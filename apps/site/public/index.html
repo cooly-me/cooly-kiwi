@@ -325,8 +325,9 @@
               <li>
                 <h3>Connect the deployment</h3>
                 <p>
-                  <code>npx kiwi connect</code> signs you in to GitHub with a device code, proves
-                  you administer the installation, and registers your deployment with Kiwi Connect.
+                  In your copy of the repository, <code>npx @cooly/kiwi connect</code> signs you in
+                  to GitHub with a device code, gives the Worker its key, waits until it serves the
+                  key, and registers your deployment with Kiwi Connect.
                 </p>
               </li>
               <li>
@@ -343,7 +344,10 @@
             <div class="consoles">
               <figure class="panel console">
                 <figcaption class="panel-head"><span>Register the deployment</span></figcaption>
-                <pre data-copy="npx kiwi connect"><span class="p">$ </span>npx kiwi connect</pre>
+                <pre
+                  data-copy="npx @cooly/kiwi connect --origin https://kiwi.example.com"
+                ><span class="p">$ </span>npx @cooly/kiwi connect \
+    --origin https://kiwi.example.com</pre>
               </figure>
               <figure class="panel console">
                 <figcaption class="panel-head"><span>Claude Code</span></figcaption>
@@ -400,10 +404,12 @@ admins: [alice]</pre>
           </div>
           <figure class="panel console">
             <figcaption class="panel-head"><span>One process</span></figcaption>
-            <pre><span class="c"># forge and secrets: docs/deploy.md</span>
-<span class="p">$ </span>export KIWI_ORIGIN=https://kiwi.example.com
-<span class="p">$ </span>export KIWI_DATA_DIR=/var/lib/kiwi
-<span class="p">$ </span>node kiwi-node.mjs --port 8787</pre>
+            <pre><span class="c"># variables: deploy/node/kiwi.env.example</span>
+<span class="p">$ </span>npx @cooly/kiwi serve --env-file kiwi.env
+<span class="c"># or the container</span>
+<span class="p">$ </span>docker build -t kiwi .
+<span class="p">$ </span>docker run -p 8787:8787 -v kiwi-data:/data \
+    --env-file kiwi.env kiwi</pre>
           </figure>
         </div>
       </section>

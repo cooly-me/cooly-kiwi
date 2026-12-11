@@ -1,0 +1,92 @@
+name: release
+
+# Releases Kiwi from the commit this runs on (main, or a release-prep branch):
+#
+# 1. builds the engine's wasm modules and records each file's SHA-256 in
+#    host/packages/engine-wasm/wasm.lock, keyed by the fingerprint of the sources;
+# 2. commits the lock on top of that commit and tags the result v<version>, so the released
+#    tree carries the hashes `pnpm build` checks every download against;
+# 3. publishes the release with the modules as assets, each with a build-provenance
+#    attestation (`gh attestation verify <file> --repo cooly-me/cooly-kiwi`);
+# 4. opens a pull request that brings the lock back to the branch it ran on.
+#
+# Every action is pinned to a commit.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version to release, X.Y.Z (the tag is vX.Y.Z)"
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: release v${{ inputs.version }}
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ inputs.version }}
+      TAG: v${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check the version
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "not X.Y.Z: $VERSION"; exit 1; }
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+      - name: Check the tag is new and the packages carry the version
+        run: |
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then echo "$TAG exists"; exit 1; fi
+          for manifest in host/packages/*/package.json; do
+            grep -q "\"version\": \"$VERSION\"" "$manifest" || { echo "$manifest is not $VERSION"; exit 1; }
+          done
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+        with:
+          toolchain: "1.95"
+          targets: wasm32-unknown-unknown
+      - name: Read the locked wasm-bindgen version
+        run: >-
+          echo "WASM_BINDGEN_VERSION=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock
+          | sed -n 's/^version = "\(.*\)"$/\1/p')" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        with:
+          tool: wasm-bindgen@${{ env.WASM_BINDGEN_VERSION }}
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @kiwi/engine-wasm build
+      - run: node host/packages/engine-wasm/scripts/fetch.mjs --write-lock "$VERSION"
+      - name: Commit the lock and tag the release commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add host/packages/engine-wasm/wasm.lock
+          git commit -m "chore(release): the engine's wasm lock of $TAG"
+          git tag -a "$TAG" -m "Kiwi $TAG"
+          git push origin "refs/tags/$TAG"
+      - run: node host/packages/engine-wasm/scripts/fetch.mjs --stage "$RUNNER_TEMP/assets"
+      - uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: ${{ runner.temp }}/assets/*
+      - name: Publish the release
+        run: >-
+          gh release create "$TAG" "$RUNNER_TEMP"/assets/* --verify-tag --title "Kiwi $TAG"
+          --generate-notes
+      - name: Bring the lock back to ${{ github.ref_name }}
+        run: |
+          git push origin "HEAD:refs/heads/release/$TAG-lock"
+          gh pr create --base "${{ github.ref_name }}" --head "release/$TAG-lock" \
+            --title "chore(release): the engine's wasm lock of $TAG" \
+            --body "The wasm lock the $TAG release commit carries, so this branch's \`pnpm build\` downloads the released modules."

@@ -5,6 +5,7 @@ import { BlockList, isIP } from "node:net";
 import {
   Agent,
   buildConnector,
+  fetch as undiciFetch,
   getGlobalDispatcher,
   setGlobalDispatcher,
   type Dispatcher,
@@ -13,9 +14,11 @@ import {
 /**
  * The Node counterpart of Cloudflare's `global_fetch_strictly_public`: outbound `fetch`
  * reaches public addresses only, so a Client ID Metadata Document URL (or any other URL a
- * caller names) can never reach the host's own network. Hosts the operator configures (an
- * S3 endpoint, an OTLP collector, an identity provider on the private network) are listed
- * explicitly and connect as usual; that is how internal calls go "through bindings" here.
+ * caller names) can never reach the host's own network. Hosts the operator lists
+ * (`KIWI_INTERNAL_HOSTS`, an identity provider on the private network) connect as usual on
+ * the ports listed, and each endpoint the operator configures for one client (the S3
+ * bucket, the AI endpoints) is reached by that client's own fetch only (`endpointFetch`):
+ * that is how internal calls go "through bindings" here.
  */
 export class PublicAddressPolicy {
   readonly #blocked = new BlockList();
@@ -138,21 +141,75 @@ export function publicHttpAgents(): (protocol: string) => HttpAgent | HttpsAgent
     protocol === "http:" ? new HttpAgent({ lookup }) : new HttpsAgent({ lookup });
 }
 
+/** A host the operator lets connections reach, on one port or on the default ones. */
+export interface AllowedHost {
+  /** Lower case, an IPv6 address without brackets. */
+  readonly host: string;
+  /** `null`: the default ports, 80 and 443. */
+  readonly port: number | null;
+}
+
+function bare(host: string): string {
+  return host.replace(/^\[|\]$/g, "").toLowerCase();
+}
+
+/** Reads `host`, `host:port`, `[v6]` or `[v6]:port`. */
+export function parseAllowedHost(entry: string): AllowedHost {
+  const trimmed = entry.trim();
+  const v6 = /^\[([^\]]+)\](?::(\d+))?$/.exec(trimmed);
+  const plain = /^([^:[\]]+)(?::(\d+))?$/.exec(trimmed);
+  const match = v6 ?? plain;
+  const host = match?.[1];
+  const port = match?.[2];
+  if (host === undefined || (v6 === null && isIP(host) === 6)) {
+    throw new Error(`${entry} is not host, host:port or [v6]:port`);
+  }
+  const number = port === undefined ? null : Number(port);
+  if (number !== null && (!Number.isInteger(number) || number < 1 || number > 65_535)) {
+    throw new Error(`${entry} names no valid port`);
+  }
+  return { host: bare(host), port: number };
+}
+
+/** The host and port a URL connects to. */
+export function endpointHost(url: string): AllowedHost {
+  const parsed = new URL(url);
+  const port = parsed.port === "" ? (parsed.protocol === "https:" ? 443 : 80) : Number(parsed.port);
+  return { host: bare(parsed.hostname), port };
+}
+
+/** Whether a connection to `hostname:port` is one of `allowed`. */
+export function isAllowed(
+  allowed: readonly AllowedHost[],
+  hostname: string,
+  port: number,
+): boolean {
+  const host = bare(hostname);
+  return allowed.some(
+    (entry) =>
+      entry.host === host &&
+      (entry.port === null ? port === 80 || port === 443 : entry.port === port),
+  );
+}
+
+function portOf(options: { port: string; protocol: string }): number {
+  return options.port === "" ? (options.protocol === "https:" ? 443 : 80) : Number(options.port);
+}
+
 /**
- * An undici agent whose connections reach public addresses only, except to `allow`ed hosts.
- * Names are resolved once and every resolved address is checked, so DNS cannot point a
- * public name at a private address.
+ * An undici agent whose connections reach public addresses only, except to `allow`ed hosts
+ * and ports. Names are resolved once and every resolved address is checked, so DNS cannot
+ * point a public name at a private address.
  */
-export function strictlyPublicAgent(allow: readonly string[] = []): Agent {
+export function strictlyPublicAgent(allow: readonly AllowedHost[] = []): Agent {
   const policy = new PublicAddressPolicy();
-  const allowed = new Set(allow.map((host) => host.toLowerCase()));
   const publicLookup = publicLookupOf(policy);
   const open = buildConnector({});
   const checked = buildConnector({ lookup: publicLookup as never });
   return new Agent({
     connect: (options, callback) => {
-      const host = options.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-      if (allowed.has(host)) {
+      const host = bare(options.hostname);
+      if (isAllowed(allow, host, portOf(options))) {
         open(options, callback);
       } else if (isIP(host) !== 0 && !policy.isPublic(host)) {
         callback(new NotPublicError(`${host} is not a public address`), null);
@@ -164,11 +221,23 @@ export function strictlyPublicAgent(allow: readonly string[] = []): Agent {
 }
 
 /**
- * Makes the process's `fetch` strictly public (with `allow`ed hosts), and tells the OAuth
- * library so, which enables Client ID Metadata Documents exactly as the compatibility flag
- * does on Cloudflare. Returns a function that restores the previous dispatcher.
+ * A `fetch` for one client the operator configured (the S3 bucket, an embedding or rerank
+ * endpoint): it reaches that endpoint's host and port wherever it is, and everything else
+ * strictly publicly. No other caller gets the exception.
  */
-export function useStrictlyPublicFetch(allow: readonly string[] = []): () => void {
+export function endpointFetch(endpoint: string): typeof globalThis.fetch {
+  const dispatcher = strictlyPublicAgent([endpointHost(endpoint)]);
+  return ((input: Parameters<typeof undiciFetch>[0], init?: Parameters<typeof undiciFetch>[1]) =>
+    undiciFetch(input, { ...init, dispatcher })) as unknown as typeof globalThis.fetch;
+}
+
+/**
+ * Makes the process's `fetch` strictly public (with `allow`ed hosts and ports), and tells
+ * the OAuth library so, which enables Client ID Metadata Documents exactly as the
+ * compatibility flag does on Cloudflare. Returns a function that restores the previous
+ * dispatcher.
+ */
+export function useStrictlyPublicFetch(allow: readonly AllowedHost[] = []): () => void {
   const previous: Dispatcher = getGlobalDispatcher();
   setGlobalDispatcher(strictlyPublicAgent(allow));
   const runtime = globalThis as {

@@ -145,7 +145,7 @@ export async function registerDeployment(options: {
 }
 
 /**
- * What `npx kiwi connect` runs once the deployment already holds `key` (generated with
+ * What `npx @cooly/kiwi connect` runs once the deployment already holds `key` (generated with
  * `generateDeploymentKey` and stored as its secret) and answers `VERIFY_PATH` with it:
  * GitHub's device flow (the person approves in their browser), then the registration,
  * during which Connect asks the deployment to prove it holds the key.

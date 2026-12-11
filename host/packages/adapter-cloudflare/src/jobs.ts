@@ -19,6 +19,7 @@ import {
 } from "@kiwi/ports";
 import type { KiwiEnv } from "./env.js";
 import { JobIndex, statusOf } from "./job-index.js";
+import { residentEnv } from "./jurisdiction.js";
 
 /** Marks a step outcome that fails the job without retries. */
 const FATAL = "\u0000kiwi:fatal:";
@@ -49,7 +50,7 @@ export class KiwiJobsWorkflow extends WorkflowEntrypoint<KiwiEnv, JobParams> {
   readonly #byKind: ReadonlyMap<string, JobDefinition>;
 
   constructor(ctx: ExecutionContext, env: KiwiEnv, definitions: readonly JobDefinition[]) {
-    super(ctx, env);
+    super(ctx, residentEnv(env));
     this.#byKind = definitionsByKind(definitions);
   }
 

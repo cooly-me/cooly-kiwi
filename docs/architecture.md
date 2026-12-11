@@ -28,7 +28,7 @@ release.
 ## Goals and bar
 
 - **Easy to host.** On Cloudflare: the Deploy button, install the Kiwi GitHub App on the
-  knowledge repository, `npx kiwi connect`. Self-hosted: one Node process (or container)
+  knowledge repository, `npx @cooly/kiwi connect`. Self-hosted: one Node process (or container)
   with a data directory or an S3 bucket. No web console; governance is code.
 - **Correct.** An incrementally built snapshot answers every tool byte-for-byte like a
   fresh build of the same commit, for every principal, whatever the shard layout, within
@@ -69,8 +69,9 @@ release.
 - **The server** is TypeScript and knows nothing about Cloudflare or Node; it talks to
   ports.
 - **The CLI** (`kiwi`, native Rust) is for authors and CI: `build`, `lint`, `check`,
-  `query`, `bench` on a directory or a commit. `npx kiwi` (TypeScript) operates a
-  deployment: `connect`, `token`, `secret`, `serve` (Node, HTTP or stdio), `upgrade`.
+  `query`, `bench` on a directory or a commit. The operator CLI (TypeScript, the `kiwi`
+  command of the `@cooly/kiwi` package, `npx @cooly/kiwi`) operates a deployment:
+  `connect`, `token`, `secret`, `serve` (Node, HTTP or stdio), `upgrade`.
 
 ## Repository layout
 
@@ -93,7 +94,7 @@ host/                      pnpm workspace
   packages/server          the platform-neutral server, and the suite every adapter runs it with
   packages/adapter-cloudflare   Worker entry, ShardDO, CorpusDO, Workflow, Queue consumers
   packages/adapter-node    Node entry: HTTP and stdio
-  packages/cli             npx kiwi
+  packages/cli             the operator CLI, `npx @cooly/kiwi`
 apps/
   connect                  Kiwi Connect (a Cloudflare Worker run by the Kiwi project)
   site                     the landing page (static)
@@ -539,9 +540,14 @@ Cloudflare-specific notes:
   changes, and deliveries to a removed destination are dropped.
 - **Workers AI** is an account-wide quota: queries and backfills take separate lanes, and a
   backfill is throttled first.
-- **Jurisdiction** (`eu`, `us`, `fedramp`) applies to R2 and Durable Object storage only;
-  with it set, Workers AI is off by default and an in-region OpenAI-compatible endpoint can
-  be configured.
+- **Jurisdiction**: `KIWI_JURISDICTION` (`eu`, `us`, `fedramp`) restricts every Kiwi
+  Durable Object to it (`residentEnv` applies it to the bindings wherever ports are built),
+  and the R2 bucket and the Workflow are created in the same one (their bindings'
+  `jurisdiction`). The bucket (`residency.json`) and each corpus coordinator record it on
+  the first call, and a coordinator refuses to serve when the records and the configuration
+  disagree.
+  With a jurisdiction, Workers AI is off unless `KIWI_WORKERS_AI` is `on`, so Kiwi answers
+  lexically and sends no text to a model.
 
 ## Identity
 
@@ -589,7 +595,7 @@ Two kinds of principal, three credentials, one access token on the wire.
   coordinator, scoped (`kiwi:read`, `kiwi:propose`, `kiwi:ingest:<corpus>`,
   `kiwi:label:<l>`, `kiwi:admin`), expiring (required; personal tokens at most 90 days),
   owned, last use recorded, revocable at once. Issued through MCP (`kiwi_token` for a
-  person's own, `kiwi_admin` for agents) or `npx kiwi token`. Accepted on `/mcp` and the
+  person's own, `kiwi_admin` for agents) or `npx @cooly/kiwi token`. Accepted on `/mcp` and the
   ingest API through `resolveExternalToken` (the ingest API takes Kiwi tokens only). A token
   never holds more than the credential that issued it: its scopes are within the issuer's,
   it keeps the issuing credential's client (`kiwi:client:<stamp>`, a hash of the listed
@@ -630,7 +636,7 @@ Builds, checks and proposals honour GitHub's rate limits: a short wait (`retry-a
 until `x-ratelimit-reset`, with a margin that grows per attempt) is sat out in the request,
 a longer one fails the step, which the job retries later.
 
-Registration has no web page: `npx kiwi connect` runs GitHub's device flow to prove the
+Registration has no web page: `npx @cooly/kiwi connect` runs GitHub's device flow to prove the
 person administers the installation, then registers the deployment's URL and public key.
 Every token Connect mints is audited and visible to the deployment through `kiwi_admin`.
 If Connect is down, builds, proposals and new sign-ins pause and queries keep working; the
@@ -686,7 +692,7 @@ Three streams, three open standards, never mixed:
   `kiwi.lint.findings`, `kiwi.ingest.rejected`, `kiwi.reconcile.done`, `kiwi.ai.degraded`,
   `kiwi.token.expiring`, `kiwi.token.revoked`, `kiwi.connect.token_minted`.
 - **Turning it on remotely**: destinations live in `kiwi.toml` (reviewed, applied with the
-  next snapshot, no redeploy); their secrets are platform secrets set with `npx kiwi secret
+  next snapshot, no redeploy); their secrets are platform secrets set with `npx @cooly/kiwi secret
   set`. `kiwi_admin telemetry pause|resume <destination>` is an audited kill switch that
   expires after 24 hours. Paused means "later": the destination's events stay on the bus,
   retried with backoff (`TELEMETRY_DELIVERY`: twelve attempts over about 27 hours, so they
@@ -713,8 +719,8 @@ Three streams, three open standards, never mixed:
 - **Deployment configuration**: hostname (`KIWI_ORIGIN`), the corpus (`KIWI_CORPUS_NAME`;
   `KIWI_CORPUS` is the coordinator's binding), the forge (`KIWI_FORGE`, `KIWI_CONNECT_URL`,
   `KIWI_INSTALLATION_ID`, or an own App's ids), the knowledge repository (`KIWI_REPOSITORY`,
-  `owner/name`) and the branch served (`KIWI_BRANCH`, default `main`), jurisdiction, platform
-  secrets. On Cloudflare this is the Worker's configuration; on Node, environment variables.
+  `owner/name`) and the branch served (`KIWI_BRANCH`, default `main`), the jurisdiction
+  (`KIWI_JURISDICTION`), platform secrets. On Cloudflare this is the Worker's configuration; on Node, environment variables.
   The embedder is the policy's principal `plugin:embedder`.
 
 ## What 0.3 removes

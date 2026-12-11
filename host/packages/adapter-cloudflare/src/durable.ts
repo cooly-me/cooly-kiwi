@@ -20,6 +20,7 @@ import {
 } from "@kiwi/ports";
 import { R2BlobStore } from "./blob-r2.js";
 import type { KiwiEnv } from "./env.js";
+import { ResidencyError, assertResidency } from "./residency.js";
 import { DurableSqlStore } from "./sql.js";
 
 /** The RPC surface both Kiwi Durable Objects expose: one versioned call. */
@@ -58,16 +59,30 @@ export function createShardDO(engines: ShardEngineFactory): typeof DurableObject
   };
 }
 
-/** The `CorpusDO` class: one object per corpus, its coordinator. */
+/**
+ * The `CorpusDO` class: one object per corpus, its coordinator. Before its first call it
+ * checks the deployment's residency (`assertResidency`) and refuses every call on a mismatch.
+ */
 export class CorpusDO extends DurableObject<KiwiEnv> implements KiwiActorStub<CoordinatorRequest> {
   readonly #core: CoordinatorCore;
+  #resident: Promise<void> | null = null;
 
   constructor(ctx: DurableObjectState, env: KiwiEnv) {
     super(ctx, env);
     this.#core = new CoordinatorCore(new DurableSqlStore(ctx.storage), new SystemClock());
   }
 
-  call(request: CoordinatorRequest): Promise<RpcResult<unknown>> {
+  async call(request: CoordinatorRequest): Promise<RpcResult<unknown>> {
+    // The workers types predate `DurableObjectId.jurisdiction`, which the runtime sets.
+    const id = this.ctx.id as DurableObjectId & { readonly jurisdiction?: string };
+    // A refusal stands for the object's lifetime; a failure to read the records is retried.
+    this.#resident ??= assertResidency(this.env, this.ctx.storage, id.jurisdiction).catch(
+      (error: unknown) => {
+        if (!(error instanceof ResidencyError)) this.#resident = null;
+        throw error;
+      },
+    );
+    await this.#resident;
     return this.#core.dispatch(request);
   }
 }

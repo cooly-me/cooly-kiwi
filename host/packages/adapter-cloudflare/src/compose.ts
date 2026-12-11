@@ -24,6 +24,7 @@ import { DurableCorpusCoordinator, DurableShardHost } from "./durable.js";
 import type { KiwiEnv } from "./env.js";
 import { QueueEventBus } from "./events.js";
 import { JobIndex } from "./job-index.js";
+import { residentEnv } from "./jurisdiction.js";
 import { WorkflowJobRunner } from "./jobs.js";
 import { WorkerSecrets } from "./secrets.js";
 import { WorkersTelemetry } from "./telemetry.js";
@@ -61,11 +62,15 @@ export interface WorkerComposition {
   readonly vars?: Readonly<Record<string, string>>;
 }
 
-/** The components of one invocation, with the job runner bound to the Workflow. */
+/**
+ * The components of one invocation, with the job runner bound to the Workflow, over the
+ * bindings with the deployment's jurisdiction applied (`residentEnv`).
+ */
 export function wasmWorkerComponents(
-  env: KiwiEnv,
+  bindings: KiwiEnv,
   composition: WorkerComposition,
 ): WorkerComponents & { readonly orchestration: BuildOrchestration } {
+  const env = residentEnv(bindings);
   const engine = new WasmEngine(
     composition.module,
     composition.query === undefined ? {} : { query: composition.query.engine },

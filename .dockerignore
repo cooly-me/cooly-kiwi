@@ -1,0 +1,9 @@
+.git
+**/node_modules
+**/dist
+**/.wrangler
+target
+bench
+fixtures
+host/packages/adapter-node/wasm
+host/packages/cli/wasm

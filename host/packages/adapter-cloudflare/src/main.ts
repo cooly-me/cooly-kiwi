@@ -1,5 +1,5 @@
 /**
- * The deployment's module (`main` in wrangler.template.jsonc): the Worker entry and every
+ * The deployment's module (`main` in the repository root's wrangler.jsonc): the Worker entry and every
  * class over the engine's wasm build module. Everything is built per invocation from the
  * bindings, so nothing here holds state.
  */

@@ -7,7 +7,7 @@ import {
 } from "@kiwi/engine";
 import { sha256Hex, type CorpusClient } from "@kiwi/ports";
 import { z } from "zod";
-import { tokenClient } from "./scopes.js";
+import { SCOPES, tokenClient } from "./scopes.js";
 
 /**
  * The props an OAuth grant carries (set at sign-in, encrypted by the OAuth library): the
@@ -121,6 +121,36 @@ export function personOf(
  */
 export function listedClient(directory: Directory, clientId: string): ClientGrant | null {
   return directory.clients.find((client) => client.id === clientId) ?? null;
+}
+
+/** Whether a redirect URI is a loopback one (RFC 8252): http to 127.0.0.0/8, `::1` or `localhost`. */
+export function isLoopbackRedirect(uri: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(uri);
+  } catch {
+    return false;
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  return (
+    url.protocol === "http:" &&
+    (host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host))
+  );
+}
+
+/**
+ * Whether an authorization would hand `kiwi:admin` to a redirect that leaves the admin's own
+ * machine. An admin-capable client is listed by a metadata document someone else serves, and
+ * that someone could add a redirect of their own to it; the admin scope therefore travels only
+ * to a loopback redirect (a native client such as Claude Code or the Kiwi CLI). The same
+ * client still signs in elsewhere without it.
+ */
+export function adminRedirectRefused(
+  client: ClientGrant,
+  scopes: readonly string[],
+  redirectUri: string,
+): boolean {
+  return client.admin === true && scopes.includes(SCOPES.admin) && !isLoopbackRedirect(redirectUri);
 }
 
 /** The short, scope-safe name of a client a Kiwi token is stamped with (`kiwi:client:<it>`). */

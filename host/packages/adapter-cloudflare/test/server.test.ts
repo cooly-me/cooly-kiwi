@@ -55,7 +55,7 @@ describeKiwiServer("Cloudflare", async (): Promise<ServerHarness> => {
     }
     return new Response(null, { status: 404 });
   };
-  // max_retries as in wrangler.template.jsonc.
+  // max_retries as in the repository root's wrangler.jsonc.
   const queue = new ManualQueue({ maxRetries: 15 });
   const deployment = (originOf: string): KiwiEnv =>
     ({
