@@ -332,9 +332,10 @@
               <li>
                 <h3>Add Kiwi to your agent</h3>
                 <p>
-                  In Claude Code, add the deployment's <code>/mcp</code> URL; in claude.ai, add it
-                  as a custom connector. List the agent's client in
-                  <code>.kiwi/principals.yaml</code>; people sign in with GitHub.
+                  Only clients listed in <code>.kiwi/principals.yaml</code> may sign in: list Claude
+                  Code by its client metadata URL, then add the deployment's <code>/mcp</code> URL.
+                  For claude.ai or another agent, list that client's metadata URL the same way.
+                  People sign in with GitHub.
                 </p>
               </li>
             </ol>
@@ -353,12 +354,16 @@
               </figure>
               <figure class="panel console">
                 <figcaption class="panel-head"><span>.kiwi/principals.yaml</span></figcaption>
-                <pre><span class="c"># who may sign in, and in which groups</span>
+                <pre
+                  data-copy="principals:&#10;  - id: alice&#10;    sso: true&#10;    github: 583231&#10;    groups: [eng]&#10;clients:&#10;  - id: https://claude.ai/oauth/claude-code-client-metadata&#10;admins: [alice]"
+                ><span class="c"># who may sign in, and through which clients</span>
 principals:
   - id: alice
     sso: true
     github: 583231
     groups: [eng]
+clients:
+  - id: https://claude.ai/oauth/claude-code-client-metadata
 admins: [alice]</pre>
               </figure>
               <p class="note">

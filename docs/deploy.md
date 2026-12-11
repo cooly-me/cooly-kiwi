@@ -383,10 +383,20 @@ The MCP endpoint is `https://kiwi.example.com/mcp`. People's agents sign in with
 
 Only clients listed under `clients` in `.kiwi/principals.yaml` may authorize; there is no
 consent page and no dynamic client registration, so the list is the consent, given in
-review. A client is listed by the URL of its client metadata document (CIMD), or by the
-client id an admin creates with `kiwi_admin` (`action: "register_client"`, with
-`client_name` and `redirect_uris`), which answers the id to list. A client that may carry
-an admin's rights says `admin: true`.
+review. A client is listed by the URL of its client metadata document (CIMD). Claude
+Code's is `https://claude.ai/oauth/claude-code-client-metadata`, so listing it is all the first
+client needs:
+
+```yaml
+clients:
+  - id: https://claude.ai/oauth/claude-code-client-metadata
+    admin: true   # only if admins act through it
+```
+
+List claude.ai or any other client by its own CIMD URL. A client without one gets an id an
+admin creates with `kiwi_admin` (`action: "register_client"`, with `client_name` and
+`redirect_uris`), which answers the id to list. A client that may carry an admin's rights
+says `admin: true`.
 
 Autonomous agents use Kiwi tokens: an admin issues one with `kiwi_admin`
 (`action: "issue_token"`, for an agent principal with `kind: agent` and an `owner`), and

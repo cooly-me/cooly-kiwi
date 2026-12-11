@@ -112,9 +112,18 @@ both the authorization server and the MCP resource, `https://<your deployment>/m
 
 There is no consent page and no dynamic client registration: only a client listed under
 `clients` in `.kiwi/principals.yaml` may sign anyone in. List a client by the URL of its
-client metadata document (CIMD) when it publishes one, or by a client id an admin
-registers with `kiwi_admin register_client`. The person must be listed too, with
-`sso: true`. Autonomous agents (a bot, CI, a scheduled job) use Kiwi tokens an admin
+client metadata document (CIMD). Claude Code's is
+`https://claude.ai/oauth/claude-code-client-metadata`, so the first client needs nothing
+but this entry:
+
+```yaml
+clients:
+  - id: https://claude.ai/oauth/claude-code-client-metadata
+```
+
+For claude.ai or any other client, list its CIMD URL the same way; a client without one
+gets an id an admin registers with `kiwi_admin register_client`. The person must be
+listed too, with `sso: true`. Autonomous agents (a bot, CI, a scheduled job) use Kiwi tokens an admin
 issues; a person can issue a token of their own for a client without OAuth.
 
 ## The tools

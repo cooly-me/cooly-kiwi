@@ -102,7 +102,8 @@ principals:
     owner: alice                # the person answerable for it (required)
     groups: [eng]
 clients:                        # the only clients that sign anyone in
-  - id: claude-code             # a pre-registered id or a CIMD URL; no `labels`: no limit
+  - id: https://claude.ai/oauth/claude-code-client-metadata
+                                # Claude Code's CIMD URL (or a registered id); no `labels`: no limit
     admin: true                 # may carry kiwi:admin for an admin (default false)
   - id: summarizer
     labels: [public, internal]  # the most this client reads for anyone
