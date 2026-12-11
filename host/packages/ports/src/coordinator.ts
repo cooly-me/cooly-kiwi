@@ -92,11 +92,23 @@ export interface CorpusClient {
 
   // --- The deny-list, checked on every request. ---
 
-  /** Denies a subject (`token:<id>`, `principal:<id>`, `client:<id>`) until `until`. */
+  /**
+   * Denies a subject (`token:<id>`, `principal:<id>`, `client:<id>`, `credential:<id>`, or
+   * `destination:<name>` for a paused telemetry destination) until `until`.
+   */
   deny(subject: string, until: number, reason: string): Promise<void>;
   allow(subject: string): Promise<boolean>;
   /** The subjects among `subjects` that are denied now. */
   denied(subjects: readonly string[]): Promise<readonly string[]>;
+
+  // --- Single-use ids (replay guards). ---
+
+  /**
+   * Records `key` as used until `until` (ms since the epoch). Resolves `true` the first time
+   * a key is claimed while unexpired and `false` after, atomically, so a signal or assertion
+   * id is accepted once across every isolate and process. Keys are 1 to 256 characters.
+   */
+  claim(key: string, until: number): Promise<boolean>;
 
   // --- Audit anchors. ---
 
@@ -214,6 +226,7 @@ export interface CoordinatorOps {
   deny: { args: { subject: string; until: number; reason: string }; result: null };
   allow: { args: { subject: string }; result: boolean };
   denied: { args: { subjects: readonly string[] }; result: readonly string[] };
+  claim: { args: { key: string; until: number }; result: boolean };
   anchorAudit: { args: { shard: number; receipt: AuditReceipt }; result: AnchorResult };
   anchors: {
     args: { shard: number; afterSeq: number; limit: number };
@@ -305,6 +318,9 @@ export class RpcCorpusClient implements CorpusClient {
   denied(subjects: readonly string[]): Promise<readonly string[]> {
     return this.#call("denied", { subjects });
   }
+  claim(key: string, until: number): Promise<boolean> {
+    return this.#call("claim", { key, until });
+  }
   anchorAudit(shard: number, receipt: AuditReceipt): Promise<AnchorResult> {
     return this.#call("anchorAudit", { shard, receipt });
   }
@@ -334,12 +350,20 @@ const COORDINATOR_SCHEMA: readonly Migration[] = Object.freeze([
       "CREATE TABLE anchors (shard INTEGER NOT NULL, seq INTEGER NOT NULL, count INTEGER NOT NULL, root TEXT NOT NULL, prev_chain TEXT NOT NULL, chain TEXT NOT NULL, anchored_at INTEGER NOT NULL, PRIMARY KEY (shard, seq)) WITHOUT ROWID",
     ]),
   }),
+  Object.freeze({
+    version: 2,
+    statements: Object.freeze([
+      "CREATE TABLE claims (key TEXT PRIMARY KEY, until INTEGER NOT NULL) WITHOUT ROWID",
+      "CREATE INDEX claims_until ON claims (until)",
+    ]),
+  }),
 ]);
 
 const LEASE_MIN_MS = 100;
 const LEASE_MAX_MS = 3_600_000;
 const COMMIT_PATTERN = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
-const SUBJECT_PATTERN = /^(token|principal|client|credential):[^\s]{1,256}$/;
+const SUBJECT_PATTERN = /^(token|principal|client|credential|destination):[^\s]{1,256}$/;
+const CLAIMS_SWEPT_PER_CLAIM = 16;
 const HEX64 = /^[0-9a-f]{64}$/;
 const SCOPE_PATTERN = /^kiwi:[a-z]+(:[A-Za-z0-9._-]+)?$/;
 
@@ -403,6 +427,8 @@ export class CoordinatorCore {
           return this.allow(request.subject);
         case "denied":
           return this.denied(request.subjects);
+        case "claim":
+          return this.claim(request.key, request.until);
         case "anchorAudit":
           return this.anchorAudit(request.shard, request.receipt);
         case "anchors":
@@ -768,6 +794,28 @@ export class CoordinatorCore {
           now,
         ).length > 0,
     );
+  }
+
+  // --- Single-use ids. ---
+
+  claim(key: string, until: number): boolean {
+    check(key.length >= 1 && key.length <= 256, "a claim key is 1 to 256 characters");
+    check(Number.isSafeInteger(until), "claim until a time");
+    const now = this.#clock.now();
+    return this.#sql.transaction(() => {
+      // Expired claims are swept a few at a time, so the table stays bounded without a task.
+      this.#sql.exec(
+        "DELETE FROM claims WHERE key IN (SELECT key FROM claims WHERE until <= ? LIMIT ?)",
+        now,
+        CLAIMS_SWEPT_PER_CLAIM,
+      );
+      const inserted = this.#sql.exec(
+        "INSERT INTO claims (key, until) VALUES (?, ?) ON CONFLICT (key) DO NOTHING RETURNING key",
+        key,
+        until,
+      );
+      return inserted.length > 0;
+    });
   }
 
   // --- Audit anchors. ---
