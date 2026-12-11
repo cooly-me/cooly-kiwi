@@ -1,4 +1,3 @@
-import { join } from "node:path";
 import {
   fetchConnectMetadata,
   generateDeploymentKey,
@@ -9,10 +8,10 @@ import {
 } from "@kiwi/connect-client";
 import { parse, positiveInteger } from "./args.js";
 import {
-  NODE_KEY_FILE,
   UsageError,
   dataDirOf,
   resolveTarget,
+  secretPath,
   setSecret,
   setVars,
   wrangler,
@@ -21,6 +20,7 @@ import { administeredInstallations, installationRepositories } from "./github.js
 import type { Io } from "./io.js";
 import { waitForProof } from "./proof.js";
 import { choose } from "./prompt.js";
+import { residencyProblems } from "./residency.js";
 
 /** The Kiwi project's Kiwi Connect. */
 export const DEFAULT_CONNECT_URL = "https://connect.kiwi.cooly.me";
@@ -34,9 +34,11 @@ const PLACEHOLDER_ORIGIN = "https://kiwi.example.com";
 export const CONNECT_HELP = `kiwi connect: register this deployment with Kiwi Connect
 
 Proves with GitHub's device flow that you administer an installation of the Cooly Kiwi
-App, gives the deployment a new key (Cloudflare: the Worker secret KIWI_CONNECT_KEY; Node:
-<data dir>/${NODE_KEY_FILE}), sets the forge variables, waits until the deployment answers
-/connect/verify with that key, and registers its origin and public key with Connect.
+App, gives the deployment a new key as KIWI_CONNECT_KEY_NEXT (Cloudflare: a Worker secret;
+Node: <data dir>/secrets/KIWI_CONNECT_KEY_NEXT), sets the forge variables, waits until the
+deployment answers /connect/verify with that key, registers its origin and public key with
+Connect, and only then makes it KIWI_CONNECT_KEY. Until then the deployment keeps signing
+with the key Connect knows.
 
 Options:
   --origin <url>          the deployment's https origin (default: KIWI_ORIGIN)
@@ -68,8 +70,15 @@ export async function connect(io: Io, args: readonly string[]): Promise<number> 
     config: values.config,
     envFile: values["env-file"],
   });
-  const keyFile =
-    target.kind === "node" ? join(dataDirOf(io, target, values["data-dir"]), NODE_KEY_FILE) : null;
+  const dataDir = target.kind === "node" ? dataDirOf(io, target, values["data-dir"]) : null;
+  if (target.kind === "cloudflare") {
+    const problems = residencyProblems((await io.readFile(target.config)) ?? "");
+    if (problems.length > 0) {
+      throw new UsageError(
+        `the data jurisdiction of ${target.config} is not consistent:\n  - ${problems.join("\n  - ")}`,
+      );
+    }
+  }
   const named = values.origin ?? target.vars.KIWI_ORIGIN;
   const origin = named === undefined ? null : parseDeploymentOrigin(named);
   if (origin === null || origin === PLACEHOLDER_ORIGIN) {
@@ -139,10 +148,14 @@ export async function connect(io: Io, args: readonly string[]): Promise<number> 
     KIWI_REPOSITORY: repository,
   };
   const privateJwk = JSON.stringify(key.privateJwk);
+  // The new key goes in beside the registered one: /connect/verify proves it, while every
+  // request to Connect keeps the key Connect knows until the registration succeeds.
+  await setSecret(io, target, "KIWI_CONNECT_KEY_NEXT", privateJwk, dataDir);
+  await setVars(io, target, forge);
   if (target.kind === "cloudflare") {
-    await setSecret(io, target, "KIWI_CONNECT_KEY", privateJwk);
-    await setVars(io, target, forge);
-    io.err(`Set the Worker secret KIWI_CONNECT_KEY and the forge variables in ${target.config}.`);
+    io.err(
+      `Set the Worker secret KIWI_CONNECT_KEY_NEXT and the forge variables in ${target.config}.`,
+    );
     if (values.deploy) {
       await wrangler(io, target, ["deploy"]);
       io.err("Deployed the Worker.");
@@ -151,11 +164,13 @@ export async function connect(io: Io, args: readonly string[]): Promise<number> 
         `Commit ${target.config} and push it (Workers Builds deploys it), or run npx wrangler deploy.`,
       );
     }
-  } else if (keyFile !== null) {
-    await io.writePrivateFile(keyFile, `${privateJwk}\n`);
-    await setVars(io, target, forge);
-    io.err(`Wrote the key to ${keyFile} and the forge variables to ${target.envFile}.`);
-    io.err("Restart Kiwi so it reads them (for example: sudo systemctl restart kiwi).");
+  } else if (dataDir !== null) {
+    io.err(
+      `Wrote the new key to ${secretPath(dataDir, "KIWI_CONNECT_KEY_NEXT")} and the forge variables to ${target.envFile}.`,
+    );
+    if (target.vars.KIWI_FORGE !== "connect") {
+      io.err("Restart Kiwi so it reads the variables (for example: sudo systemctl restart kiwi).");
+    }
   }
 
   io.err(`Waiting for ${origin} to answer /connect/verify with the new key…`);
@@ -171,21 +186,43 @@ export async function connect(io: Io, args: readonly string[]): Promise<number> 
   );
   if (!proven) {
     io.err(
-      `${origin} did not answer with the new key in time. Once it is deployed, run kiwi connect again.`,
+      `${origin} did not answer with the new key in time. Nothing is registered and the deployment keeps the key Connect knows; once it serves the variables, run kiwi connect again.`,
     );
     return 1;
   }
-  const registration = await registerDeployment({
-    connectUrl: metadata.issuer,
-    githubToken,
-    registration: {
-      installation_id: installation.id,
-      url: origin,
-      jwk: key.publicJwk,
-      redirect_uris: [`${origin}/oauth/callback`],
-    },
-    fetch,
-  });
+  let registration;
+  try {
+    registration = await registerDeployment({
+      connectUrl: metadata.issuer,
+      githubToken,
+      registration: {
+        installation_id: installation.id,
+        url: origin,
+        jwk: key.publicJwk,
+        redirect_uris: [`${origin}/oauth/callback`],
+      },
+      fetch,
+    });
+  } catch (error) {
+    io.err(
+      `Connect refused the registration: ${error instanceof Error ? error.message : String(error)}. The deployment keeps the key Connect knows; run kiwi connect again once the cause is fixed.`,
+    );
+    return 1;
+  }
+  try {
+    await setSecret(io, target, "KIWI_CONNECT_KEY", privateJwk, dataDir);
+    if (target.kind === "node" && dataDir !== null) {
+      await io.removeFile(secretPath(dataDir, "KIWI_CONNECT_KEY_NEXT"));
+    }
+  } catch (error) {
+    io.err(
+      `Connect registered the new key, but making it KIWI_CONNECT_KEY failed: ${error instanceof Error ? error.message : String(error)}. Requests to Connect are refused until it is set: run kiwi connect again, which registers another key.`,
+    );
+    return 1;
+  }
+  if (target.kind === "node") {
+    io.err("Restart Kiwi so it signs requests to Connect with the new key.");
+  }
   io.out(
     `Registered ${registration.url} for ${registration.account.login} (installation ${registration.installation_id}, key ${registration.kid}).`,
   );

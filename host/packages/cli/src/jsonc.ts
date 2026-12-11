@@ -107,8 +107,8 @@ function varsSpan(text: string): { start: number; end: number } | null {
   return null;
 }
 
-/** The configuration's `vars`, as strings. */
-export function readVars(text: string): Record<string, string> {
+/** The configuration's `vars` as written: a string, a number or a JSON value each. */
+function rawVars(text: string): Record<string, unknown> {
   const config = parseJsonc(text);
   if (typeof config !== "object" || config === null || Array.isArray(config)) {
     throw new JsoncError("the configuration is not an object");
@@ -118,12 +118,19 @@ export function readVars(text: string): Record<string, string> {
   if (typeof vars !== "object" || vars === null || Array.isArray(vars)) {
     throw new JsoncError("vars is not an object");
   }
+  return vars as Record<string, unknown>;
+}
+
+/** The configuration's string `vars` (the only kind Kiwi reads); others are left out. */
+export function readVars(text: string): Record<string, string> {
   return Object.fromEntries(
-    Object.entries(vars as Record<string, unknown>).map(([key, value]) => [key, String(value)]),
+    Object.entries(rawVars(text)).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string",
+    ),
   );
 }
 
-function render(vars: Readonly<Record<string, string>>, indent: string): string {
+function render(vars: Readonly<Record<string, unknown>>, indent: string): string {
   const lines = Object.entries(vars).map(
     ([key, value]) => `${indent}  ${JSON.stringify(key)}: ${JSON.stringify(value)},`,
   );
@@ -132,10 +139,11 @@ function render(vars: Readonly<Record<string, string>>, indent: string): string 
 
 /**
  * The configuration with `changes` merged into its `vars` (existing keys keep their place,
- * new ones are appended); the rest of the text is unchanged.
+ * new ones are appended, every other value is kept as written, numbers and JSON included);
+ * the rest of the text is unchanged.
  */
 export function withVars(text: string, changes: Readonly<Record<string, string>>): string {
-  const merged = { ...readVars(text), ...changes };
+  const merged = { ...rawVars(text), ...changes };
   const span = varsSpan(text);
   if (span === null) {
     const open = lex(text).find((token) => token.kind === "punct");

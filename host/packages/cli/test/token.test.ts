@@ -118,6 +118,12 @@ describe("kiwi token", () => {
         true,
       ),
     ];
+    // The standing token never goes to an origin a configuration file names.
+    expect(await cli(io, ["token", "list", "--owner", "release-bot"])).toBe(2);
+    expect(io.errors).toContain("KIWI_ADMIN_TOKEN goes only to a deployment you name");
+    expect(io.requests).toEqual([]);
+    io.env = { ...io.env, KIWI_ORIGIN: ORIGIN };
+    io.stdout.length = 0;
     expect(await cli(io, ["token", "list", "--owner", "release-bot"])).toBe(0);
     expect(io.stdout[1]).toBe(
       "0123456789abcdef01234567\trelease-bot\tagent\t2027-01-01T00:00:00.000Z\tnever\tactive\tkiwi:read",
@@ -146,10 +152,13 @@ describe("kiwi token", () => {
     let authorize: URL | null = null;
     io.onBrowser = (url) => {
       authorize = url;
+      const stray = new URL(url.searchParams.get("redirect_uri") ?? "");
+      stray.searchParams.set("code", "someone-elses");
+      stray.searchParams.set("state", "another-sign-in");
       const back = new URL(url.searchParams.get("redirect_uri") ?? "");
       back.searchParams.set("code", "the-code");
       back.searchParams.set("state", url.searchParams.get("state") ?? "");
-      return back;
+      return [stray, back];
     };
     const calls: Record<string, unknown>[] = [];
     io.routes = [
@@ -180,6 +189,23 @@ describe("kiwi token", () => {
     expect(started?.searchParams.get("scope")).toBe("kiwi:admin");
     expect(started?.searchParams.get("code_challenge_method")).toBe("S256");
     expect(calls[0]?.credential).toBe("Bearer oauth-access");
+  });
+
+  it("refuses OAuth metadata that sends the browser to another origin", async () => {
+    const io = new FakeIo();
+    io.files.set("/work/wrangler.jsonc", `{ "vars": { "KIWI_ORIGIN": "${ORIGIN}" } }`);
+    io.routes = [
+      on("GET", `${ORIGIN}/.well-known/oauth-authorization-server`, () =>
+        json({
+          issuer: ORIGIN,
+          authorization_endpoint: "https://phish.example/authorize",
+          token_endpoint: `${ORIGIN}/oauth/token`,
+        }),
+      ),
+    ];
+    expect(await cli(io, ["token", "list"])).toBe(1);
+    expect(io.errors).toContain("names an endpoint elsewhere");
+    expect(io.opened).toEqual([]);
   });
 
   it("refuses bad usage before calling anyone", async () => {

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, chown, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname } from "node:path";
 import { createInterface } from "node:readline";
@@ -15,6 +15,12 @@ export interface RunOptions {
   /** Written to the command's standard input, then closed. */
   readonly input?: string;
   readonly cwd?: string;
+}
+
+/** Who owns a file: its user and group ids. */
+export interface Owner {
+  readonly uid: number;
+  readonly gid: number;
 }
 
 /** A listener on the loopback address for one OAuth redirect. */
@@ -45,8 +51,17 @@ export interface Io {
   readFile(path: string): Promise<string | null>;
   /** Writes the file (its directory created). */
   writeFile(path: string, text: string): Promise<void>;
-  /** Writes the file (its directory created), readable by its owner only. */
-  writePrivateFile(path: string, text: string): Promise<void>;
+  /**
+   * Writes the file (its directory created, mode 700), readable by its owner only (mode 600).
+   * With `owner`, the file and its directory are given to that user and group.
+   */
+  writePrivateFile(path: string, text: string, owner?: Owner): Promise<void>;
+  /** Removes a file; nothing when it does not exist. */
+  removeFile(path: string): Promise<void>;
+  /** Who owns a path, `null` when it does not exist. */
+  ownerOf(path: string): Promise<Owner | null>;
+  /** This process's user id, `null` where there is none (Windows). */
+  uid(): number | null;
   /** Asks a question and returns the line typed. */
   ask(question: string): Promise<string>;
   /** Asks for a secret without echoing it. */
@@ -191,17 +206,26 @@ export function processIo(): Io {
       await mkdir(dirname(path), { recursive: true });
       await writeFile(path, text);
     },
-    writePrivateFile: async (path, text) => {
-      await mkdir(dirname(path), { recursive: true });
-      const existed = await stat(path).then(
-        () => true,
-        () => false,
-      );
+    writePrivateFile: async (path, text, owner) => {
+      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
       await writeFile(path, text, { mode: 0o600 });
-      if (existed) {
-        await chmod(path, 0o600);
+      await chmod(path, 0o600);
+      if (owner !== undefined) {
+        await chown(dirname(path), owner.uid, owner.gid);
+        await chown(path, owner.uid, owner.gid);
       }
     },
+    removeFile: (path) => rm(path, { force: true }),
+    ownerOf: async (path) => {
+      try {
+        const info = await stat(path);
+        return { uid: info.uid, gid: info.gid };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+      }
+    },
+    uid: () => process.getuid?.() ?? null,
     ask: (prompt) => question(prompt, false),
     askSecret: (prompt) => question(prompt, true),
     readStdin: () => readAll(process.stdin),

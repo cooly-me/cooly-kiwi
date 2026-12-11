@@ -45,6 +45,13 @@ export async function signIn(
   if (!metadata.success) {
     throw new SignInError(`${origin}'s OAuth metadata has an unexpected shape`);
   }
+  // The deployment is its own authorization server: its endpoints are on its origin (https,
+  // or loopback http for a local one), never a page elsewhere the browser would be sent to.
+  for (const endpoint of [metadata.data.authorization_endpoint, metadata.data.token_endpoint]) {
+    if (new URL(endpoint).origin !== origin) {
+      throw new SignInError(`${origin}'s OAuth metadata names an endpoint elsewhere: ${endpoint}`);
+    }
+  }
   const loopback = await io.listenLoopback();
   try {
     const redirectUri = `http://127.0.0.1:${loopback.port}/callback`;
@@ -64,9 +71,16 @@ export async function signIn(
     }).toString();
     io.err(`Sign in to ${origin} in your browser: ${authorize.toString()}`);
     await io.openBrowser(authorize.toString());
-    const callback = await loopback.next(SIGN_IN_MS);
-    if (callback.searchParams.get("state") !== state) {
-      throw new SignInError("the sign-in came back for another request");
+    // A redirect that does not carry this sign-in's state (another tab, a stray request to
+    // the port) is ignored: the sign-in waits on for its own until the time runs out.
+    const deadline = io.now() + SIGN_IN_MS;
+    let callback = await loopback.next(SIGN_IN_MS);
+    while (callback.searchParams.get("state") !== state) {
+      const left = deadline - io.now();
+      if (left <= 0) {
+        throw new SignInError("no sign-in arrived in time");
+      }
+      callback = await loopback.next(left);
     }
     const error = callback.searchParams.get("error");
     if (error !== null) {

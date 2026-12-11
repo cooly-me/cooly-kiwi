@@ -1,12 +1,14 @@
 /**
- * A Node deployment's environment file: `NAME=value` lines, as systemd's `EnvironmentFile=`
- * and `kiwi serve --env-file` read them. A value with anything but plain characters is
- * written in double quotes with `\\`, `\"` and `\n` escaped. Lines are updated in place, so
- * comments and the order stay as the person wrote them.
+ * A Node deployment's environment file: `NAME=value` lines, as systemd's `EnvironmentFile=`,
+ * `docker run --env-file` and `kiwi serve --env-file` read them. Docker takes a value
+ * verbatim and systemd strips quotes and whitespace and reads backslashes, so a value is
+ * written only when all of them read the same text: no quotes, backslashes, control
+ * characters or surrounding spaces. (Secrets, which can hold anything, are files under the
+ * data directory instead.) Lines are updated in place, so comments and the order stay as the
+ * person wrote them.
  */
 
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const PLAIN = /^[A-Za-z0-9_@%+=:,./-]*$/;
 
 export class EnvFileError extends Error {
   override readonly name = "EnvFileError";
@@ -45,9 +47,15 @@ export function parseEnvFile(text: string): Record<string, string> {
   return values;
 }
 
-export function formatValue(value: string): string {
-  if (PLAIN.test(value)) return value;
-  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n")}"`;
+/** The value as written: unchanged, or refused when the readers would not agree on it. */
+export function formatValue(name: string, value: string): string {
+  // eslint-disable-next-line no-control-regex
+  if (/["'\\\u0000-\u001f\u007f]/.test(value) || value.trim() !== value) {
+    throw new EnvFileError(
+      `${name}'s value cannot go in an environment file that systemd and Docker both read verbatim (quotes, backslashes, line breaks or surrounding spaces)`,
+    );
+  }
+  return value;
 }
 
 /** The file with each of `changes` set: its line replaced where it has one, appended otherwise. */
@@ -63,10 +71,10 @@ export function withEntries(text: string, changes: Readonly<Record<string, strin
     const value = found === null ? undefined : wanted.get(found[0]);
     if (found === null || value === undefined) return line;
     seen.add(found[0]);
-    return `${found[0]}=${formatValue(value)}`;
+    return `${found[0]}=${formatValue(found[0], value)}`;
   });
   for (const [name, value] of wanted) {
-    if (!seen.has(name)) updated.push(`${name}=${formatValue(value)}`);
+    if (!seen.has(name)) updated.push(`${name}=${formatValue(name, value)}`);
   }
   return `${updated.join("\n")}\n`;
 }

@@ -50,7 +50,7 @@ interface World {
 }
 
 /** Kiwi Connect, GitHub and the deployment, answering through the fake `Io`. */
-function world(io: FakeIo): World {
+function world(io: FakeIo, options: { refuseRegistration?: boolean } = {}): World {
   const registrations: unknown[] = [];
   let polls = 0;
   let verifies = 0;
@@ -102,6 +102,9 @@ function world(io: FakeIo): World {
     }),
     on("POST", `${CONNECT}/register`, async (request) => {
       expect(request.headers.get("authorization")).toBe("Bearer ghu_user");
+      if (options.refuseRegistration === true) {
+        return json({ error: "forbidden", message: "you do not own acme" }, 403);
+      }
       const body = (await request.json()) as Record<string, unknown>;
       registrations.push(body);
       const registration: Registration = {
@@ -127,29 +130,32 @@ function cli(io: FakeIo, args: string[]): Promise<number> {
 }
 
 describe("kiwi connect", () => {
-  it("registers a Cloudflare deployment once it proves the key the Worker secret holds", async () => {
+  it("registers a Cloudflare deployment's next key, then makes it the key it signs with", async () => {
     const io = new FakeIo();
     io.files.set("/work/wrangler.jsonc", CONFIG);
     const state = world(io);
-    let secret: string | null = null;
+    const secrets = new Map<string, string>();
+    const order: string[] = [];
     io.runner = (command, args, options) => {
       expect(command).toBe("npx");
-      expect(args).toEqual([
-        "wrangler",
+      const [, verb, action, name, flag, config] = args;
+      expect([verb, action, flag, config]).toEqual([
         "secret",
         "put",
-        "KIWI_CONNECT_KEY",
         "--config",
         "/work/wrangler.jsonc",
       ]);
-      secret = options.input ?? null;
+      secrets.set(name ?? "", options.input ?? "");
+      order.push(name ?? "");
       return { code: 0, stdout: "", stderr: "" };
     };
+    // The Worker proves KIWI_CONNECT_KEY_NEXT once it serves the forge variables.
     state.served = () => {
       const vars = readVars(io.files.get("/work/wrangler.jsonc") ?? "");
-      return secret === null || vars.KIWI_FORGE !== "connect"
+      const next = secrets.get("KIWI_CONNECT_KEY_NEXT");
+      return next === undefined || vars.KIWI_FORGE !== "connect"
         ? null
-        : { key: JSON.parse(secret) as JWK, installation: Number(vars.KIWI_INSTALLATION_ID) };
+        : { key: JSON.parse(next) as JWK, installation: Number(vars.KIWI_INSTALLATION_ID) };
     };
 
     expect(await cli(io, ["connect", "--installation", "202"])).toBe(0);
@@ -166,7 +172,10 @@ describe("kiwi connect", () => {
       KIWI_REPOSITORY: "acme/knowledge",
       KIWI_INSTALLATION_ID: "202",
     });
-    const privateJwk = JSON.parse(secret ?? "{}") as JWK;
+    // The registered key became KIWI_CONNECT_KEY only after Connect accepted it.
+    expect(order).toEqual(["KIWI_CONNECT_KEY_NEXT", "KIWI_CONNECT_KEY"]);
+    expect(secrets.get("KIWI_CONNECT_KEY")).toBe(secrets.get("KIWI_CONNECT_KEY_NEXT"));
+    const privateJwk = JSON.parse(secrets.get("KIWI_CONNECT_KEY") ?? "{}") as JWK;
     expect(typeof privateJwk.d).toBe("string");
     expect(state.registrations).toEqual([
       {
@@ -181,16 +190,39 @@ describe("kiwi connect", () => {
     expect(io.stdout.join("\n") + io.errors).not.toContain(String(privateJwk.d));
   });
 
-  it("writes a Node deployment's key into its data directory and its forge into the env file", async () => {
+  it("leaves the registered key in place when Connect refuses the new one", async () => {
     const io = new FakeIo();
+    io.files.set("/work/wrangler.jsonc", CONFIG);
+    const state = world(io, { refuseRegistration: true });
+    const order: string[] = [];
+    let next: string | null = null;
+    io.runner = (_command, args, options) => {
+      order.push(args[3] ?? "");
+      next = options.input ?? null;
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    state.served = () =>
+      next === null ? null : { key: JSON.parse(next) as JWK, installation: 202 };
+    expect(await cli(io, ["connect", "--installation", "202"])).toBe(1);
+    expect(order).toEqual(["KIWI_CONNECT_KEY_NEXT"]);
+    expect(io.errors).toContain("Connect refused the registration: you do not own acme");
+    expect(io.errors).toContain("keeps the key Connect knows");
+  });
+
+  it("writes a Node deployment's keys as files its service user owns, and its forge into the env file", async () => {
+    const io = new FakeIo();
+    io.processUid = 0;
+    io.owners.set("/var/lib/kiwi", { uid: 990, gid: 991 });
     io.files.set("/work/kiwi.env", `# Kiwi\nKIWI_ORIGIN=${ORIGIN}\nKIWI_DATA_DIR=/var/lib/kiwi\n`);
     const state = world(io);
+    const nextPath = "/var/lib/kiwi/secrets/KIWI_CONNECT_KEY_NEXT";
+    let proven: string | null = null;
     state.served = () => {
-      const key = io.files.get("/var/lib/kiwi/connect-key.jwk");
+      const key = io.files.get(nextPath);
       const vars = parseEnvFile(io.files.get("/work/kiwi.env") ?? "");
-      return key === undefined || vars.KIWI_FORGE !== "connect"
-        ? null
-        : { key: JSON.parse(key) as JWK, installation: Number(vars.KIWI_INSTALLATION_ID) };
+      if (key === undefined || vars.KIWI_FORGE !== "connect") return null;
+      proven = key;
+      return { key: JSON.parse(key) as JWK, installation: Number(vars.KIWI_INSTALLATION_ID) };
     };
     const code = await cli(io, [
       "connect",
@@ -204,8 +236,11 @@ describe("kiwi connect", () => {
       CONNECT,
     ]);
     expect(code).toBe(0);
-    expect(io.privateFiles).toContain("/var/lib/kiwi/connect-key.jwk");
-    expect(io.privateFiles).toContain("/work/kiwi.env");
+    const current = "/var/lib/kiwi/secrets/KIWI_CONNECT_KEY";
+    expect(io.files.get(current)).toBe(proven);
+    expect(io.files.has(nextPath)).toBe(false);
+    expect(io.privateFiles).toContain(current);
+    expect(io.owners.get(current)).toEqual({ uid: 990, gid: 991 });
     const vars = parseEnvFile(io.files.get("/work/kiwi.env") ?? "");
     expect(vars).toMatchObject({
       KIWI_FORGE: "connect",

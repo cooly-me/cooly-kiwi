@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { parseEnvFile, withEntries } from "../src/envfile.js";
+import { EnvFileError, parseEnvFile, withEntries } from "../src/envfile.js";
 import { readVars, stripJsonc, withVars } from "../src/jsonc.js";
 import { HELP, runCli } from "../src/main.js";
+import { residencyProblems } from "../src/residency.js";
 import type { NodeRunner } from "../src/serve.js";
 import { FakeIo, json, on } from "./fake-io.js";
 
@@ -42,6 +43,12 @@ describe("the Worker configuration file", () => {
     expect(updated.startsWith("// comment with { braces }")).toBe(true);
   });
 
+  it("keeps vars that are not strings as they are written", () => {
+    const updated = withVars('{ "vars": { "N": 3, "J": { "a": [1] }, "S": "s" } }', { S: "t" });
+    expect(JSON.parse(stripJsonc(updated))).toEqual({ vars: { N: 3, J: { a: [1] }, S: "t" } });
+    expect(readVars(updated)).toEqual({ S: "t" });
+  });
+
   it("adds a vars object where there is none", () => {
     const updated = withVars('// c\n{\n  "name": "kiwi"\n}\n', { A: "1" });
     expect(readVars(updated)).toEqual({ A: "1" });
@@ -49,17 +56,58 @@ describe("the Worker configuration file", () => {
 });
 
 describe("the environment file", () => {
-  it("round-trips quoted values and updates lines in place", () => {
+  it("reads quoted values and updates lines in place, keeping comments", () => {
     const text = '# Kiwi\nexport A=1\nB="two words"\nC=\'single "q"\'\nA=again\n';
     expect(parseEnvFile(text)).toEqual({ A: "again", B: "two words", C: 'single "q"' });
-    const updated = withEntries(text, { A: "x", D: 'line\n"quoted" \\ end' });
+    const updated = withEntries(text, { A: "x", D: "https://kiwi.example.org/a?b=c#d" });
     expect(updated.split("\n")[0]).toBe("# Kiwi");
-    expect(parseEnvFile(updated)).toEqual({
-      A: "x",
-      B: "two words",
-      C: 'single "q"',
-      D: 'line\n"quoted" \\ end',
-    });
+    expect(updated).toContain("\nA=x\n");
+    expect(updated).toContain("\nD=https://kiwi.example.org/a?b=c#d\n");
+    expect(parseEnvFile(updated)).toMatchObject({ A: "x", D: "https://kiwi.example.org/a?b=c#d" });
+  });
+
+  it("refuses values systemd and Docker would not read the same", () => {
+    for (const value of ['say "hi"', "it's", "a\\b", "line\nbreak", " padded", "tab\t"]) {
+      expect(() => withEntries("", { V: value }), JSON.stringify(value)).toThrow(EnvFileError);
+    }
+  });
+});
+
+describe("the data jurisdiction of a Worker configuration", () => {
+  const config = (vars: string, blobs: string, jobs: string) =>
+    `{ "vars": { ${vars} }, "r2_buckets": [{ "binding": "KIWI_BLOBS", "bucket_name": "b"${blobs} }], "workflows": [{ "binding": "KIWI_JOBS", "name": "w", "class_name": "K"${jobs} }] }`;
+
+  it("is consistent when no binding names one, or every binding names the same", () => {
+    expect(residencyProblems(config('"KIWI_JURISDICTION": ""', "", ""))).toEqual([]);
+    expect(
+      residencyProblems(
+        config('"KIWI_JURISDICTION": "eu"', ', "jurisdiction": "eu"', ', "jurisdiction": "eu"'),
+      ),
+    ).toEqual([]);
+  });
+
+  it("names every part that would keep data elsewhere", () => {
+    expect(residencyProblems(config('"KIWI_JURISDICTION": "eu"', "", ""))).toHaveLength(2);
+    expect(
+      residencyProblems(config('"KIWI_JURISDICTION": "us"', "", ', "jurisdiction": "us"')),
+    ).toEqual(["R2 has no us jurisdiction: the blobs cannot be kept there"]);
+    expect(residencyProblems(config("", ', "jurisdiction": "eu"', ""))).toEqual([
+      "KIWI_BLOBS names the jurisdiction eu but KIWI_JURISDICTION is empty",
+    ]);
+    expect(residencyProblems(config('"KIWI_JURISDICTION": "mars"', "", ""))[0]).toContain(
+      "use eu, us or fedramp",
+    );
+  });
+
+  it("stops kiwi connect before anything is changed", async () => {
+    const io = new FakeIo();
+    io.files.set(
+      "/work/wrangler.jsonc",
+      config('"KIWI_ORIGIN": "https://kiwi.acme.test", "KIWI_JURISDICTION": "eu"', "", ""),
+    );
+    expect(await cli(io, ["connect"])).toBe(2);
+    expect(io.errors).toContain("is not consistent");
+    expect(io.requests).toEqual([]);
   });
 });
 
@@ -79,19 +127,33 @@ describe("kiwi secret set", () => {
     expect(io.stdout.join("") + io.errors).not.toContain("whsec_value");
   });
 
-  it("writes a Node secret to the environment file, asking for it at a terminal", async () => {
+  it("writes a Node secret verbatim to a file the service's user owns, asked at a terminal", async () => {
+    const secret = '-----BEGIN KEY-----\n"quoted" \\ value\n-----END KEY-----';
     const io = new FakeIo();
     io.interactive = true;
-    io.answers.push("sk-embed");
+    io.answers.push(secret);
     io.files.set("/work/kiwi.env", "KIWI_DATA_DIR=/var/lib/kiwi\n");
-    expect(await cli(io, ["secret", "set", "KIWI_EMBED_API_KEY", "--env-file", "kiwi.env"])).toBe(
+    io.owners.set("/var/lib/kiwi", { uid: 990, gid: 990 });
+    // Neither root nor the owner: Kiwi could not read what this process writes.
+    expect(await cli(io, ["secret", "set", "KIWI_GITHUB_APP_KEY", "--env-file", "kiwi.env"])).toBe(
+      2,
+    );
+    expect(io.errors).toContain("belongs to uid 990");
+    io.processUid = 0;
+    io.answers.push(secret);
+    expect(await cli(io, ["secret", "set", "KIWI_GITHUB_APP_KEY", "--env-file", "kiwi.env"])).toBe(
       0,
     );
-    expect(parseEnvFile(io.files.get("/work/kiwi.env") ?? "")).toEqual({
-      KIWI_DATA_DIR: "/var/lib/kiwi",
-      KIWI_EMBED_API_KEY: "sk-embed",
-    });
-    expect(io.privateFiles).toContain("/work/kiwi.env");
+    const path = "/var/lib/kiwi/secrets/KIWI_GITHUB_APP_KEY";
+    expect(io.files.get(path)).toBe(secret);
+    expect(io.privateFiles).toContain(path);
+    expect(io.owners.get(path)).toEqual({ uid: 990, gid: 990 });
+    expect(io.files.get("/work/kiwi.env")).toBe("KIWI_DATA_DIR=/var/lib/kiwi\n");
+    // A data directory that does not exist yet is named, not created with the wrong owner.
+    io.files.set("/work/other.env", "KIWI_DATA_DIR=/srv/kiwi\n");
+    io.answers.push("x");
+    expect(await cli(io, ["secret", "set", "KIWI_USER_A", "--env-file", "other.env"])).toBe(2);
+    expect(io.errors).toContain("/srv/kiwi does not exist yet");
   });
 
   it("refuses the Connect key, names outside governance, Node-only names on Cloudflare and empty values", async () => {
@@ -166,7 +228,9 @@ describe("kiwi upgrade", () => {
     io.routes = [latest];
     git(io, {
       "rev-parse --is-inside-work-tree": { stdout: "true\n" },
-      "merge-base": { code: 1 },
+      "merge-base HEAD": { code: 0 },
+      "merge-base --is-ancestor": { code: 1 },
+      "rev-parse --abbrev-ref": { stdout: "main\n" },
       "rev-parse HEAD": { stdout: "abc123\n" },
       log: { stdout: "1111111 feat: one\n2222222 fix: two\n" },
       "diff --name-only abc123 HEAD": { stdout: "README.md\nwrangler.jsonc\n" },
@@ -183,11 +247,62 @@ describe("kiwi upgrade", () => {
     expect(commands.some((command) => command.startsWith("push"))).toBe(false);
   });
 
+  it("connects a copy without Kiwi's history once, merging only the release's changes", async () => {
+    const io = new FakeIo();
+    io.routes = [latest];
+    io.files.set("/work/host/packages/cli/package.json", '{ "version": "0.3.0" }');
+    git(io, {
+      "rev-parse --is-inside-work-tree": { stdout: "true\n" },
+      "merge-base HEAD": { code: 1 },
+      "rev-parse --abbrev-ref": { stdout: "main\n" },
+      "rev-parse HEAD": { stdout: "abc123\n" },
+      "log --oneline --no-merges refs/tags/v0.3.0..refs/tags/v0.4.0": {
+        stdout: "3333333 feat: three\n",
+      },
+    });
+    // Without the flag it explains, and changes nothing.
+    expect(await cli(io, ["upgrade"])).toBe(2);
+    expect(io.errors).toContain("shares no history");
+    expect(io.errors).toContain("Kiwi v0.3.0's files");
+    expect(io.runs.some((run) => run.args[0] === "switch")).toBe(false);
+
+    expect(await cli(io, ["upgrade", "--allow-unrelated-histories"])).toBe(0);
+    const commands = io.runs.map((run) => run.args.join(" "));
+    expect(commands).toContain(
+      "fetch --no-tags https://github.com/cooly-me/cooly-kiwi.git +refs/tags/v0.3.0:refs/tags/v0.3.0",
+    );
+    const recorded = commands.findIndex((command) => command.startsWith("merge -s ours"));
+    const merged = commands.indexOf("merge --no-edit -m Merge Kiwi v0.4.0 refs/tags/v0.4.0");
+    expect(commands[recorded]).toContain("--allow-unrelated-histories");
+    expect(commands[recorded]).toContain("refs/tags/v0.3.0");
+    expect(recorded).toBeGreaterThan(commands.indexOf("switch -c kiwi-upgrade/v0.4.0"));
+    expect(merged).toBeGreaterThan(recorded);
+    expect(io.stdout).toEqual([
+      "Kiwi v0.4.0 (https://github.com/cooly-me/cooly-kiwi/releases/tag/v0.4.0) brings:",
+      "  3333333 feat: three",
+    ]);
+  });
+
+  it("goes back to the branch it started from when git cannot merge", async () => {
+    const io = new FakeIo();
+    git(io, {
+      "rev-parse --is-inside-work-tree": { stdout: "true\n" },
+      "merge-base HEAD": { code: 0 },
+      "merge-base --is-ancestor": { code: 1 },
+      "rev-parse --abbrev-ref": { stdout: "main\n" },
+      "merge --no-edit": { code: 128 },
+    });
+    expect(await cli(io, ["upgrade", "--tag", "v0.4.0"])).toBe(1);
+    const commands = io.runs.map((run) => run.args.join(" "));
+    expect(commands.slice(-2)).toEqual(["switch main", "branch -D kiwi-upgrade/v0.4.0"]);
+  });
+
   it("stops when already up to date, on a dirty tree, and at conflicts", async () => {
     const current = new FakeIo();
     git(current, {
       "rev-parse --is-inside-work-tree": { stdout: "true\n" },
-      "merge-base": { code: 0 },
+      "merge-base HEAD": { code: 0 },
+      "merge-base --is-ancestor": { code: 0 },
     });
     expect(await cli(current, ["upgrade", "--tag", "v0.3.0"])).toBe(0);
     expect(current.stdout).toEqual(["Already at v0.3.0 or newer."]);
@@ -202,7 +317,9 @@ describe("kiwi upgrade", () => {
     const conflicted = new FakeIo();
     git(conflicted, {
       "rev-parse --is-inside-work-tree": { stdout: "true\n" },
-      "merge-base": { code: 1 },
+      "merge-base HEAD": { code: 0 },
+      "merge-base --is-ancestor": { code: 1 },
+      "rev-parse --abbrev-ref": { stdout: "main\n" },
       "merge --no-edit": { code: 1 },
       "diff --name-only --diff-filter=U": { stdout: "wrangler.jsonc\n" },
     });

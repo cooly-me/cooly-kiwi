@@ -52,11 +52,22 @@ function localOrigin(value: string): string | null {
   }
 }
 
+/**
+ * The deployment to call. A standing credential (`KIWI_ADMIN_TOKEN`) goes only to an origin
+ * the person named (`--origin` or `KIWI_ORIGIN`), never to one read from a configuration
+ * file, which anyone with write access to the repository could point elsewhere.
+ */
 async function originOf(
   io: Io,
   values: { origin?: string; platform?: string; config?: string; "env-file"?: string },
+  standingCredential: boolean,
 ): Promise<string> {
   let named = values.origin ?? io.env.KIWI_ORIGIN;
+  if (named === undefined && standingCredential) {
+    throw new UsageError(
+      "KIWI_ADMIN_TOKEN goes only to a deployment you name: pass --origin or set KIWI_ORIGIN",
+    );
+  }
   if (named === undefined) {
     try {
       const target = await resolveTarget(io, {
@@ -145,11 +156,12 @@ export async function token(io: Io, args: readonly string[]): Promise<number> {
     default:
       throw new UsageError("usage: kiwi token create|list|revoke");
   }
-  const origin = await originOf(io, values);
-  const credential =
-    io.env.KIWI_ADMIN_TOKEN !== undefined && io.env.KIWI_ADMIN_TOKEN !== ""
-      ? io.env.KIWI_ADMIN_TOKEN
-      : await signIn(io, origin, "kiwi:admin", values["client-id"] ?? CLI_CLIENT_ID);
+  const standing = io.env.KIWI_ADMIN_TOKEN;
+  const hasStanding = standing !== undefined && standing !== "";
+  const origin = await originOf(io, values, hasStanding);
+  const credential = hasStanding
+    ? standing
+    : await signIn(io, origin, "kiwi:admin", values["client-id"] ?? CLI_CLIENT_ID);
   const answer = await callAdmin(io, origin, credential, request);
 
   if (action === "create") {

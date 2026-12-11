@@ -1,4 +1,4 @@
-import type { Io, Loopback, RunOptions, RunResult } from "../src/io.js";
+import type { Io, Loopback, Owner, RunOptions, RunResult } from "../src/io.js";
 
 export type Route = (request: Request) => Promise<Response | null> | Response | null;
 export type Runner = (
@@ -28,8 +28,8 @@ export class FakeIo implements Io {
   readonly answers: string[] = [];
   routes: Route[] = [];
   runner: Runner = () => ({ code: 0, stdout: "", stderr: "" });
-  /** What the loopback listener receives once the browser was "opened" on the URL. */
-  onBrowser: (url: URL) => URL | null = () => null;
+  /** What the loopback listener receives, in order, once the browser was "opened" on the URL. */
+  onBrowser: (url: URL) => URL | readonly URL[] | null = () => null;
   stdin = "";
   clock = 1_700_000_000_000;
   interactive = false;
@@ -71,9 +71,26 @@ export class FakeIo implements Io {
     this.files.set(path, text);
   }
 
-  async writePrivateFile(path: string, text: string): Promise<void> {
+  /** Owners of paths (`ownerOf`), and the owners files were given (`writePrivateFile`). */
+  readonly owners = new Map<string, Owner>();
+  processUid: number | null = 1000;
+
+  async writePrivateFile(path: string, text: string, owner?: Owner): Promise<void> {
     this.files.set(path, text);
     this.privateFiles.add(path);
+    if (owner !== undefined) this.owners.set(path, owner);
+  }
+
+  async removeFile(path: string): Promise<void> {
+    this.files.delete(path);
+  }
+
+  async ownerOf(path: string): Promise<Owner | null> {
+    return this.owners.get(path) ?? null;
+  }
+
+  uid(): number | null {
+    return this.processUid;
   }
 
   async ask(): Promise<string> {
@@ -88,19 +105,21 @@ export class FakeIo implements Io {
     return this.stdin;
   }
 
-  #pending: URL | null = null;
+  readonly #pending: URL[] = [];
 
   async openBrowser(url: string): Promise<void> {
     this.opened.push(url);
-    this.#pending = this.onBrowser(new URL(url)) ?? this.#pending;
+    const arrived = this.onBrowser(new URL(url));
+    if (arrived !== null) this.#pending.push(...(arrived instanceof URL ? [arrived] : arrived));
   }
 
   async listenLoopback(): Promise<Loopback> {
     return {
       port: 53_682,
       next: async () => {
-        if (this.#pending === null) throw new Error("no sign-in arrived in time");
-        return this.#pending;
+        const next = this.#pending.shift();
+        if (next === undefined) throw new Error("no sign-in arrived in time");
+        return next;
       },
       close: async () => undefined,
     };

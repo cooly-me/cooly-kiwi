@@ -1,5 +1,5 @@
 import { parse } from "./args.js";
-import { UsageError, resolveTarget, setSecret } from "./deployment.js";
+import { UsageError, dataDirOrNull, resolveTarget, secretPath, setSecret } from "./deployment.js";
 import type { Io } from "./io.js";
 
 /** The prefix of every secret `.kiwi/kiwi.toml` names. */
@@ -23,7 +23,8 @@ export const SECRET_HELP = `kiwi secret set <NAME>: set one of the deployment's 
 
 Reads the value from standard input when it is piped, otherwise asks for it without echo,
 and never prints it. On Cloudflare it becomes a Worker secret (through wrangler); on Node it
-is written to the environment file, readable by its owner only.
+is written verbatim to <data dir>/secrets/<NAME>, mode 600, owned by the user that owns the
+data directory (the user Kiwi runs as; run as that user or with sudo).
 
 NAME is a secret .kiwi/kiwi.toml names (${GOVERNANCE_PREFIX}…), or one of your own GitHub
 App's (KIWI_GITHUB_APP_KEY, KIWI_GITHUB_CLIENT_SECRET, KIWI_GITHUB_WEBHOOK_SECRET), and on
@@ -32,7 +33,8 @@ Node KIWI_S3_SECRET_ACCESS_KEY, KIWI_EMBED_API_KEY or KIWI_RERANK_API_KEY.
 Options:
   --platform <name>   cloudflare or node (default: from --env-file or wrangler.jsonc)
   --config <path>     the Worker's configuration (default: wrangler.jsonc here)
-  --env-file <path>   Node: the environment file the process reads`;
+  --env-file <path>   Node: the environment file the process reads
+  --data-dir <dir>    Node: the data directory (default: KIWI_DATA_DIR in the file)`;
 
 const GOVERNANCE_NAME = /^KIWI_USER_[A-Z0-9_]{1,100}$/;
 
@@ -49,6 +51,7 @@ export async function secret(io: Io, args: readonly string[]): Promise<number> {
     platform: { type: "string" },
     config: { type: "string" },
     "env-file": { type: "string" },
+    "data-dir": { type: "string" },
   });
   const [action, name, ...rest] = positionals;
   if (action !== "set" || name === undefined || rest.length > 0) {
@@ -72,11 +75,12 @@ export async function secret(io: Io, args: readonly string[]): Promise<number> {
   if (value === "") {
     throw new UsageError(`the value of ${name} is empty`);
   }
-  await setSecret(io, target, name, value);
+  const dataDir = dataDirOrNull(io, target, values["data-dir"]);
+  await setSecret(io, target, name, value, dataDir);
   io.err(
-    target.kind === "cloudflare"
+    target.kind === "cloudflare" || dataDir === null
       ? `Set the Worker secret ${name}.`
-      : `Set ${name} in ${target.envFile}; restart Kiwi to read it.`,
+      : `Wrote ${secretPath(dataDir, name)}; restart Kiwi to read it.`,
   );
   return 0;
 }
