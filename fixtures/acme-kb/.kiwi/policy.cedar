@@ -18,11 +18,12 @@ when {
 permit (principal, action == Kiwi::Action::"read", resource)
 when { resource.label == "confidential" && principal.groups.containsAny(resource.groups) };
 
-// Restricted content: the exec team, and only through an authenticated HTTP session.
-// Over stdio the user is whoever started the process (an assertion, not a proof), so a
-// local session is not the most trusted channel: it never reads restricted content.
+// Restricted content: the exec team, and only through a person's OAuth sign-in (channel
+// `oauth`). Over stdio the user is whoever started the process (an assertion, not a proof),
+// and a Kiwi token (channel `token`) outlives any sign-in, so neither reads restricted
+// content.
 permit (principal in Kiwi::Group::"exec", action == Kiwi::Action::"read", resource)
-when { resource.label == "restricted" && context.channel == "http" };
+when { resource.label == "restricted" && context.channel == "oauth" };
 
 // Proposals: staff may propose changes to anything they can read.
 permit (principal in Kiwi::Group::"staff", action == Kiwi::Action::"propose", resource);
@@ -32,8 +33,9 @@ permit (principal in Kiwi::Group::"staff", action == Kiwi::Action::"propose", re
 permit (principal in Kiwi::Group::"platform", action == Kiwi::Action::"merge", resource)
 when { resource.label == "public" || resource.label == "internal" };
 
-// Plugins on this machine may index everything; plugins that reach the network only
-// public content.
+// Models on this machine (`plugin:<name>` on the `local` channel) may read everything. A
+// model reached over the network (channel `network`, such as Workers AI) reads nothing
+// here: a deployment permits it the labels it may be sent.
 permit (principal, action == Kiwi::Action::"read", resource)
 when { context.client == "plugin" && context.channel == "local" };
 

@@ -5,7 +5,7 @@
 //!   - name: contractors only read public content
 //!     principal: carl
 //!     client: claude-code     # optional: without it, the policy alone is tested
-//!     channel: http           # stdio | http (default stdio)
+//!     channel: oauth          # oauth | token | stdio (default stdio)
 //!     action: read            # read | propose | merge (default read)
 //!     label: internal
 //!     groups: []
@@ -29,7 +29,7 @@ pub struct PolicyCase {
     /// The client id; with one, its grant in the directory applies too.
     #[serde(default)]
     pub client: Option<String>,
-    /// `stdio` or `http`.
+    /// The channel Cedar sees: `oauth`, `token` or `stdio`.
     #[serde(default = "default_channel")]
     pub channel: String,
     /// `read`, `propose` or `merge`.

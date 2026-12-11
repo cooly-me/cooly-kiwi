@@ -8,7 +8,7 @@ tests:
   - { name: finance reads finance, principal: fiona, label: confidential, groups: [finance], expect: allow }
   - { name: engineers do not read finance, principal: alice, label: confidential, groups: [finance], expect: deny }
   - { name: finance does not read legal, principal: fiona, label: confidential, groups: [legal], expect: deny }
-  - { name: exec reads restricted over http, principal: erin, channel: http, label: restricted, groups: [exec], expect: allow }
+  - { name: exec reads restricted over oauth, principal: erin, channel: oauth, label: restricted, groups: [exec], expect: allow }
   - { name: no restricted content over stdio, principal: erin, channel: stdio, label: restricted, groups: [exec], expect: deny }
   - { name: finance does not read restricted, principal: fiona, label: restricted, groups: [exec], expect: deny }
   - { name: unlabeled content is denied, principal: erin, label: unlabeled, expect: deny }

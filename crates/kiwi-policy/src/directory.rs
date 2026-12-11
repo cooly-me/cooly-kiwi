@@ -266,7 +266,7 @@ pub struct Identity {
     pub principal: String,
     /// The client id.
     pub client: String,
-    /// The channel, e.g. `http`, `stdio`, `local`, `network`.
+    /// The channel: `oauth`, `token` or `stdio` for a caller, `local` or `network` for a plugin.
     pub channel: String,
     /// Labels the credential was granted (`kiwi:label:<label>` scopes); `None` adds no
     /// limit.

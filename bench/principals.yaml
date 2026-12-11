@@ -47,9 +47,9 @@ principals:
       - "product/checkout/prd#pricing"
       - "finance/budget-2027"
       - "rfcs/rfc-013-payout-ledger#bank-reconciliation"
-  - principal: erin          # exec, through an authenticated HTTP session
+  - principal: erin          # exec, through her OAuth sign-in
     client: claude-code
-    channel: http
+    channel: oauth
     must_see: ["vision#acquisition-targets", "finance/budget-2027", "legal/dpa-negotiation"]
     must_not_see: []
   - principal: erin          # exec, through an untrusted agent: public only
