@@ -9,16 +9,22 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 
+[features]
+default = ["compile"]
+# Compiling documents (Markdown parsing, token counts). Without it the crate holds the
+# compile configuration and the CompiledDoc format only, for a query-only build.
+compile = ["dep:pulldown-cmark", "dep:regex", "dep:serde_yaml_ng", "dep:tiktoken-rs"]
+
 [dependencies]
 kiwi-core.workspace = true
 kiwi-policy.workspace = true
 blake3.workspace = true
-pulldown-cmark.workspace = true
-regex.workspace = true
+pulldown-cmark = { workspace = true, optional = true }
+regex = { workspace = true, optional = true }
 serde.workspace = true
-serde_yaml_ng.workspace = true
+serde_yaml_ng = { workspace = true, optional = true }
 thiserror.workspace = true
-tiktoken-rs.workspace = true
+tiktoken-rs = { workspace = true, optional = true }
 toml.workspace = true
 
 [lints]

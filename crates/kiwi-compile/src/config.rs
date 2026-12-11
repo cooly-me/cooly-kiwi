@@ -16,6 +16,7 @@
 //! change to any other table compiles nothing.
 
 use kiwi_core::codec::Writer;
+use kiwi_policy::PathDefaults;
 use serde::Deserialize;
 
 use crate::error::{CompileError, Result};
@@ -154,6 +155,22 @@ impl CompileConfig {
         w.u32(self.atoms.max_tokens);
         *blake3::hash(&w.into_bytes()).as_bytes()
     }
+}
+
+/// The compile key: the content address of everything a compiled document depends on
+/// (the compile configuration and revision, its path, its `KIWIOWNERS` defaults and its
+/// bytes, named by their hash). Equal keys compile to equal documents, so a document
+/// compiles once for every build, check and proposal that needs it.
+pub fn compile_key(file: &str, bytes_hash: &str, defaults: &PathDefaults, config: &CompileConfig) -> String {
+    let mut w = Writer::new();
+    w.str("kiwi-compile-key-1");
+    w.raw(&config.hash());
+    w.str(file);
+    w.str(&defaults.access.label);
+    w.strs(&defaults.access.groups);
+    w.opt_str(defaults.owner.as_deref());
+    w.str(bytes_hash);
+    blake3::hash(&w.into_bytes()).to_hex().to_string()
 }
 
 /// Checks a namespace: lowercase letters, digits, `-` and `_`, starting with a letter or

@@ -10,13 +10,17 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+#[cfg(feature = "compile")]
 pub mod compile;
 pub mod config;
 pub mod doc;
 pub mod error;
+#[cfg(feature = "compile")]
 pub mod parse;
 
-pub use compile::{SectionInfo, compile, compile_doc, compile_key, compile_with_outline, count_tokens};
+#[cfg(feature = "compile")]
+pub use compile::{SectionInfo, compile, compile_doc, compile_with_outline, count_tokens};
+pub use config::compile_key;
 pub use config::{AtomConfig, COMPILE_REVISION, CONFIG_PATH, CompileConfig, KiwiToml};
 pub use doc::{CompiledAtom, CompiledDoc, SectionSpan};
 pub use error::{CompileError, Result};

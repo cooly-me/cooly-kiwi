@@ -3,13 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiwi_core::codec::Writer;
 use kiwi_core::date;
 use kiwi_core::model::{AccessDecl, EdgeKind, GlossaryDef, Meta, ResolveMode, SymEdge, Tokens};
-use kiwi_core::text;
+use kiwi_core::{markdown, text};
 use kiwi_policy::PathDefaults;
 
 use crate::config::CompileConfig;
+#[cfg(test)]
+use crate::config::compile_key;
 use crate::doc::{CompiledAtom, CompiledDoc, SectionSpan};
 use crate::error::{CompileError, Result};
 use crate::parse::{self, RawSection};
@@ -112,9 +113,17 @@ pub fn compile_with_outline(
     defaults: &PathDefaults,
     config: &CompileConfig,
 ) -> Result<(CompiledDoc, Vec<SectionInfo>)> {
+    let path = file
+        .strip_suffix(".md")
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| CompileError::Document {
+            path: file.to_owned(),
+            line: 1,
+            message: "a document is a `.md` file".into(),
+        })?
+        .to_owned();
     let parsed = parse::parse(file, source)?;
     let front = parsed.front;
-    let path = file.trim_end_matches(".md").to_owned();
     let doc_err = |line: usize, message: String| CompileError::Document {
         path: file.to_owned(),
         line,
@@ -333,7 +342,7 @@ pub fn compile_with_outline(
         for (k, chunk) in chunks.into_iter().enumerate() {
             let mut section = node.section.clone();
             section.markdown = chunk;
-            section.plain = strip_markdown(&section.markdown);
+            section.plain = markdown::plain_text(&section.markdown);
             if k > 0 {
                 section.paragraphs = first_paragraphs(&section.markdown);
                 section.links = Vec::new();
@@ -451,7 +460,10 @@ pub fn compile_with_outline(
             l2: count_tokens(&body),
             id: count_tokens(&node.id),
         };
-        let folded = text::fold(&section.plain);
+        // The plain text is a function of the body alone, so an index can be derived
+        // again from a stored segment.
+        let plain = markdown::plain_text(&body);
+        let folded = text::fold(&plain);
         let mut id_words: Vec<String> = text::words(&folded)
             .into_iter()
             .filter(|w| looks_like_doc_id(w))
@@ -481,7 +493,7 @@ pub fn compile_with_outline(
             aliases: node.aliases.clone(),
             line: section.line as u32,
             body,
-            plain: section.plain.clone(),
+            plain,
         });
     }
 
@@ -668,7 +680,7 @@ fn resolve_link(dir: &str, path: &str, dest: &str) -> Option<String> {
         }
     }
     let resolved = parts.join("/");
-    let resolved = resolved.trim_end_matches(".md");
+    let resolved = resolved.strip_suffix(".md").unwrap_or(&resolved);
     Some(match anchor {
         Some(a) if !a.is_empty() => format!("{resolved}#{a}"),
         _ => resolved.to_owned(),
@@ -726,20 +738,6 @@ fn split_markdown(markdown: &str, max_tokens: u32) -> Vec<String> {
     chunks
 }
 
-fn strip_markdown(markdown: &str) -> String {
-    use pulldown_cmark::{Event, Parser};
-    let mut out = String::new();
-    for event in Parser::new(markdown) {
-        match event {
-            Event::Text(t) | Event::Code(t) => out.push_str(&t),
-            Event::SoftBreak | Event::HardBreak => out.push(' '),
-            Event::End(_) => out.push('\n'),
-            _ => {}
-        }
-    }
-    out.trim().to_owned()
-}
-
 fn first_paragraphs(markdown: &str) -> Vec<String> {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     let mut out = Vec::new();
@@ -769,22 +767,6 @@ fn first_paragraphs(markdown: &str) -> Vec<String> {
         }
     }
     out
-}
-
-/// The compile key: the content address of everything a compiled document depends on
-/// (the compile configuration and revision, its path, its `KIWIOWNERS` defaults and its
-/// bytes, named by their hash). Equal keys compile to equal documents, so a document
-/// compiles once for every build, check and proposal that needs it.
-pub fn compile_key(file: &str, bytes_hash: &str, defaults: &PathDefaults, config: &CompileConfig) -> String {
-    let mut w = Writer::new();
-    w.str("kiwi-compile-key-1");
-    w.raw(&config.hash());
-    w.str(file);
-    w.str(&defaults.access.label);
-    w.strs(&defaults.access.groups);
-    w.opt_str(defaults.owner.as_deref());
-    w.str(bytes_hash);
-    blake3::hash(&w.into_bytes()).to_hex().to_string()
 }
 
 #[cfg(test)]
@@ -1089,5 +1071,26 @@ mod tests {
         assert_eq!(CompiledDoc::decode(&bytes).unwrap(), doc);
         assert!(CompiledDoc::decode(&bytes[..bytes.len() - 1]).is_err());
         assert!(compile("g.md", &[0xff, 0xfe], &internal(), &CompileConfig::default()).is_err());
+    }
+
+    #[test]
+    fn the_md_extension_is_taken_off_once_and_required() {
+        let config = CompileConfig::default();
+        let doc = compile_doc("notes/a.md.md", "# A\n\nText.\n", &internal(), &config).unwrap();
+        assert_eq!(doc.path, "notes/a.md");
+        assert_eq!(doc.atoms[0].id, "notes/a.md");
+        assert!(compile_doc("notes/a.txt", "# A\n", &internal(), &config).is_err());
+        assert!(compile_doc(".md", "# A\n", &internal(), &config).is_err());
+        assert_eq!(resolve_link("", "x", "b.md.md"), Some("b.md".into()));
+    }
+
+    #[test]
+    fn plain_text_is_a_function_of_the_body() {
+        let long = "A sentence that is long enough to count for the size rule. ".repeat(10);
+        let source = format!("# Doc\n\n{long}\n\n## Part\n\n{long} `code` and **bold**.\n");
+        let doc = compile_doc("d.md", &source, &internal(), &CompileConfig::default()).unwrap();
+        for atom in &doc.atoms {
+            assert_eq!(atom.plain, kiwi_core::markdown::plain_text(&atom.body));
+        }
     }
 }

@@ -244,11 +244,7 @@ fn line_of(line_starts: &[usize], offset: usize) -> usize {
 
 /// The Markdown extensions Kiwi parses with.
 pub fn markdown_options() -> Options {
-    Options::ENABLE_HEADING_ATTRIBUTES
-        | Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
+    kiwi_core::markdown::options()
 }
 
 /// Parses one Markdown file. `path` is used for error messages only.
@@ -360,7 +356,8 @@ pub fn parse(path: &str, source: &str) -> Result<ParsedDoc> {
             path.rsplit('/')
                 .next()
                 .unwrap_or(path)
-                .trim_end_matches(".md")
+                .strip_suffix(".md")
+                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
                 .to_owned()
         });
         sections.push(build_section(
