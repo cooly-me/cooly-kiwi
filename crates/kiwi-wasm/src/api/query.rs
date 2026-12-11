@@ -16,7 +16,16 @@
 //! {"done": {"answer": "<the tool's JSON, byte-stable>", "cursor": {"pointer": "/more/next/after", "payload": "…"} | null,
 //!           "audit": [{"namespace": "acme", "sections": ["…"], "blocked": 0, "degraded": false}, …]}}
 //! {"invalid": "<the message the caller is given>"}
+//! {"stale": "<why>"}
 //! ```
+//!
+//! Every shard request is an envelope `{"manifest": "<id hex>", "overlay": {"version",
+//! "excluded"} | null, "request": {...}}`: a shard serving another manifest, or whose
+//! memtable is no longer the one the run read, refuses it with an error starting with
+//! `stale_manifest`. Answer such a reply with that error as usual: the run then steps to
+//! `{"stale"}`, and the server runs the call again from the start on what is served now.
+//! A record corpus names the shard holding its memtable (`memtable`); its first round
+//! asks that shard for the memtable's state (op `overlay`).
 //!
 //! Targets are `{"to": "shard", "corpus", "shard"}` (a shard of a corpus's current
 //! snapshot, by its index in the corpus's `layout`), `{"to": "pinned", "shard"}` (a shard
@@ -32,14 +41,15 @@ use std::rc::Rc;
 
 use kiwi_core::ContentId;
 use kiwi_engine::BlockSource;
+use kiwi_engine::EmbedderSpec;
 use kiwi_engine::query::api::{MapRequest, ReadRequest, ResourceRequest, SearchRequest, TraceRequest};
 use kiwi_engine::query::{
-    Answer, Call, Corpus, Layout, Pinned, QueryConfig, Reply, ShardEngine, Snapshot, Step, Target, Tool,
-    View, step,
+    Answer, Call, Corpus, Judge, Layout, Pinned, QueryConfig, Replay, Reply, ShardEngine, Snapshot, Step,
+    Target, Tool, View, step,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{ApiResult, text};
+use super::{ApiResult, IdentityJson, text};
 
 /// Opens a shard engine over the segments `segments` (hex ids) of the snapshot
 /// `manifest`, reading them through `blocks`.
@@ -84,6 +94,20 @@ pub struct CorpusJson {
     /// The classes the reranker may read, when one is configured.
     #[serde(default)]
     pub reranker: Option<Vec<String>>,
+    /// For a record corpus: the shard (by layout index) holding its memtable.
+    #[serde(default)]
+    pub memtable: Option<usize>,
+    /// The caller, so the run can judge memtable classes the snapshot does not list;
+    /// absent, the caller reads none of them.
+    #[serde(default)]
+    pub identity: Option<IdentityJson>,
+    /// The query embedder (`{name, model, dims, network}`), to judge those classes for
+    /// it likewise.
+    #[serde(default)]
+    pub embedder_plugin: Option<EmbedderSpec>,
+    /// The reranker, likewise.
+    #[serde(default)]
+    pub reranker_plugin: Option<EmbedderSpec>,
 }
 
 /// A resource call's pinned snapshot, as JSON.
@@ -146,14 +170,14 @@ pub struct QueryRun {
     snapshots: Vec<Option<Rc<Snapshot>>>,
     layouts: Vec<Option<Layout>>,
     pinned_snapshot: Option<(Rc<Snapshot>, Layout)>,
-    replies: Vec<Reply>,
+    replay: Replay,
 }
 
 impl std::fmt::Debug for QueryRun {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("QueryRun")
             .field("tool", &self.tool)
-            .field("replies", &self.replies.len())
+            .field("rounds", &self.replay.rounds())
             .finish()
     }
 }
@@ -190,7 +214,7 @@ impl QueryRun {
             snapshots: vec![None; count],
             layouts: vec![None; count],
             pinned_snapshot: None,
-            replies: Vec::new(),
+            replay: Replay::new(),
         })
     }
 
@@ -213,26 +237,51 @@ impl QueryRun {
         Ok(())
     }
 
-    /// Adds the replies of the round the last step asked for, in order.
-    pub fn reply(&mut self, replies: Vec<Reply>) {
-        self.replies.extend(replies);
+    /// Gives the replies of the round the last step asked for, in order; refused when
+    /// they do not number its calls, or when no round is pending.
+    pub fn reply(&mut self, replies: Vec<Reply>) -> ApiResult<()> {
+        self.replay.reply(replies)
     }
 
     /// The next step, as JSON (see the module documentation).
-    pub fn step(&self) -> ApiResult<String> {
+    pub fn step(&mut self) -> ApiResult<String> {
         let mut corpora = Vec::with_capacity(self.corpora.len());
         for (index, corpus) in self.corpora.iter().enumerate() {
             let (Some(snapshot), Some(layout)) = (&self.snapshots[index], &self.layouts[index]) else {
                 return Err(format!("corpus {index} has no snapshot"));
             };
-            let view = |classes: &[String]| View::from_hex(classes).map_err(text);
+            let view = |classes: &[String], judge: Option<Judge>| -> ApiResult<View> {
+                let view = View::from_hex(classes).map_err(text)?;
+                Ok(match judge {
+                    Some(judge) => view.judged_by(judge),
+                    None => view,
+                })
+            };
+            let reader = corpus.identity.as_ref().map(|i| {
+                Judge::Reader(kiwi_policy::Identity {
+                    principal: i.principal.clone(),
+                    client: i.client.clone(),
+                    channel: i.channel.clone(),
+                    session_labels: i.session_labels.clone(),
+                })
+            });
+            let plugin = |spec: &Option<EmbedderSpec>| spec.clone().map(Judge::Plugin);
             corpora.push(Corpus {
                 snapshot,
                 layout,
-                view: view(&corpus.view)?,
+                view: view(&corpus.view, reader)?,
                 config: corpus.config,
-                embedder: corpus.embedder.as_deref().map(view).transpose()?,
-                reranker: corpus.reranker.as_deref().map(view).transpose()?,
+                embedder: corpus
+                    .embedder
+                    .as_deref()
+                    .map(|c| view(c, plugin(&corpus.embedder_plugin)))
+                    .transpose()?,
+                reranker: corpus
+                    .reranker
+                    .as_deref()
+                    .map(|c| view(c, plugin(&corpus.reranker_plugin)))
+                    .transpose()?,
+                memtable: corpus.memtable,
             });
         }
         let pinned = match (&self.pinned, &self.pinned_snapshot) {
@@ -251,7 +300,7 @@ impl QueryRun {
             ToolJson::Trace(r) => Tool::Trace(r.clone()),
             ToolJson::Resource(r) => Tool::Resource(r.clone(), pinned),
         };
-        match step(&corpora, &tool, &self.replies) {
+        match step(&corpora, &tool, &mut self.replay) {
             Step::Calls(calls) => {
                 let calls: Vec<CallJson<'_>> = calls.iter().map(call_json).collect::<ApiResult<_>>()?;
                 serde_json::to_string(&serde_json::json!({ "calls": calls })).map_err(text)
@@ -259,6 +308,9 @@ impl QueryRun {
             Step::Done(answer) => done(&answer),
             Step::Invalid(message) => {
                 serde_json::to_string(&serde_json::json!({ "invalid": message })).map_err(text)
+            }
+            Step::Stale(message) => {
+                serde_json::to_string(&serde_json::json!({ "stale": message })).map_err(text)
             }
             Step::Failed(error) => Err(error.to_string()),
         }
@@ -331,7 +383,7 @@ mod tests {
                         .map_err(|e| e.to_string())
                 })
                 .collect();
-            run.reply(replies);
+            run.reply(replies).unwrap();
         };
         assert!(*rounds.borrow() >= 3);
         assert!(answer.contains("adr/adr-005-idempotency-keys"), "{answer}");
@@ -347,5 +399,21 @@ mod tests {
         bad.set_snapshot(0, snapshot).unwrap();
         assert_eq!(bad.step().unwrap(), r#"{"invalid":"ids must not be empty"}"#);
         assert!(QueryRun::new(r#"{"corpora": [], "tool": "kiwi_fly", "request": {}}"#).is_err());
+        // A round's replies must number its calls, and a stale shard makes the run stale.
+        let mut run = QueryRun::new(&input.to_string()).unwrap();
+        let snapshot = Rc::new(Snapshot::decode(&fixture.manifest).unwrap());
+        run.set_snapshot(0, Rc::clone(&snapshot)).unwrap();
+        let step: serde_json::Value = serde_json::from_str(&run.step().unwrap()).unwrap();
+        let calls = step["calls"].as_array().unwrap().len();
+        assert!(run.reply(Vec::new()).is_err());
+        assert!(
+            run.reply(vec![Err("stale_manifest: moved on".into()); calls])
+                .is_ok()
+        );
+        let step: serde_json::Value = serde_json::from_str(&run.step().unwrap()).unwrap();
+        assert!(
+            step["stale"].as_str().unwrap().starts_with("stale_manifest"),
+            "{step}"
+        );
     }
 }

@@ -115,6 +115,7 @@ impl Served {
             config: QueryConfig::default(),
             embedder,
             reranker: None,
+            memtable: None,
         }];
         let embed = |texts: &[String]| -> std::result::Result<Vec<Vec<f32>>, String> {
             Ok(crate::hash_embed_all(texts))
@@ -126,6 +127,7 @@ impl Served {
             Err(Stop::Invalid(message)) => bail!("{message}"),
             Err(Stop::Fail(error)) => Err(error.into()),
             Err(Stop::Suspend(_)) => bail!("a local run never waits"),
+            Err(Stop::Stale(message)) => bail!("{message}"),
         }
     }
 

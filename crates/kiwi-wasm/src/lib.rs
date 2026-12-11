@@ -133,11 +133,62 @@ mod bindings {
         }
 
         /// Runs one operation (`lookup`, `incoming`, `atoms`, `stats`, `search`, `map`,
-        /// `literal`, `paragraphs`) on JSON request bytes; answers JSON bytes.
+        /// `literal`, `paragraphs`, `overlay`) on an envelope of JSON request bytes;
+        /// answers JSON bytes. A request for another manifest or memtable state fails
+        /// with a message starting with `stale_manifest`.
         pub fn query(&self, op: &str, request: &[u8]) -> Result<Vec<u8>, JsError> {
             self.0
                 .query(op, request)
                 .map_err(|e| JsError::new(&e.to_string()))
+        }
+
+        /// Replaces the shard's memtable with `rows`, as the host's memtable reader scans
+        /// them: an array of `{path, version, deleted, body?: Uint8Array, vector?:
+        /// Uint8Array}` (`body` a compiled record, `vector` its `[passage hash: 32][dims:
+        /// u32 LE][dims × f32 LE]` records).
+        #[wasm_bindgen(js_name = setMemtable)]
+        pub fn set_memtable(&mut self, rows: Array) -> Result<(), JsError> {
+            let field = |row: &JsValue, name: &str| {
+                js_sys::Reflect::get(row, &JsValue::from_str(name))
+                    .map_err(|_| JsError::new(&format!("a memtable row has no `{name}`")))
+            };
+            let bytes = |value: JsValue, name: &str| -> Result<Option<Vec<u8>>, JsError> {
+                if value.is_undefined() || value.is_null() {
+                    return Ok(None);
+                }
+                value
+                    .dyn_into::<Uint8Array>()
+                    .map(|b| Some(b.to_vec()))
+                    .map_err(|_| JsError::new(&format!("a memtable row's `{name}` must be a Uint8Array")))
+            };
+            let mut out = Vec::with_capacity(rows.length() as usize);
+            for row in rows.iter() {
+                let path = field(&row, "path")?
+                    .as_string()
+                    .ok_or_else(|| JsError::new("a memtable row's `path` must be a string"))?;
+                let version = field(&row, "version")?;
+                let version = match version.as_f64() {
+                    Some(v) if v >= 0.0 && v.fract() == 0.0 && v <= 9_007_199_254_740_991.0 => v as u64,
+                    _ => u64::try_from(js_sys::BigInt::from(version))
+                        .map_err(|_| JsError::new("a memtable row's `version` must be a whole number"))?,
+                };
+                out.push(kiwi_engine::query::shard::MemtableRow {
+                    path,
+                    version,
+                    deleted: field(&row, "deleted")?.is_truthy(),
+                    body: bytes(field(&row, "body")?, "body")?,
+                    vector: bytes(field(&row, "vector")?, "vector")?,
+                });
+            }
+            self.0
+                .set_memtable(&out)
+                .map_err(|e| JsError::new(&e.to_string()))
+        }
+
+        /// Sets the most live vectors one exact dense scan of this shard reads.
+        #[wasm_bindgen(js_name = setDenseCap)]
+        pub fn set_dense_cap(&mut self, cap: u32) {
+            self.0.set_dense_cap(cap as usize);
         }
 
         /// Bytes read through the block reader so far.
@@ -172,8 +223,8 @@ mod bindings {
             self.0.set_pinned(Rc::clone(&snapshot.0)).map_err(error)
         }
 
-        /// Adds the replies of the last step's calls, in order: each a `Uint8Array`, or a
-        /// string saying why the call failed.
+        /// Gives the replies of the last step's calls, in order: each a `Uint8Array`, or a
+        /// string saying why the call failed. Refused when they do not number the calls.
         pub fn reply(&mut self, replies: Array) -> Result<(), JsError> {
             let mut out = Vec::with_capacity(replies.length() as usize);
             for value in replies.iter() {
@@ -186,12 +237,11 @@ mod bindings {
                     out.push(Ok(bytes.to_vec()));
                 }
             }
-            self.0.reply(out);
-            Ok(())
+            self.0.reply(out).map_err(error)
         }
 
-        /// The next step: `{calls}`, `{done}` or `{invalid}`, as JSON.
-        pub fn step(&self) -> Result<String, JsError> {
+        /// The next step: `{calls}`, `{done}`, `{invalid}` or `{stale}`, as JSON.
+        pub fn step(&mut self) -> Result<String, JsError> {
             self.0.step().map_err(error)
         }
     }
