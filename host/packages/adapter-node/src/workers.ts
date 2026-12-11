@@ -218,6 +218,12 @@ export class NodeEventBus implements EventBus {
     this.#loop.wake();
   }
 
+  /** Replaces the consumers; deliveries to destinations that are gone are dropped. */
+  reconfigure(consumers: readonly EventConsumer[]): void {
+    this.#outbox.reconfigure(consumers);
+    this.#loop.wake();
+  }
+
   /** Delivers everything due now, once (tests and shutdown). */
   deliverDue(): Promise<OutboxReport> {
     return this.#outbox.deliverDue();
@@ -225,6 +231,11 @@ export class NodeEventBus implements EventBus {
 
   pending(): number {
     return this.#outbox.pending();
+  }
+
+  /** When the earliest pending delivery is due, or `null`. */
+  nextDue(): number | null {
+    return this.#outbox.nextDue();
   }
 
   run(): void {

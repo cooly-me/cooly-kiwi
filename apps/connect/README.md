@@ -137,6 +137,12 @@ secret.
 
 ## Configure and deploy
 
+The Kiwi project's own Connect runs at `https://connect.kiwi.cooly.me` for the
+[Cooly Kiwi](https://github.com/apps/cooly-kiwi) GitHub App. Its configuration is
+`wrangler.production.jsonc` (`wrangler deploy --config wrangler.production.jsonc`); a fork
+starts from `wrangler.jsonc`.
+
+
 `wrangler.jsonc` holds placeholders only. Before deploying:
 
 1. Set `vars.CONNECT_ISSUER` to Connect's https origin and `vars.GITHUB_CLIENT_ID` to the App's

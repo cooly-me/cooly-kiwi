@@ -40,82 +40,96 @@ export function instanceIdOf(jobId: string): string {
 }
 
 /**
- * Builds the Workflow class that runs Kiwi jobs: one class for every kind, dispatching on
- * the instance's `kind`. Each job step is a Workflow step, so Workflows records its output
- * and replays it after a restart, and retries it by the step's policy.
+ * The Workflow class that runs Kiwi jobs: one class for every kind, dispatching on the
+ * instance's `kind`. Each job step is a Workflow step, so Workflows records its output and
+ * replays it after a restart, and retries it by the step's policy. The Worker entry
+ * subclasses it with a two-argument constructor that names the job definitions.
  */
+export class KiwiJobsWorkflow extends WorkflowEntrypoint<KiwiEnv, JobParams> {
+  readonly #byKind: ReadonlyMap<string, JobDefinition>;
+
+  constructor(ctx: ExecutionContext, env: KiwiEnv, definitions: readonly JobDefinition[]) {
+    super(ctx, env);
+    this.#byKind = definitionsByKind(definitions);
+  }
+
+  override async run(
+    event: Readonly<WorkflowEvent<JobParams>>,
+    step: WorkflowStep,
+  ): Promise<string> {
+    const { id, kind, input } = event.payload;
+    const definition = this.#byKind.get(kind);
+    if (definition === undefined) {
+      throw new Error(`no job kind ${kind}`);
+    }
+    const used = new Set<string>();
+    const context: JobContext = {
+      id,
+      step: async (name, fn, options) => {
+        assertStepName(name);
+        if (name.startsWith("kiwi:")) {
+          throw new NonRetryableError(`step names starting with "kiwi:" are reserved`);
+        }
+        if (used.has(name)) {
+          throw new NonRetryableError(`step ${name} ran twice in one run`);
+        }
+        used.add(name);
+        const policy = options?.retries ?? definition.retries ?? DEFAULT_RETRIES;
+        assertRetryPolicy(policy);
+        const recorded = await step.do(
+          name,
+          { retries: { limit: policy.limit, delay: policy.delayMs, backoff: policy.backoff } },
+          async (stepContext) => {
+            try {
+              const output = await fn({ attempt: stepContext.attempt });
+              assertStepOutput(output);
+              return output;
+            } catch (error) {
+              if (error instanceof NonRetryableError) {
+                // Recorded as the step's outcome, so a replay fails the same way; the
+                // job then fails outside any step, where nothing retries it.
+                return `${FATAL}${error.message}`;
+              }
+              throw error;
+            }
+          },
+        );
+        if (recorded.startsWith(FATAL)) {
+          throw new NonRetryableError(recorded.slice(FATAL.length));
+        }
+        return recorded;
+      },
+    };
+    const index = new JobIndex(this.env.KIWI_JOB_INDEX);
+    const record = (outcome: { output: string } | { error: string }): Promise<string> =>
+      step.do(RECORD_STEP, async () => {
+        await index.finish(id, outcome);
+        return "recorded";
+      });
+    let output: string;
+    try {
+      output = await definition.run(input, context);
+      assertStepOutput(output);
+    } catch (error) {
+      const message = (error instanceof Error ? error.message : errorMessage(error)).replace(
+        /^(?:(?:NonRetryable)?Error: )+/,
+        "",
+      );
+      await record({ error: message });
+      throw new Error(message);
+    }
+    await record({ output });
+    return output;
+  }
+}
+
+/** The Workflow class for job definitions (tests and compositions that hold them). */
 export function createJobWorkflow(
   definitions: readonly JobDefinition[],
 ): typeof WorkflowEntrypoint<KiwiEnv, JobParams> {
-  const byKind = definitionsByKind(definitions);
-  return class KiwiJobs extends WorkflowEntrypoint<KiwiEnv, JobParams> {
-    override async run(
-      event: Readonly<WorkflowEvent<JobParams>>,
-      step: WorkflowStep,
-    ): Promise<string> {
-      const { id, kind, input } = event.payload;
-      const definition = byKind.get(kind);
-      if (definition === undefined) {
-        throw new Error(`no job kind ${kind}`);
-      }
-      const used = new Set<string>();
-      const context: JobContext = {
-        id,
-        step: async (name, fn, options) => {
-          assertStepName(name);
-          if (name.startsWith("kiwi:")) {
-            throw new NonRetryableError(`step names starting with "kiwi:" are reserved`);
-          }
-          if (used.has(name)) {
-            throw new NonRetryableError(`step ${name} ran twice in one run`);
-          }
-          used.add(name);
-          const policy = options?.retries ?? definition.retries ?? DEFAULT_RETRIES;
-          assertRetryPolicy(policy);
-          const recorded = await step.do(
-            name,
-            { retries: { limit: policy.limit, delay: policy.delayMs, backoff: policy.backoff } },
-            async (stepContext) => {
-              try {
-                const output = await fn({ attempt: stepContext.attempt });
-                assertStepOutput(output);
-                return output;
-              } catch (error) {
-                if (error instanceof NonRetryableError) {
-                  // Recorded as the step's outcome, so a replay fails the same way; the
-                  // job then fails outside any step, where nothing retries it.
-                  return `${FATAL}${error.message}`;
-                }
-                throw error;
-              }
-            },
-          );
-          if (recorded.startsWith(FATAL)) {
-            throw new NonRetryableError(recorded.slice(FATAL.length));
-          }
-          return recorded;
-        },
-      };
-      const index = new JobIndex(this.env.KIWI_JOB_INDEX);
-      const record = (outcome: { output: string } | { error: string }): Promise<string> =>
-        step.do(RECORD_STEP, async () => {
-          await index.finish(id, outcome);
-          return "recorded";
-        });
-      let output: string;
-      try {
-        output = await definition.run(input, context);
-        assertStepOutput(output);
-      } catch (error) {
-        const message = (error instanceof Error ? error.message : errorMessage(error)).replace(
-          /^(?:(?:NonRetryable)?Error: )+/,
-          "",
-        );
-        await record({ error: message });
-        throw new Error(message);
-      }
-      await record({ output });
-      return output;
+  return class KiwiJobs extends KiwiJobsWorkflow {
+    constructor(ctx: ExecutionContext, env: KiwiEnv) {
+      super(ctx, env, definitions);
     }
   };
 }

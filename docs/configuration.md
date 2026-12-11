@@ -25,7 +25,9 @@ and paragraph checks are the same for LF and CRLF files.
 ## `.kiwi/kiwi.toml`
 
 The engine reads two tables; `[retrieval]`, `[signin]`, `[telemetry]` and `[records]`
-belong to the server, which validates them. Any other key is an error.
+belong to the server, which validates them. Any other key is an error. A secret these
+tables name (`client_secret`, `headers_secret`, a webhook's `secret`) starts with
+`KIWI_USER_`; no platform secret does, so governance cannot name the deployment's keys.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -50,21 +52,23 @@ principals:
     kind: agent                 # an autonomous agent, holding an agent token
     owner: alice                # the person answerable for it (required)
     groups: [eng]
-clients:                        # an allow-list of clients (MCP client software)
+clients:                        # the only clients that sign anyone in
   - id: claude-code             # a pre-registered id or a CIMD URL; no `labels`: no limit
+    admin: true                 # may carry kiwi:admin for an admin (default false)
   - id: summarizer
     labels: [public, internal]  # the most this client reads for anyone
 default_client:
-  labels: []                    # a client not listed, or a credential naming none
-dynamic:
-  labels: []                    # dynamically registered clients
+  labels: []                    # a credential naming no listed client
 admins: [alice]                 # people who administer the deployment
 ```
 
 A person signs in only with `sso: true`, matched by GitHub id or a verified e-mail; an
 agent never signs in (no `sso`, `github` or `emails`) and its `owner` must be a person
 listed here. Ids, GitHub ids and e-mails are unique; `plugin:` ids are reserved for
-plugins, and `(unidentified)`, `(dynamic)` and `plugin` for clients. Cedar sees each
+plugins, and `(unidentified)` and `plugin` for clients. Only a listed client may
+authorize: there is no dynamic client registration, and an unlisted CIMD URL is refused
+before anyone is sent to sign in, because consent is never asked (a client's grant is
+this file). `kiwi:admin` reaches a client only when its entry sets `admin: true`. Cedar sees each
 principal as a `Kiwi::User` with `groups` and `kind` (`person`, `agent`, or `unknown`
 for an id not listed), and a context with the `client` and the `channel`.
 

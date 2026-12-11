@@ -1,0 +1,102 @@
+import type { ForgeSignal } from "@kiwi/connect-client";
+import type { AnswerFacts, Governance, View } from "@kiwi/engine";
+import type { JobDefinition, JsonValue, Pointer, TelemetryScope } from "@kiwi/ports";
+import type { MapArgs, ReadArgs, SearchArgs, TraceArgs, ProposeArgs } from "./mcp/schemas.js";
+
+/**
+ * What the server hands the parts other components own: query orchestration (two-phase
+ * scatter across a corpus's shards, fusion, rerank, cursors), build and proposal
+ * orchestration, and record ingest. The server authenticates, resolves the caller's view,
+ * audits and observes; these interfaces do the rest. A deployment composes one
+ * implementation of each (`KiwiComponents`); tests compose the fakes in `@kiwi/server/testing`.
+ */
+
+/** One corpus as a call sees it: its served pointer and governance. */
+export interface CorpusSnapshot {
+  readonly corpus: string;
+  readonly pointer: Pointer;
+  readonly governance: Governance;
+  /** The manifest's bytes (read from the blob store on first use). */
+  manifest(): Promise<Uint8Array>;
+}
+
+/** What every orchestrated call carries. */
+export interface CallScope {
+  /** The call's id: the same on every audit record of the call. */
+  readonly call: string;
+  readonly snapshot: CorpusSnapshot;
+  readonly view: View;
+  readonly telemetry: TelemetryScope;
+}
+
+/** A tool's answer and what the audit records of it. */
+export interface ToolAnswer {
+  readonly answer: JsonValue;
+  readonly facts: AnswerFacts;
+}
+
+export interface ResourceArgs {
+  readonly id: string;
+  /** A snapshot (commit), in full or by at least seven hex digits. */
+  readonly rev: string;
+}
+
+/**
+ * The query orchestration: answers the read tools over a corpus's shards. Implementations
+ * name the manifest they query in every shard call, so an answer never mixes snapshots.
+ */
+export interface QueryOrchestrator {
+  map(scope: CallScope, args: MapArgs): Promise<ToolAnswer>;
+  /** Ranked search, or with `literal` every matching line, page by page. */
+  search(scope: CallScope, args: SearchArgs): Promise<ToolAnswer>;
+  read(scope: CallScope, args: ReadArgs): Promise<ToolAnswer>;
+  trace(scope: CallScope, args: TraceArgs): Promise<ToolAnswer>;
+  /** `kiwi://atom/{id}@{rev}`: the atom at a pinned snapshot; `null` when not visible. */
+  resource(scope: CallScope, args: ResourceArgs): Promise<ToolAnswer | null>;
+}
+
+/** Who proposes, as the forge sees them. */
+export interface Proposer {
+  readonly principal: string;
+  readonly name: string | null;
+}
+
+/** `kiwi_propose`: compile into the shared cache, lint on the caller's view, open a PR. */
+export interface ProposalService {
+  propose(scope: CallScope, proposer: Proposer, args: ProposeArgs): Promise<ToolAnswer>;
+}
+
+/** A job a forge signal starts. */
+export interface JobStart {
+  readonly kind: string;
+  readonly id: string;
+  readonly input: JsonValue;
+}
+
+/**
+ * The build orchestration's side of signals: which durable jobs a verified forge signal
+ * starts (a build of `<corpus>/<commit>`, a PR check), and the job definitions the
+ * deployment's job runner registers. `/connect/signal` starts every job `route` names.
+ */
+export interface SignalRouter {
+  route(signal: ForgeSignal): readonly JobStart[];
+}
+
+/** The job kinds a deployment runs: build, check, flush, backfill, GC, and the server's own. */
+export interface JobCatalog {
+  readonly definitions: readonly JobDefinition[];
+}
+
+/** An ingest request of a record corpus, authenticated with `kiwi:ingest:<corpus>`. */
+export interface IngestRequest {
+  readonly corpus: string;
+  /** The token's owner (an agent or a person). */
+  readonly principal: string;
+  readonly credential: string;
+  readonly request: Request;
+}
+
+/** Record ingest (`POST /ingest/<corpus>`): upserts, deletes and reconcile sessions. */
+export interface IngestService {
+  handle(ingest: IngestRequest): Promise<Response>;
+}

@@ -10,7 +10,7 @@ interface ForgeCredentials {
   readonly kind: "connect" | "github-app";
   installationToken(request?: { repositories?: string[]; permissions?: Permissions }): Promise<InstallationToken>;
   verifySignal(request: Request): Promise<ForgeSignal | null>; // null: a verified event Kiwi does not use
-  beginSignIn(redirectUri: string): Promise<{ url: string; session: SignInSession }>;
+  beginSignIn(redirectUri: string, options?: { state?: string; verifier?: string }): Promise<{ url: string; session: SignInSession }>;
   completeSignIn(callbackUrl: string | URL, session: SignInSession): Promise<VerifiedIdentity>;
 }
 ```
@@ -32,6 +32,8 @@ the guard with its coordinator.
 - Serve `POST /connect/signal` (`SIGNAL_PATH`) and pass the request to `verifySignal`.
 - Keep the `session` from `beginSignIn` in the person's session, for example an encrypted
   `HttpOnly` cookie. Then pass it, with the URL the person returns to, to `completeSignIn`.
+  A caller whose OAuth library already binds a random `state` to the browser passes that
+  `state`, and a PKCE `verifier` it keeps, to `beginSignIn` instead of storing the session.
 - Every failure is a `ConnectError` with a stable `code`.
 
 **Registration (the CLI).**

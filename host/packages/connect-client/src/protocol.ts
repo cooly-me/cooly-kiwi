@@ -1,6 +1,12 @@
 import { z } from "zod";
-import { sha256Base64Url } from "./bytes.js";
-import { forgeSignalSchema, permissionsSchema, repositoryNameSchema } from "./types.js";
+import { randomToken, sha256Base64Url } from "./bytes.js";
+import { ConnectError } from "./errors.js";
+import {
+  forgeSignalSchema,
+  permissionsSchema,
+  repositoryNameSchema,
+  type SignInOptions,
+} from "./types.js";
 
 /**
  * The wire contract between Kiwi Connect and a deployment. Connect and this library both
@@ -234,4 +240,14 @@ export function assertionNonce(state: string, codeChallenge: string): Promise<st
 
 export function pkceChallenge(verifier: string): Promise<string> {
   return sha256Base64Url(verifier);
+}
+
+/** The sign-in `state` and PKCE verifier: the caller's when given (checked), random otherwise. */
+export function signInSecrets(options: SignInOptions): { state: string; verifier: string } {
+  const state = options.state ?? randomToken(32);
+  const verifier = options.verifier ?? randomToken(32);
+  if (!stateSchema.safeParse(state).success || !codeVerifierSchema.safeParse(verifier).success) {
+    throw new ConnectError("invalid_request", "the sign-in state or verifier is malformed");
+  }
+  return { state, verifier };
 }

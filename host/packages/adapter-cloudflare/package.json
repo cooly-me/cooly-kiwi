@@ -12,7 +12,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@kiwi/ports": "workspace:*"
+    "@kiwi/engine": "workspace:*",
+    "@kiwi/ports": "workspace:*",
+    "@kiwi/server": "workspace:*"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "0.12.21",

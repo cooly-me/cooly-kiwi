@@ -1,4 +1,4 @@
-import { randomToken, readBodyLimited, timingSafeEqual } from "./bytes.js";
+import { readBodyLimited, timingSafeEqual } from "./bytes.js";
 import { ConnectError } from "./errors.js";
 import {
   GITHUB_DOT_COM,
@@ -12,7 +12,7 @@ import {
 } from "./github.js";
 import { importRsaPrivateKey } from "./pem.js";
 import { narrowPermissions } from "./permissions.js";
-import { pkceChallenge } from "./protocol.js";
+import { pkceChallenge, signInSecrets } from "./protocol.js";
 import {
   SIGNAL_KINDS,
   systemClock,
@@ -23,6 +23,7 @@ import {
   type ForgeSignal,
   type InstallationToken,
   type ReplayGuard,
+  type SignInOptions,
   type SignInSession,
   type SignInStart,
   type TokenRequest,
@@ -130,9 +131,8 @@ export class GitHubAppForgeCredentials implements ForgeCredentials {
     return signal;
   }
 
-  async beginSignIn(redirectUri: string): Promise<SignInStart> {
-    const state = randomToken(32);
-    const verifier = randomToken(32);
+  async beginSignIn(redirectUri: string, options: SignInOptions = {}): Promise<SignInStart> {
+    const { state, verifier } = signInSecrets(options);
     const url = authorizeUrl(this.endpoints, {
       clientId: this.options.clientId,
       redirectUri,

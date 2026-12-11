@@ -123,6 +123,17 @@ export interface SignInStart {
 }
 
 /**
+ * What a caller may fix for a sign-in instead of letting `beginSignIn` draw it: a deployment
+ * whose OAuth library already holds a random, browser-bound `state` passes that one, with a
+ * PKCE verifier it keeps beside it. Both are base64url: `state` 16 to 128 characters,
+ * `verifier` 43 to 128.
+ */
+export interface SignInOptions {
+  state?: string;
+  verifier?: string;
+}
+
+/**
  * Records single-use ids (signal deliveries, assertion ids) until they expire. `claim`
  * answers `true` the first time it sees an id and `false` after.
  */
@@ -140,7 +151,7 @@ export interface ForgeCredentials {
   installationToken(request?: TokenRequest): Promise<InstallationToken>;
   /** Verifies an incoming signal request; `null` for a verified event Kiwi does not use. */
   verifySignal(request: Request): Promise<ForgeSignal | null>;
-  beginSignIn(redirectUri: string): Promise<SignInStart>;
+  beginSignIn(redirectUri: string, options?: SignInOptions): Promise<SignInStart>;
   completeSignIn(callbackUrl: string | URL, session: SignInSession): Promise<VerifiedIdentity>;
 }
 

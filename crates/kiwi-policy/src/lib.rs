@@ -13,7 +13,7 @@ pub mod policytest;
 
 pub use access::{AccessError, FrontmatterAccess, KiwiOwners, PathDefaults};
 pub use directory::{
-    ClientGrant, DYNAMIC_CLIENT, Directory, DirectoryError, Identity, PLUGIN_CLIENT, Principal,
-    PrincipalKind, UNIDENTIFIED_CLIENT,
+    ClientGrant, Directory, DirectoryError, Identity, PLUGIN_CLIENT, Principal, PrincipalKind,
+    UNIDENTIFIED_CLIENT,
 };
 pub use gate::{Action, MATCHING_REVISION, PolicyError, PolicyGate, SCHEMA};
