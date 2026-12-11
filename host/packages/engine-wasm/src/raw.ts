@@ -112,6 +112,7 @@ export interface RawSnapshot {
 export interface RawShardEngine {
   query(op: string, request: Uint8Array): Uint8Array;
   setMemtable(rows: RawMemtableRow[]): void;
+  applyMemtable(rows: RawMemtableRow[], removed: string[]): void;
   setDenseCap(cap: number): void;
   bytesRead(): number;
   free(): void;

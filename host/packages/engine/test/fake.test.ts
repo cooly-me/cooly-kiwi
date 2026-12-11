@@ -139,6 +139,7 @@ describe("the fake engine", () => {
       scan: () => [],
       count: () => 0,
       version: 0,
+      changes: () => ({ rows: [], removed: [], version: 0 }),
     };
     const shard = new FakeShardEngineFactory().open({
       ref: { corpus: "acme", shard: 0 },

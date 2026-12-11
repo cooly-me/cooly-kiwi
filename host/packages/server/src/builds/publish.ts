@@ -10,6 +10,7 @@ import {
   type PublishResult,
 } from "@kiwi/ports";
 import { BLOB_LAYOUT, governanceBlob, readManifest } from "../snapshots.js";
+import { compileStamp } from "./records.js";
 import type { BuildContext } from "./deps.js";
 
 /** Reads a JSON blob written by a job. */
@@ -91,13 +92,17 @@ export async function activate(
   generation: number,
   segments: readonly string[],
 ): Promise<void> {
+  // Shards show memtable records compiled under this manifest's governance only.
+  const stamp = compileStamp(
+    context.deps.engine.build.manifestInfo(await manifestBytes(context, manifest)).governanceFiles,
+  );
   const layout = context.layout(segments);
   for (const [shard, share] of layout.entries()) {
     const client = context.deps.shards.shard({ corpus, shard });
     const keys = share.map((id) => BLOB_LAYOUT.segment(id));
     try {
       await client.hydrate(keys);
-      await client.activate(BLOB_LAYOUT.manifest(manifest), generation, keys);
+      await client.activate(BLOB_LAYOUT.manifest(manifest), generation, keys, stamp);
     } catch (error) {
       if (!isPortError(error, "superseded")) {
         throw error;

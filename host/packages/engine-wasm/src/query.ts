@@ -16,7 +16,7 @@ import {
 } from "@kiwi/engine";
 import {
   PortError,
-  type MemtableReader,
+  type MemtableRow,
   type ShardEngine,
   type ShardEngineContext,
   type ShardEngineFactory,
@@ -395,11 +395,11 @@ interface ShardInstance {
   readonly engines: Set<WasmShard>;
 }
 
-/** The memtable rows, as the engine indexes them. */
-function memtableRows(memtable: MemtableReader): RawMemtableRow[] {
-  const rows: RawMemtableRow[] = [];
-  for (const row of memtable.scan()) {
-    rows.push({
+/** Memtable rows, as the engine indexes them. */
+function memtableRows(rows: Iterable<MemtableRow>): RawMemtableRow[] {
+  const out: RawMemtableRow[] = [];
+  for (const row of rows) {
+    out.push({
       path: row.path,
       version: row.version,
       deleted: row.deleted,
@@ -407,7 +407,7 @@ function memtableRows(memtable: MemtableReader): RawMemtableRow[] {
       ...(row.vector === null ? {} : { vector: row.vector }),
     });
   }
-  return rows;
+  return out;
 }
 
 /** Turns an engine failure into the port's errors, which survive the shard's transport. */
@@ -605,11 +605,18 @@ class WasmShard implements ShardEngine {
     const { instance, engine } = this.ensure();
     try {
       const memtable = this.#context.memtable;
-      const version = memtable.version;
-      // A shard that never held a memtable row has nothing to index.
-      if (version !== this.#indexed && (this.#indexed >= 0 || memtable.count() > 0)) {
-        engine.setMemtable(memtableRows(memtable));
+      if (this.#indexed < 0) {
+        // A fresh engine indexes every row shown; a shard that holds none has nothing to.
+        const version = memtable.version;
+        if (memtable.count() > 0) {
+          engine.setMemtable(memtableRows(memtable.scan()));
+        }
         this.#indexed = version;
+      } else if (memtable.version !== this.#indexed) {
+        // Then only what changed since: rows written, and rows gone.
+        const changes = memtable.changes(this.#indexed);
+        engine.applyMemtable(memtableRows(changes.rows), [...changes.removed]);
+        this.#indexed = changes.version;
       }
       return engine.query(op, request);
     } catch (error) {

@@ -114,6 +114,7 @@ describe("the deployment module", () => {
       "check",
       "flush",
       "gc",
+      "rewrite",
     ]);
   });
 });

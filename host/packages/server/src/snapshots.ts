@@ -37,6 +37,9 @@ export const BLOB_LAYOUT = Object.freeze({
   openChecks: (corpus: string): string => `checks/${corpus}/open/`,
   /** A check's result, keyed by the hash of (head tree, base manifest). */
   checkResult: (corpus: string, key: string): string => `checks/${corpus}/results/${key}`,
+  /** A flushed record's source (gzipped), kept so it can be compiled again. */
+  recordSource: (corpus: string, path: string): string =>
+    `records/${corpus}/sources/${sha256Hex(path)}`,
   /** A reconcile session of a record corpus: its state and the paths each put sent. */
   ingestSession: (corpus: string, session: string): string => `ingest/${corpus}/${session}/`,
   /** A running job's pin: the keys garbage collection keeps for it. */

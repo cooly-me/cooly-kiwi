@@ -9,6 +9,7 @@ import {
 } from "@kiwi/ports";
 import { describe, expect, it } from "vitest";
 import { MEMTABLE_SHARD } from "../builds/ingest.js";
+import { compileStamp } from "../builds/records.js";
 import { clientStamp } from "../identity/caller.js";
 import { SCOPES } from "../identity/scopes.js";
 import { BLOB_LAYOUT } from "../snapshots.js";
@@ -134,6 +135,13 @@ function ids(outcome: ToolOutcome): string[] {
     id: string;
   }[];
   return items.map((item) => item.id);
+}
+
+/** The record ids of an answer, sorted. */
+function ticketIds(outcome: ToolOutcome): string[] {
+  return ids(outcome)
+    .filter((id) => id.includes(":tickets/"))
+    .sort();
 }
 
 /** The call records and events of the corpus's audit chain: archived, then still on the shard. */
@@ -264,7 +272,9 @@ export function describeQueries(name: string, make: () => Promise<QueryHarness>)
       );
       const memtable = harness.shards.shard({ corpus: records, shard: MEMTABLE_SHARD });
       expect(
-        await memtable.ingest([{ op: "upsert", path: "tickets/2.md", version: 1, body }]),
+        await memtable.ingest([
+          { op: "upsert", path: "tickets/2.md", version: 1, body, stamp: compileStamp(governance) },
+        ]),
       ).toEqual({ applied: 1, ignored: 0 });
 
       const bob = await token(harness, "bob");
@@ -348,6 +358,72 @@ export function describeQueries(name: string, make: () => Promise<QueryHarness>)
         expect(answer.text).not.toContain("Printer");
       }
       expect(harness.reranker.passages.join("\n")).not.toContain("printer");
+    });
+
+    it("hides records compiled under a narrower KIWIOWNERS until they are compiled again", async () => {
+      const harness = await make();
+      const records = tickets(harness);
+      const governance = (owners: string): Record<string, string> => ({
+        ...governanceOf(harness),
+        KIWIOWNERS: `* label=internal owner=@docs\ntickets/ label=${owners}\n`,
+      });
+      const docs = { "guide/b.md": BUILD_DOCS["guide/b.md"] };
+      const first = harness.github.commit("main", { ...governance("internal"), ...docs });
+      expect((await push(harness, first)).state).toBe("succeeded");
+      const flushedOne = await ingest(harness, {
+        op: "write",
+        records: [{ path: "tickets/1.md", version: 1, content: "# One\n\nThe printer jams.\n" }],
+      });
+      await flushed(harness, flushedOne);
+      // A second record stays in the memtable: its flush is not waited for.
+      expect(
+        await ingest(harness, {
+          op: "write",
+          records: [
+            { path: "tickets/2.md", version: 1, content: "# Two\n\nThe toaster smokes.\n" },
+          ],
+        }),
+      ).toMatchObject({ ok: true, applied: 1 });
+      const bob = await token(harness, "bob");
+      const alice = await token(harness, "alice");
+      const words = { queries: ["printer jams", "toaster smokes"] };
+      expect(ticketIds(await call(harness, bob, "kiwi_search", words))).toEqual(
+        [`${records}:tickets/1`, `${records}:tickets/2`].sort(),
+      );
+      // Tickets become restricted; no record is written again.
+      const second = harness.github.commit("main", { ...governance("restricted"), ...docs });
+      expect((await push(harness, second)).state).toBe("succeeded");
+      for (const answer of [
+        await call(harness, bob, "kiwi_search", words),
+        await call(harness, bob, "kiwi_search", { literal: "toaster" }),
+        await call(harness, bob, "kiwi_read", {
+          ids: [`${records}:tickets/1`, `${records}:tickets/2`],
+        }),
+      ]) {
+        expect(answer.text).not.toContain("printer");
+        expect(answer.text).not.toContain("toaster");
+      }
+      // The rewrite compiles every record again under the new KIWIOWNERS, from its source.
+      const stamp = sha256Hex(
+        JSON.stringify([
+          governance("restricted").KIWIOWNERS,
+          governance("restricted")[".kiwi/kiwi.toml"],
+        ]),
+      );
+      expect((await harness.settle(`rewrite/${records}/${stamp}`)).state).toBe("succeeded");
+      const done = (await audit(harness)).filter(
+        (record) => record.kind === "event" && record.type === "kiwi.reconcile.done",
+      );
+      expect(done.map((record) => (record.data as { corpus?: string }).corpus)).toContain(records);
+      // Restricted now: finance reads them, staff alone does not.
+      expect(ticketIds(await call(harness, alice, "kiwi_search", words))).toEqual(
+        [`${records}:tickets/1`, `${records}:tickets/2`].sort(),
+      );
+      expect((await call(harness, bob, "kiwi_search", words)).text).not.toContain("tickets/");
+      const status = await harness.shards
+        .shard({ corpus: records, shard: MEMTABLE_SHARD })
+        .status();
+      expect(status.memtableStale).toBe(0);
     });
 
     it("runs a call again on the new snapshot when a publish lands while it runs", async () => {

@@ -76,3 +76,5 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
+      # A shard of 100,000 atoms stays within 20 MiB at every tool's largest budget.
+      - run: pnpm --filter @kiwi/engine-wasm bench:memory

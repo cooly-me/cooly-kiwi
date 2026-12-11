@@ -30,6 +30,7 @@ export const JOB_KINDS = Object.freeze({
   check: "check",
   flush: "flush",
   gc: "gc",
+  rewrite: "rewrite",
 });
 
 /** The embedder builds embed passages with, and the plugin name the policy governs it by. */

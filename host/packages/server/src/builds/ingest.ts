@@ -28,8 +28,12 @@ import {
   writeJson,
 } from "./publish.js";
 import {
+  compileRecord,
+  compileStamp,
+  packSource,
   recordCorpus,
   servedGovernance,
+  unpackSource,
   type RecordCorpus,
   type ServedGovernance,
 } from "./records.js";
@@ -296,7 +300,8 @@ export class RecordIngest implements IngestService {
     const kiwiToml = governance[".kiwi/kiwi.toml"] ?? null;
     const rejected: Rejection[] = [];
     const writes: MemtableWrite[] = [];
-    const embeds: { path: string; version: number; doc: Uint8Array }[] = [];
+    const embeds: { path: string; version: number; doc: Uint8Array; source: Uint8Array }[] = [];
+    const stamp = compileStamp(governance);
     for (const r of batch) {
       if (!recordPathAllowed(target.corpus, r.path)) {
         rejected.push({
@@ -343,7 +348,12 @@ export class RecordIngest implements IngestService {
         });
         continue;
       }
-      embeds.push({ path: r.path, version: r.version, doc });
+      embeds.push({
+        path: r.path,
+        version: r.version,
+        doc,
+        source: await packSource(utf8(r.content)),
+      });
     }
     // Ids a record would share with another record (served, or earlier in this call) are
     // refused here; the flush checks again what arrived concurrently.
@@ -370,7 +380,14 @@ export class RecordIngest implements IngestService {
     });
     embeds.splice(0, embeds.length, ...accepted);
     for (const entry of accepted) {
-      writes.push({ op: "upsert", path: entry.path, version: entry.version, body: entry.doc });
+      writes.push({
+        op: "upsert",
+        path: entry.path,
+        version: entry.version,
+        body: entry.doc,
+        stamp,
+        source: entry.source,
+      });
     }
     for (const rejection of rejected) {
       await this.#context.emit("kiwi.ingest.rejected", {
@@ -575,7 +592,7 @@ export async function startFlush(context: BuildContext, corpus: string): Promise
 }
 
 /** Memtable rows page by page, in path order: never the whole memtable at once. */
-async function* memtablePages(shard: {
+export async function* memtablePages(shard: {
   memtable(after: string | null, limit: number): Promise<readonly MemtableRow[]>;
 }): AsyncGenerator<readonly MemtableRow[]> {
   let after: string | null = null;
@@ -645,9 +662,45 @@ async function runFlush(context: BuildContext, input: JsonValue, job: JobContext
         if (governance === null || corpus === undefined) {
           throw new NonRetryableError(`${name} is not a record corpus`);
         }
-        const rows = await firstRows(shard, FLUSH_ROWS);
-        if (rows.length === 0) {
+        const taken = await firstRows(shard, FLUSH_ROWS);
+        if (taken.length === 0) {
           return "empty";
+        }
+        // A record compiled under another governance than the one served is compiled again
+        // from its source; one with no source is dropped, never flushed with stale access.
+        const stamp = compileStamp(governance.files);
+        const rows: MemtableRow[] = [];
+        for (const row of taken) {
+          if (row.deleted || row.body === null || row.stamp === stamp) {
+            rows.push(row);
+            continue;
+          }
+          let body: Uint8Array | null = null;
+          if (row.source !== null) {
+            try {
+              body = await compileRecord(
+                context,
+                governance.files,
+                row.path,
+                await unpackSource(row.source),
+              );
+            } catch {
+              body = null;
+            }
+          }
+          if (body === null) {
+            await context.emit("kiwi.ingest.rejected", {
+              corpus: name,
+              principal: null,
+              path: row.path,
+              reason: "compile",
+              message:
+                "the record was compiled under another governance and has no source to compile again",
+            });
+            rows.push({ ...row, deleted: true, body: null });
+            continue;
+          }
+          rows.push({ ...row, body, stamp });
         }
         beat.check();
         const head = await context.coordinatorOf(name).head();
@@ -683,6 +736,18 @@ async function runFlush(context: BuildContext, input: JsonValue, job: JobContext
           .filter((row) => row.deleted && known.has(documentPath(row.path)))
           .map((row) => documentPath(row.path));
         const marks = rows.map((row) => ({ path: row.path, version: row.version }));
+        // Each flushed record keeps its source, so a governance change compiles it again.
+        for (const row of upserts) {
+          if (row.source !== null) {
+            await blobs.put(BLOB_LAYOUT.recordSource(name, row.path), row.source);
+          }
+        }
+        const gone = rows
+          .filter((row) => row.deleted)
+          .map((row) => BLOB_LAYOUT.recordSource(name, row.path));
+        if (gone.length > 0) {
+          await blobs.delete(gone);
+        }
         if (upserts.length === 0 && removed.length === 0) {
           const state: FlushState = {
             manifest: null,

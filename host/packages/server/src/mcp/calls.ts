@@ -14,7 +14,7 @@ import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import type { Caller } from "../identity/caller.js";
 import { readLabels } from "../identity/scopes.js";
 import { MEMTABLE_SHARD } from "../builds/ingest.js";
-import { recordCorpora } from "../builds/records.js";
+import { compileStamp, recordCorpora } from "../builds/records.js";
 import type { CallScope, ScopeCorpus, ToolAnswer } from "../orchestration.js";
 import type { Runtime } from "../runtime.js";
 import type { ServedSnapshot } from "../snapshots.js";
@@ -115,9 +115,9 @@ export function identityOf(context: CallContext): EngineIdentity {
  * declares that has published a snapshot, named by its corpus. A record corpus is governed
  * by the primary's current policy (it is judged by corpus 0, whatever governance its last
  * flush pinned) and takes the primary's `[retrieval]`. Its records took their access from
- * `KIWIOWNERS` when they were compiled, so a record corpus whose snapshot was built under
- * another `KIWIOWNERS` than the one served now is not read until its records are written
- * again.
+ * `KIWIOWNERS` (and their atoms from `kiwi.toml`) when they were compiled, so a record
+ * corpus whose snapshot was built under another compile stamp than the one served now is
+ * not read until the rewrite job has compiled it again.
  */
 async function corporaOf(runtime: Runtime, primary: ServedSnapshot): Promise<ScopeCorpus[]> {
   const out: ScopeCorpus[] = [
@@ -130,11 +130,11 @@ async function corporaOf(runtime: Runtime, primary: ServedSnapshot): Promise<Sco
       judgedBy: null,
     },
   ];
-  const owners = primary.governanceFiles.KIWIOWNERS ?? "";
+  const stamp = compileStamp(primary.governanceFiles);
   const records = recordCorpora(primary.settings.records, primary.corpus);
   for (const name of [...records.keys()].sort()) {
     const served = await runtime.snapshots.current(name);
-    if (served !== null && (served.governanceFiles.KIWIOWNERS ?? "") === owners) {
+    if (served !== null && compileStamp(served.governanceFiles) === stamp) {
       out.push({
         name,
         snapshot: served,

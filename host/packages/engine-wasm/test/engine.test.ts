@@ -1,5 +1,12 @@
 import { EngineError, encodeVectors, type QueryStep } from "@kiwi/engine";
-import { PortError, blake3Hex, utf8, type MemtableReader, type MemtableRow } from "@kiwi/ports";
+import {
+  PortError,
+  blake3Hex,
+  utf8,
+  type MemtableChanges,
+  type MemtableReader,
+  type MemtableRow,
+} from "@kiwi/ports";
 import { describe, expect, it } from "vitest";
 import { WasmEngine, WasmShardEngines } from "../src/index.js";
 import { loadBuildModule, loadQueryModule } from "../src/node.js";
@@ -184,13 +191,7 @@ describe("the wasm engine", async () => {
     const queryModule = await loadQueryModule();
     const engine = new WasmEngine(module, { query: queryModule });
     const { manifest, manifestId, segmentId, segment } = buildSnapshot(engine);
-    const rows: MemtableRow[] = [];
-    const memtable: MemtableReader = {
-      get: () => null,
-      scan: () => rows,
-      count: () => rows.length,
-      version: 0,
-    };
+    const memtable = new MemoryMemtable();
     const shards = new WasmShardEngines(queryModule, { denseCap: 1000 });
     const key = `segments/${segmentId}.seg`;
     const shard = await shards.open({
@@ -252,6 +253,32 @@ describe("the wasm engine", async () => {
         request: { ids: [] },
       }),
     ).toEqual({ kind: "invalid", message: "ids must not be empty" });
+    // Records reach the engine by what changed: written, replaced, then removed.
+    const record = (text: string): Uint8Array =>
+      engine.build.compile("z.md", utf8(`# Zebra\n\n${text}\n`), INTERNAL, null);
+    const zebra = () =>
+      ask({
+        corpora: [
+          {
+            layout: [[segmentId]],
+            view: alice.classes,
+            memtable: 0,
+            identity: { principal: "alice", client: "cli", channel: "token", labels: null },
+          },
+        ],
+        tool: "kiwi_search",
+        request: { queries: ["zebra crossing"] },
+      });
+    const answered = (step: QueryStep): string =>
+      step.kind === "done" ? step.answer : JSON.stringify(step);
+    memtable.write("z.md", 1, record("A zebra crossing."));
+    expect(answered(zebra())).toContain('"id":"z"');
+    memtable.write("z.md", 2, record("Another zebra crossing, wider."));
+    expect(answered(zebra())).toContain("wider");
+    memtable.remove("z.md");
+    expect(answered(zebra())).not.toContain('"id":"z"');
+    // The engine opened on an empty memtable, so every record came to it as a change.
+    expect(memtable.full).toBe(0);
     // A request naming another manifest is refused as stale by the port's error.
     expect(() =>
       shard.query(
@@ -288,7 +315,13 @@ describe("the wasm engine", async () => {
         read: (_segment: string, offset: number, length: number) =>
           segment.subarray(offset, offset + length),
       },
-      memtable: { get: () => null, scan: () => [], count: () => 0, version: 0 },
+      memtable: {
+        get: () => null,
+        scan: () => [],
+        count: () => 0,
+        version: 0,
+        changes: () => ({ rows: [], removed: [], version: 0 }),
+      },
       loadManifest: async () => manifest,
     });
     const view = engine.view(manifest, {
@@ -368,4 +401,57 @@ function buildSnapshot(engine: WasmEngine): {
     segmentId: out.segmentId ?? "",
     segment: out.segment,
   };
+}
+
+const INTERNAL = Object.freeze({ label: "internal", groups: [], owner: null });
+
+/** A memtable in memory that tells what changed by version, and counts full reads. */
+class MemoryMemtable implements MemtableReader {
+  readonly #rows = new Map<string, MemtableRow & { readonly seq: number }>();
+  readonly #removed = new Map<string, number>();
+  version = 0;
+  /** Times the whole memtable was read. */
+  full = 0;
+
+  write(path: string, version: number, body: Uint8Array): void {
+    this.version += 1;
+    this.#rows.set(path, {
+      path,
+      version,
+      deleted: false,
+      body,
+      vector: null,
+      stamp: null,
+      source: null,
+      seq: this.version,
+    });
+    this.#removed.delete(path);
+  }
+
+  remove(path: string): void {
+    this.version += 1;
+    this.#rows.delete(path);
+    this.#removed.set(path, this.version);
+  }
+
+  get(path: string): MemtableRow | null {
+    return this.#rows.get(path) ?? null;
+  }
+
+  scan(): Iterable<MemtableRow> {
+    this.full += 1;
+    return [...this.#rows.values()];
+  }
+
+  count(): number {
+    return this.#rows.size;
+  }
+
+  changes(version: number): MemtableChanges {
+    return {
+      rows: [...this.#rows.values()].filter((row) => row.seq > version),
+      removed: [...this.#removed].filter(([, seq]) => seq > version).map(([path]) => path),
+      version: this.version,
+    };
+  }
 }

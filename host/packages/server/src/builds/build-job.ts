@@ -9,6 +9,7 @@ import {
 } from "@kiwi/ports";
 import { z } from "zod";
 import { BLOB_LAYOUT } from "../snapshots.js";
+import { scheduleRewrites } from "./rewrite.js";
 import { BlockCache } from "./blocks.js";
 import { JOB_KINDS, type BuildContext, type Heartbeat } from "./deps.js";
 import {
@@ -426,6 +427,8 @@ async function runBuild(context: BuildContext, input: JsonValue, job: JobContext
   });
 
   await job.step("follow", async () => {
+    // Record corpora built under the governance this commit replaced are rewritten.
+    await scheduleRewrites(context);
     await context.emit("kiwi.build.published", {
       commit,
       manifest: result.manifest,

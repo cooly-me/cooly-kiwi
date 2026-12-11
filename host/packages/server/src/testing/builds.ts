@@ -418,10 +418,20 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
       const served = await head(harness);
       expect(served.commit).toBe(next);
       expect((await manifestInfo(harness, served.manifest)).vectorsMissing).toBe(0);
-      const status = await harness.shards.shard({ corpus: harness.corpus, shard: 0 }).status();
+      // A job the tick started may publish the served commit again: the shard follows the
+      // pointer, whichever generation it is at once activated.
+      const shard = harness.shards.shard({ corpus: harness.corpus, shard: 0 });
+      let status = await shard.status();
+      let pointer = await head(harness);
+      for (let round = 0; round < 200 && status.generation !== pointer.generation; round += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        status = await shard.status();
+        pointer = await head(harness);
+      }
+      expect(pointer.commit).toBe(next);
       expect(status).toMatchObject({
-        manifest: BLOB_LAYOUT.manifest(served.manifest),
-        generation: served.generation,
+        manifest: BLOB_LAYOUT.manifest(pointer.manifest),
+        generation: pointer.generation,
       });
     });
 

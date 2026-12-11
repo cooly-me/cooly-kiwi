@@ -356,9 +356,19 @@ directory). A body is one call: `write` (upserts and deletes), `begin`, `put`, `
   is governed by its repository's current policy, whatever governance its last flush
   pinned: the caller's view of it, its memtable's classes and its embedder's and
   reranker's classes are all judged by the primary's served governance. Its records took
-  their access from `KIWIOWNERS` when they were compiled, so a record corpus whose snapshot
-  was built under another `KIWIOWNERS` than the one served is not read until its records
-  are written again. A shard's memtable holds at most 8 MiB of records; past it, writes are
+  their access from `KIWIOWNERS` (and their atoms from `kiwi.toml`) when they were
+  compiled; together these are the governance's compile stamp. Every record carries the
+  stamp it was compiled under and its source (the Markdown as written, gzipped: in its
+  memtable row, then in the blob store once flushed). The server reads no record corpus
+  whose snapshot was built under another stamp than the primary's, and a shard shows no
+  memtable record compiled under another stamp than its active manifest's (it counts them
+  in `memtableStale`): both fail closed. When the primary publishes a new stamp, its build
+  starts a `rewrite` job for each record corpus (keyed by the stamp; the reconcile tick
+  starts any missing one): it compiles the memtable's stale records again from their
+  sources, builds the corpus's snapshot again from every record's kept source, publishes
+  and activates it, and emits `kiwi.reconcile.done`; a record with no source left is
+  dropped and said so (`kiwi.ingest.rejected`). A flush compiles a stale record again
+  before it writes it. A shard's memtable holds at most 8 MiB of records; past it, writes are
   refused as `busy` (`503` with `retry-after`) while a flush drains it. A record whose ids another record
   holds is refused at ingest (against the served records and the call's earlier records),
   and a flush refuses and drops one that arrived concurrently, so it never blocks the rest.
@@ -373,8 +383,12 @@ directory). A body is one call: `write` (upserts and deletes), `begin`, `put`, `
   governance hash.
 - **Reading the memtable.** The shard holding it gives its rows (`MemtableReader.scan()`:
   path with `.md`, version, tombstone, the compiled record, its vector records) to its
-  engine (`setMemtable`) whenever they change; the engine indexes them into a segment held
-  in memory and reads it like the snapshot's, under the same view. A run's first round
+  engine when the engine opens (`setMemtable`), then only what changed since the version
+  the engine read (`MemtableReader.changes(version)`: rows written, paths flushed or no
+  longer shown; `applyMemtable`): the engine indexes those records alone and keeps the
+  others it indexed, then builds the segment it holds in memory from them all and reads
+  it like the snapshot's, under the same view. The version is durable, in the shard's
+  SQLite. A run's first round
   asks that shard for the memtable's state (`overlay`: its version, the snapshot documents
   its records replace or delete, its documents and statistics, and the classes the snapshot
   does not list with their chains); every later request carries the version, and the run

@@ -1,7 +1,7 @@
-import { PortError, assertCorpusName } from "@kiwi/ports";
+import { PortError, assertCorpusName, sha256Hex, toArrayBuffer } from "@kiwi/ports";
 import { z } from "zod";
 import { readSettings } from "../settings.js";
-import { governanceFiles } from "../snapshots.js";
+import { BLOB_LAYOUT, governanceFiles } from "../snapshots.js";
 import type { BuildContext } from "./deps.js";
 
 /**
@@ -31,6 +31,62 @@ export interface RecordCorpus {
   readonly name: string;
   readonly prefixes: readonly string[];
   readonly maxRows: number;
+}
+
+/**
+ * The compile stamp of a governance: what a record's compiled form depends on beside its
+ * text (`KIWIOWNERS`, which gives its access, and `kiwi.toml`, which shapes its atoms). A
+ * record compiled under another stamp than its snapshot's is never shown, and is compiled
+ * again from its source.
+ */
+export function compileStamp(files: Readonly<Record<string, string>>): string {
+  return sha256Hex(JSON.stringify([files.KIWIOWNERS ?? "", files[".kiwi/kiwi.toml"] ?? ""]));
+}
+
+/** A record's source, gzipped as the memtable and the blob store keep it. */
+export async function packSource(bytes: Uint8Array): Promise<Uint8Array> {
+  return pipe(bytes, new CompressionStream("gzip"));
+}
+
+/** A record's source from its gzipped form. */
+export async function unpackSource(bytes: Uint8Array): Promise<Uint8Array> {
+  return pipe(bytes, new DecompressionStream("gzip"));
+}
+
+async function pipe(
+  bytes: Uint8Array,
+  through: CompressionStream | DecompressionStream,
+): Promise<Uint8Array> {
+  const stream = new Blob([toArrayBuffer(bytes)])
+    .stream()
+    .pipeThrough(through as ReadableWritablePair<Uint8Array, Uint8Array>);
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+/**
+ * Compiles a record's text under `files`, through the shared compile cache; fails when the
+ * text is not a document.
+ */
+export async function compileRecord(
+  context: BuildContext,
+  files: Readonly<Record<string, string>>,
+  path: string,
+  bytes: Uint8Array,
+): Promise<Uint8Array> {
+  const { engine, blobs } = context.deps;
+  const plan = engine.build.plan(null, { tree: [[path, sha256Hex(bytes)]], governance: files });
+  const entry = plan.compile[0];
+  if (entry === undefined) {
+    throw new Error("the record is not a document");
+  }
+  const key = BLOB_LAYOUT.compiled(entry.key);
+  const cached = await blobs.get(key);
+  if (cached !== null) {
+    return cached;
+  }
+  const doc = engine.build.compile(path, bytes, entry.defaults, files[".kiwi/kiwi.toml"] ?? null);
+  await blobs.put(key, doc, { ifAbsent: true });
+  return doc;
 }
 
 /** Reads `[records]`; a table that does not validate declares no record corpus. */

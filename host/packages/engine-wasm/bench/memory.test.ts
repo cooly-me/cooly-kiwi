@@ -90,6 +90,7 @@ it(
       scan: () => [],
       count: () => 0,
       version: 0,
+      changes: () => ({ rows: [], removed: [], version: 0 }),
     };
     const ref = { corpus: "bench", shard: 0 };
     const shard = await shards.open({

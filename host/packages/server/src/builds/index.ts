@@ -12,6 +12,7 @@ import { checkJob } from "./check-job.js";
 import { BuildContext, JOB_KINDS, type BuildDeps } from "./deps.js";
 import { gcJob } from "./gc.js";
 import { MEMTABLE_SHARD, RecordIngest, flushJob, startFlush } from "./ingest.js";
+import { rewriteJob, scheduleRewrites } from "./rewrite.js";
 import { backfillJob, mergeJob } from "./maintenance-jobs.js";
 import { manifestBytes, repairActivation } from "./publish.js";
 import { ForgeProposals } from "./proposals.js";
@@ -156,6 +157,7 @@ export class BuildOrchestration {
         checkJob(this.context),
         flushJob(this.context),
         gcJob(this.context),
+        rewriteJob(this.context),
       ],
       tasks,
     };
@@ -210,6 +212,8 @@ export class BuildOrchestration {
         }
       }
     }
+    // A record corpus not built under the served governance is rewritten.
+    started.push(...(await scheduleRewrites(context)));
     const corpora = [context.corpus];
     const governance = await servedGovernance(context);
     for (const name of governance?.records.keys() ?? []) {
