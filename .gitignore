@@ -2,3 +2,4 @@
 node_modules
 dist
 .wrangler
+host/packages/engine-wasm/wasm

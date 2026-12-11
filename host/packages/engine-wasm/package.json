@@ -1,0 +1,26 @@
+{
+  "name": "@kiwi/engine-wasm",
+  "version": "0.3.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./node": "./src/node.ts",
+    "./kiwi_build.wasm": "./wasm/kiwi_build.wasm"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@kiwi/engine": "workspace:*",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "binaryen": "132.0.0",
+    "vitest": "^3.2.4"
+  }
+}

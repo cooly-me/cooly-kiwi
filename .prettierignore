@@ -7,3 +7,4 @@ pnpm-lock.yaml
 crates
 fixtures
 bench
+host/packages/engine-wasm/wasm

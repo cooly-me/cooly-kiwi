@@ -1791,6 +1791,8 @@ dependencies = [
  "proptest",
  "roaring",
  "serde",
+ "serde_json",
+ "serde_yaml_ng",
  "thiserror",
 ]
 
