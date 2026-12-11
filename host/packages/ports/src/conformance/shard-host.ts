@@ -283,6 +283,34 @@ export function describeShardHost(
       expect((await shard.status()).memtableRows).toBe(2);
     });
 
+    it("refuses writes past the memtable's bytes as busy, until rows are flushed", async () => {
+      const { harness, shard } = await setup();
+      const body = new Uint8Array(1024 * 1024 - 1);
+      const write = (n: number) => ({
+        op: "upsert" as const,
+        path: `big/${n}`,
+        version: 1,
+        body,
+      });
+      for (let n = 0; n < 8; n += 1) {
+        expect(await shard.ingest([write(n)])).toEqual({ applied: 1, ignored: 0 });
+      }
+      await expect(shard.ingest([write(8)])).rejects.toSatisfy((e) => isPortError(e, "busy"));
+      // A delete takes no room and is always taken.
+      expect(await shard.ingest([{ op: "delete", path: "big/0", version: 2 }])).toEqual({
+        applied: 1,
+        ignored: 0,
+      });
+      const seg = await segment(harness.blobs, 1);
+      await shard.hydrate([seg.key]);
+      await shard.activate("manifests/drained", 3, [seg.key]);
+      await shard.markFlushed(
+        3,
+        Array.from({ length: 4 }, (_, n) => ({ path: `big/${n + 1}`, version: 1 })),
+      );
+      expect(await shard.ingest([write(8)])).toEqual({ applied: 1, ignored: 0 });
+    });
+
     it("pages the memtable and drops only rows flushed at their current version", async () => {
       const { harness, shard } = await setup();
       await shard.ingest(

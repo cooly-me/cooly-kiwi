@@ -287,6 +287,37 @@ export function describeCorpusCoordinator(
         expect((await corpus.history(4, 10)).map((p) => p.generation)).toEqual([3, 2, 1]);
       });
 
+      it("resolves a rev along the served lineage only, since the last reroot", async () => {
+        const { corpus } = await setup();
+        const lease = await leased(corpus);
+        // Two commits sharing a seven-digit prefix, then a force-push to another branch.
+        const a = `abcdef1${"0".repeat(33)}`;
+        const b = `abcdef1${"1".repeat(33)}`;
+        const c = `abcdef2${"2".repeat(33)}`;
+        await corpus.publish({
+          lease,
+          from: null,
+          commit: a,
+          manifest: "manifests/a",
+          lineage: [],
+        });
+        await corpus.publish({ lease, from: a, commit: b, manifest: "manifests/b", lineage: [a] });
+        expect(await corpus.resolveRev("abcdef1")).toBeNull();
+        expect(await corpus.resolveRev(a.slice(0, 12))).toEqual({
+          commit: a,
+          manifest: "manifests/a",
+        });
+        expect(await corpus.resolveRev(b)).toEqual({ commit: b, manifest: "manifests/b" });
+        await corpus.reroot({ lease, from: b, commit: c, manifest: "manifests/c", reason: "x" });
+        // The branch the force-push left is no longer cited; the new lineage is.
+        expect(await corpus.resolveRev(a.slice(0, 12))).toBeNull();
+        expect(await corpus.resolveRev(b)).toBeNull();
+        expect(await corpus.resolveRev("abcdef2")).toEqual({ commit: c, manifest: "manifests/c" });
+        await expect(corpus.resolveRev("ABCDEF2")).rejects.toSatisfy((e) =>
+          isPortError(e, "invalid_argument"),
+        );
+      });
+
       it("lets one of two racing writers publish", async () => {
         const { corpus } = await setup();
         const lease = await leased(corpus);
@@ -504,6 +535,28 @@ export function describeCorpusCoordinator(
         expect(await corpus.allow("principal:mallory")).toBe(true);
         expect(await corpus.denied(["principal:mallory"])).toEqual([]);
         await expect(corpus.deny("nonsense", harness.now() + DAY, "x")).rejects.toSatisfy((e) =>
+          isPortError(e, "invalid_argument"),
+        );
+      });
+    });
+
+    describe("deployment secrets", () => {
+      it("generates a secret once, and keeps the previous one only while asked", async () => {
+        const { harness, corpus } = await setup();
+        const first = await corpus.secret("cursor");
+        expect(first.current).toMatch(/^[0-9a-f]{64}$/);
+        expect(first.previous).toBeNull();
+        expect(await corpus.secret("cursor")).toEqual(first);
+        const rotated = await corpus.rotateSecret("cursor", DAY);
+        expect(rotated.current).not.toBe(first.current);
+        expect(rotated.previous).toBe(first.current);
+        expect(await corpus.secret("cursor")).toEqual(rotated);
+        // A previous secret kept briefly stops opening once its time is over.
+        const brief = await corpus.rotateSecret("cursor", 50);
+        expect(brief.previous).toBe(rotated.current);
+        await harness.advance(60);
+        expect(await corpus.secret("cursor")).toEqual({ current: brief.current, previous: null });
+        await expect(corpus.rotateSecret("cursor", 31 * DAY)).rejects.toSatisfy((e) =>
           isPortError(e, "invalid_argument"),
         );
       });

@@ -17,7 +17,9 @@ export type PortErrorCode =
   /** A shard or corpus actor was addressed with another actor's identity. */
   | "misrouted"
   /** A write carried a generation older than the one the actor already holds. */
-  | "superseded";
+  | "superseded"
+  /** The actor holds all it may for now (a full memtable): retry once it has flushed. */
+  | "busy";
 
 export class PortError extends Error {
   override readonly name = "PortError";

@@ -326,6 +326,12 @@ export const BLOCK_SIZE = 64 * 1024;
 /** Bytes fetched from the blob store per range request while hydrating. */
 export const HYDRATE_WINDOW = 4 * 1024 * 1024;
 const MAX_RECORD_BYTES = 1024 * 1024;
+/**
+ * The most bytes of records (bodies and vectors) a shard's memtable holds; past it, writes
+ * are refused as `busy` until a flush drains it. Its engine indexes the whole memtable
+ * whenever it changes, so this bounds that work and the memory it takes.
+ */
+export const MAX_MEMTABLE_BYTES = 8 * 1024 * 1024;
 
 const SHARD_SCHEMA: readonly Migration[] = Object.freeze([
   Object.freeze({
@@ -652,6 +658,19 @@ export class ShardCore {
         check(write.body.byteLength <= MAX_RECORD_BYTES, "a record body is at most 1 MiB");
       }
     }
+    const incoming = writes.reduce(
+      (sum, write) =>
+        sum +
+        (write.op === "upsert" ? write.body.byteLength + (write.vector?.byteLength ?? 0) : 0) +
+        (write.op === "vector" ? write.vector.byteLength : 0),
+      0,
+    );
+    if (incoming > 0 && this.memtableBytes() + incoming > MAX_MEMTABLE_BYTES) {
+      throw new PortError(
+        "busy",
+        `the memtable holds its ${MAX_MEMTABLE_BYTES} bytes; write again once it has flushed`,
+      );
+    }
     let applied = 0;
     this.#sql.transaction(() => {
       for (const write of writes) {
@@ -696,6 +715,15 @@ export class ShardCore {
       this.#memtable.changed();
     }
     return { applied, ignored: writes.length - applied };
+  }
+
+  /** Bytes of the memtable's bodies and vectors. */
+  memtableBytes(): number {
+    return asNumber(
+      this.#sql.exec(
+        "SELECT coalesce(sum(coalesce(length(body), 0) + coalesce(length(vector), 0)), 0) AS n FROM memtable",
+      )[0]?.n,
+    );
   }
 
   memtable(after: string | null, limit: number): MemtableRow[] {
