@@ -1,2 +1,9 @@
 export * from "./engine.js";
-export { ModuleMismatchError, instantiateBuildModule, type RawBuildModule } from "./raw.js";
+export * from "./query.js";
+export {
+  ModuleMismatchError,
+  instantiateBuildModule,
+  instantiateQueryModule,
+  type RawBuildModule,
+  type RawQueryModule,
+} from "./raw.js";

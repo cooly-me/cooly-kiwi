@@ -1,16 +1,17 @@
-import { EngineError, encodeVectors } from "@kiwi/engine";
-import { blake3Hex } from "@kiwi/ports";
+import { EngineError, encodeVectors, type QueryStep } from "@kiwi/engine";
+import { PortError, blake3Hex, utf8, type MemtableReader, type MemtableRow } from "@kiwi/ports";
 import { describe, expect, it } from "vitest";
-import { WasmEngine } from "../src/index.js";
-import { loadBuildModule } from "../src/node.js";
+import { WasmEngine, WasmShardEngines } from "../src/index.js";
+import { loadBuildModule, loadQueryModule } from "../src/node.js";
 
 const GOVERNANCE = Object.freeze({
-  KIWIOWNERS: "* label=internal owner=@docs\n",
+  KIWIOWNERS: "* label=internal owner=@docs\nb.md label=restricted\n",
   ".kiwi/policy.cedar":
     'permit (principal in Kiwi::Group::"staff", action, resource) when { resource.label == "internal" };\n' +
     'permit (principal, action == Kiwi::Action::"read", resource) when { context.client == "plugin" };\n',
   ".kiwi/principals.yaml":
-    "principals:\n  - id: alice\n    groups: [staff]\n    sso: true\n    github: 7\n    emails: [Alice@Acme.test]\nclients:\n  - id: cli\n",
+    "principals:\n  - id: alice\n    groups: [staff]\n    sso: true\n    github: 7\n    emails: [Alice@Acme.test]\n" +
+    "  - id: bob\n    groups: []\nclients:\n  - id: cli\n  - id: narrow\n    labels: [public]\n",
 });
 
 const DOCS = Object.freeze({
@@ -23,10 +24,10 @@ const EMBEDDER = Object.freeze({ name: "embed", model: "m", dims: 3, network: tr
 describe("the wasm engine", async () => {
   const module = await loadBuildModule();
 
-  it("parses governance into the server's shape and decides label views", () => {
+  it("parses governance into the server's shape", () => {
     const engine = new WasmEngine(module);
     const governance = engine.governance(GOVERNANCE);
-    expect(governance.labels).toEqual(["internal"]);
+    expect(governance.labels).toEqual(["internal", "restricted"]);
     expect(governance.directory.principals[0]).toMatchObject({
       id: "alice",
       kind: "person",
@@ -34,14 +35,10 @@ describe("the wasm engine", async () => {
       github: 7,
       emails: ["alice@acme.test"],
     });
-    expect(governance.directory.clients).toEqual([{ id: "cli", labels: null, admin: false }]);
-    const view = engine.view(governance, {
-      principal: "alice",
-      client: "cli",
-      channel: "token",
-      labels: null,
-    });
-    expect(view.labels).toEqual(["internal"]);
+    expect(governance.directory.clients).toEqual([
+      { id: "cli", labels: null, admin: false },
+      { id: "narrow", labels: ["public"], admin: false },
+    ]);
     expect(() => engine.governance({ KIWIOWNERS: "x bad=1\n" })).toThrow(EngineError);
     expect(engine.revision).toMatch(/^compile-/);
   });
@@ -169,4 +166,154 @@ describe("the wasm engine", async () => {
     expect(one.revision).toBe(two.revision);
     expect(one.build).not.toBe(two.build);
   });
+
+  it("decides views by groups, the client's grant and label scopes", async () => {
+    const engine = new WasmEngine(module, { query: await loadQueryModule() });
+    const { manifest } = buildSnapshot(engine);
+    const view = (principal: string, client: string, labels: string[] | null) =>
+      engine.view(manifest, { principal, client, channel: "token", labels }).classes.length;
+    expect(view("alice", "cli", null)).toBe(1);
+    expect(view("bob", "cli", null)).toBe(0);
+    expect(view("alice", "narrow", null)).toBe(0);
+    expect(view("alice", "cli", ["restricted"])).toBe(0);
+    expect(view("alice", "cli", ["internal"])).toBe(1);
+    expect(engine.query.pluginClasses(manifest, EMBEDDER)).toHaveLength(2);
+  });
+
+  it("answers a stepped query over shard engines, and refuses a stale one", async () => {
+    const queryModule = await loadQueryModule();
+    const engine = new WasmEngine(module, { query: queryModule });
+    const { manifest, manifestId, segmentId, segment } = buildSnapshot(engine);
+    const rows: MemtableRow[] = [];
+    const memtable: MemtableReader = {
+      get: () => null,
+      scan: () => rows,
+      count: () => rows.length,
+      version: 0,
+    };
+    const shards = new WasmShardEngines(queryModule, { denseCap: 1000 });
+    const key = `segments/${segmentId}.seg`;
+    const shard = await shards.open({
+      ref: { corpus: "acme", shard: 0 },
+      manifest: `manifests/${manifestId}`,
+      segments: [key],
+      blocks: {
+        size: () => segment.byteLength,
+        read: (_segment, offset, length) => segment.subarray(offset, offset + length),
+      },
+      memtable,
+      loadManifest: async () => manifest,
+    });
+    const alice = engine.view(manifest, {
+      principal: "alice",
+      client: "cli",
+      channel: "token",
+      labels: null,
+    });
+    const ask = (input: Parameters<typeof engine.query.run>[0]): QueryStep => {
+      const run = engine.query.run(input);
+      run.setSnapshot(0, engine.query.snapshot(manifest));
+      for (;;) {
+        const step = run.step();
+        if (step.kind !== "calls") {
+          run.close();
+          return step;
+        }
+        run.reply(
+          step.calls.map((call) => {
+            try {
+              return shard.query(call.op, utf8(call.request));
+            } catch (error) {
+              return { error: error instanceof Error ? error.message : String(error) };
+            }
+          }),
+        );
+      }
+    };
+    const found = ask({
+      corpora: [{ layout: [[segmentId]], view: alice.classes }],
+      tool: "kiwi_search",
+      request: { queries: ["document"] },
+    });
+    expect(found.kind).toBe("done");
+    if (found.kind === "done") {
+      const ids = (JSON.parse(found.answer) as { results: { id: string }[] }).results.map(
+        (r) => r.id,
+      );
+      expect(ids).toEqual(["a"]);
+      expect(found.audit).toMatchObject([
+        { namespace: "default", sections: ["a"], degraded: false },
+      ]);
+    }
+    expect(
+      ask({
+        corpora: [{ layout: [[segmentId]], view: alice.classes }],
+        tool: "kiwi_read",
+        request: { ids: [] },
+      }),
+    ).toEqual({ kind: "invalid", message: "ids must not be empty" });
+    // A request naming another manifest is refused as stale by the port's error.
+    expect(() =>
+      shard.query(
+        "stats",
+        utf8(JSON.stringify({ manifest: "0".repeat(64), overlay: null, request: {} })),
+      ),
+    ).toThrow(PortError);
+    // A manifest whose bytes are not its id is refused.
+    await expect(
+      shards.open({
+        ref: { corpus: "acme", shard: 1 },
+        manifest: `manifests/${"1".repeat(64)}`,
+        segments: [key],
+        blocks: { size: () => 0, read: () => new Uint8Array() },
+        memtable,
+        loadManifest: async () => manifest,
+      }),
+    ).rejects.toSatisfy((error) => error instanceof PortError && error.code === "integrity");
+    expect(shards.memory({ corpus: "acme", shard: 0 })).toBeGreaterThan(0);
+    shard.close();
+  });
 });
+
+/** A snapshot of the fixtures, built in memory. */
+function buildSnapshot(engine: WasmEngine): {
+  manifest: Uint8Array;
+  manifestId: string;
+  segmentId: string;
+  segment: Uint8Array;
+} {
+  const tree = [
+    ...Object.keys(DOCS).map((path, i): [string, string] => [path, `blob${i}`]),
+    ...Object.keys(GOVERNANCE).map((path): [string, string] => [path, `gov-${path}`]),
+  ];
+  const plan = engine.build.plan(null, { tree, governance: GOVERNANCE });
+  const docs = plan.compile.map((c) =>
+    engine.build.compile(c.path, utf8(DOCS[c.path as keyof typeof DOCS]), c.defaults, null),
+  );
+  const out = engine.build.assemble(
+    {
+      source: "git",
+      commit: "c".repeat(40),
+      asOf: "2026-12-12",
+      full: true,
+      governance: GOVERNANCE,
+      files: plan.files,
+      docs: plan.compile.map((c) => ({ blob: c.blob, key: c.key })),
+      removed: [],
+      recordPrefixes: null,
+    },
+    null,
+    docs,
+    new Uint8Array(),
+    () => new Uint8Array(),
+  );
+  if (out.manifest === null || out.manifestId === null || out.segment === null) {
+    throw new Error("the fixture did not build");
+  }
+  return {
+    manifest: out.manifest,
+    manifestId: out.manifestId,
+    segmentId: out.segmentId ?? "",
+    segment: out.segment,
+  };
+}

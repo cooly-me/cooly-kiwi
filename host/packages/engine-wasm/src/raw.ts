@@ -1,4 +1,5 @@
 import { kiwiBuildBindings } from "../wasm/kiwi_build.js";
+import { kiwiQueryBindings } from "../wasm/kiwi_query.js";
 
 /** The block reader the module calls synchronously: segment id (hex), offset, length. */
 export type RawBlockReader = (segment: string, offset: number, length: number) => Uint8Array;
@@ -44,7 +45,6 @@ export interface RawBuildModule {
   ): RawOutput;
   merge(manifest: Uint8Array, readBlock: RawBlockReader): RawOutput;
   governance_info(files: string): string;
-  governance_view(files: string, identity: string): string;
   manifest_info(manifest: Uint8Array): string;
   doc_facts(doc: Uint8Array): string;
   policy_tests(files: string): string;
@@ -67,7 +67,6 @@ const CALLS = Object.freeze([
   "backfill",
   "merge",
   "governance_info",
-  "governance_view",
   "manifest_info",
   "doc_facts",
   "policy_tests",
@@ -100,4 +99,92 @@ export function instantiateBuildModule(module: WebAssembly.Module): RawBuildModu
     );
   }
   return bindings as RawBuildModule;
+}
+
+/** A decoded manifest of the query side (`Snapshot`). */
+export interface RawSnapshot {
+  readonly id: string;
+  readonly commit: string;
+  free(): void;
+}
+
+/** One shard's engine (`ShardEngine`). */
+export interface RawShardEngine {
+  query(op: string, request: Uint8Array): Uint8Array;
+  setMemtable(rows: RawMemtableRow[]): void;
+  setDenseCap(cap: number): void;
+  bytesRead(): number;
+  free(): void;
+}
+
+/** A memtable row as `setMemtable` takes it. */
+export interface RawMemtableRow {
+  readonly path: string;
+  readonly version: number;
+  readonly deleted: boolean;
+  readonly body?: Uint8Array;
+  readonly vector?: Uint8Array;
+}
+
+/** A stepped query (`QueryRun`). */
+export interface RawQueryRun {
+  setSnapshot(index: number, snapshot: RawSnapshot): void;
+  setPinned(snapshot: RawSnapshot): void;
+  /** Each reply is the call's bytes, or a string saying why it failed. */
+  reply(replies: (Uint8Array | string)[]): void;
+  step(): string;
+  free(): void;
+}
+
+/**
+ * The query side's calls (`crates/kiwi-wasm`), which every module exports: the query module
+ * holds only these, the build module these and the build calls.
+ */
+export interface RawQueryModule {
+  revision(): string;
+  view(manifest: Uint8Array, identity: string, governance?: Uint8Array): string;
+  embedder_classes(manifest: Uint8Array, embedder: string): string;
+  manifest_summary(manifest: Uint8Array): string;
+  Snapshot: new (manifest: Uint8Array) => RawSnapshot;
+  ShardEngine: new (
+    snapshot: RawSnapshot,
+    segments: string[],
+    readBlock: RawBlockReader,
+  ) => RawShardEngine;
+  QueryRun: new (input: string) => RawQueryRun;
+  /** The instance's exports, once it is initialised: its memory among them. */
+  initSync(): { readonly memory: { readonly buffer: ArrayBuffer } };
+}
+
+const QUERY_CALLS = Object.freeze([
+  "revision",
+  "view",
+  "embedder_classes",
+  "manifest_summary",
+  "Snapshot",
+  "ShardEngine",
+  "QueryRun",
+  "initSync",
+] as const satisfies readonly (keyof RawQueryModule)[]);
+
+/**
+ * Instantiates the query side of a module: the query module, or the build module (which
+ * exports the query calls too). Its own instance and memory, nothing shared.
+ */
+export function instantiateQueryModule(
+  module: WebAssembly.Module,
+  kind: "query" | "build" = "query",
+): RawQueryModule {
+  const bindings = kind === "query" ? kiwiQueryBindings(module) : kiwiBuildBindings(module);
+  if ((typeof bindings !== "object" && typeof bindings !== "function") || bindings === null) {
+    throw new ModuleMismatchError(`the ${kind} module's bindings are not an object`);
+  }
+  const record = bindings as Record<string, unknown>;
+  const missing = QUERY_CALLS.filter((call) => typeof record[call] !== "function");
+  if (missing.length > 0) {
+    throw new ModuleMismatchError(
+      `the ${kind} module lacks ${missing.join(", ")}: rebuild it (pnpm --filter @kiwi/engine-wasm build)`,
+    );
+  }
+  return bindings as RawQueryModule;
 }

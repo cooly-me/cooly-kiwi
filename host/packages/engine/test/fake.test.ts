@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { utf8 } from "@kiwi/ports";
+import { PortError, utf8, type MemtableReader } from "@kiwi/ports";
 import { UNIDENTIFIED_CLIENT } from "../src/index.js";
 import {
   FakeEngine,
-  decodeFakeManifest,
-  fakeCandidates,
-  fuseCandidates,
+  FakeShardEngineFactory,
+  encodeFakeManifest,
+  fakeContentId,
 } from "../src/testing/index.js";
 
 const PRINCIPALS = `
@@ -46,9 +46,19 @@ describe("the fake engine", () => {
     expect(engine.governance(GOVERNANCE).id).toBe(governance.id);
   });
 
+  const manifest = encodeFakeManifest({
+    source: "git",
+    commit: "c0",
+    parent: null,
+    governance: GOVERNANCE,
+    files: [],
+    segments: [],
+    atoms: [],
+  });
+
   it("narrows a view by the client's grant and the credential's labels", () => {
     const view = (client: string, labels: string[] | null) =>
-      engine.view(governance, { principal: "alice", client, channel: "oauth", labels }).labels;
+      engine.view(manifest, { principal: "alice", client, channel: "oauth", labels }).classes;
     expect(view("claude-code", null)).toEqual(["finance", "internal", "public"]);
     expect(view("https://client.example/cimd.json", null)).toEqual(["public"]);
     expect(view(UNIDENTIFIED_CLIENT, null)).toEqual(["internal", "public"]);
@@ -58,12 +68,12 @@ describe("the fake engine", () => {
     ).toThrow(/unknown key dynamic/);
     expect(view("claude-code", ["finance"])).toEqual(["finance"]);
     expect(
-      engine.view(governance, {
+      engine.view(manifest, {
         principal: "mallory",
         client: "claude-code",
         channel: "oauth",
         labels: null,
-      }).labels,
+      }).classes,
     ).toEqual([]);
   });
 
@@ -115,23 +125,72 @@ describe("the fake engine", () => {
     expect(again.compile.map((c) => c.path)).toEqual(["finance/budget.md"]);
     expect(again.reuse).toBe(1);
 
-    const atoms = decodeFakeManifest(out.manifest).atoms;
-    const publicView = engine.view(governance, {
+    const built = out.manifest;
+    const publicView = engine.view(built, {
       principal: "alice",
       client: "https://client.example/cimd.json",
       channel: "oauth",
       labels: null,
     });
-    const request = engine.query.shardRequest(publicView, "search", { queries: ["budget"] }, null);
-    const shardAnswer = new TextEncoder().encode(
-      JSON.stringify({
-        kind: "kiwi-fake-answer",
-        candidates: fakeCandidates(JSON.parse(new TextDecoder().decode(request)), atoms),
-      }),
-    );
-    const fused = engine.query.fuse(publicView, "search", { queries: ["budget"] }, [shardAnswer]);
-    expect(fused.facts.ids).toEqual(["vision"]);
-    expect(fused.facts.blocked).toBe(1);
-    expect(fuseCandidates(["finance"], "search", {}, []).facts.results).toBe(0);
+    const segments = summary.segments.map((id) => `segments/${id}.seg`);
+    const bytes = new Map([[segments[0] ?? "", out.segment ?? new Uint8Array()]]);
+    const memtable: MemtableReader = {
+      get: () => null,
+      scan: () => [],
+      count: () => 0,
+      version: 0,
+    };
+    const shard = new FakeShardEngineFactory().open({
+      ref: { corpus: "acme", shard: 0 },
+      manifest: `manifests/${fakeContentId(built)}`,
+      segments,
+      blocks: {
+        size: (segment) => bytes.get(segment)?.byteLength ?? 0,
+        read: (segment, offset, length) =>
+          (bytes.get(segment) ?? new Uint8Array()).subarray(offset, offset + length),
+      },
+      memtable,
+      loadManifest: async () => built,
+    });
+    const run = engine.query.run({
+      corpora: [{ layout: [summary.segments], view: publicView.classes }],
+      tool: "kiwi_search",
+      request: { queries: ["budget"] },
+    });
+    run.setSnapshot(0, engine.query.snapshot(built));
+    const first = run.step();
+    if (first.kind !== "calls") {
+      throw new Error(`expected calls, got ${first.kind}`);
+    }
+    run.reply(first.calls.map((call) => shard.query(call.op, utf8(call.request))));
+    const done = run.step();
+    if (done.kind !== "done") {
+      throw new Error(`expected an answer, got ${done.kind}`);
+    }
+    expect(JSON.parse(done.answer).results.map((r: { id: string }) => r.id)).toEqual(["vision"]);
+    expect(done.audit).toEqual([
+      { namespace: "acme", sections: ["vision"], blocked: 1, degraded: false },
+    ]);
+    // A request for another manifest is refused as stale, and the run says so.
+    const stale = engine.query.run({
+      corpora: [{ layout: [summary.segments], view: publicView.classes }],
+      tool: "kiwi_search",
+      request: { queries: ["budget"] },
+    });
+    stale.setSnapshot(0, engine.query.snapshot(manifest));
+    const asked = stale.step();
+    if (asked.kind !== "calls") {
+      throw new Error("expected calls");
+    }
+    const refused = (() => {
+      try {
+        return shard.query("fake", utf8(asked.calls[0]?.request ?? ""));
+      } catch (error) {
+        return error;
+      }
+    })();
+    expect(refused).toBeInstanceOf(PortError);
+    stale.reply([{ error: `stale_manifest: ${(refused as Error).message}` }]);
+    expect(stale.step().kind).toBe("stale");
   });
 });
