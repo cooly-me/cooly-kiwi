@@ -1,0 +1,37 @@
+[package]
+name = "kiwi-engine"
+description = "Kiwi engine, build side: the planner, delta segments, tombstones, merges and key checks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[features]
+default = ["compile"]
+# Compiling documents in the build (`build`, `compile_cached`); without it the engine
+# assembles, merges and reads documents compiled elsewhere.
+compile = ["kiwi-compile/compile"]
+
+[dependencies]
+kiwi-core.workspace = true
+kiwi-compile.workspace = true
+kiwi-policy.workspace = true
+kiwi-index.workspace = true
+kiwi-lint.workspace = true
+blake3.workspace = true
+roaring.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[[bench]]
+name = "build"
+harness = false
+
+[lints]
+workspace = true

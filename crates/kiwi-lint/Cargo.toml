@@ -1,0 +1,16 @@
+[package]
+name = "kiwi-lint"
+description = "Kiwi lint: the corpus rules, each finding with the dependency keys that re-run it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[dependencies]
+kiwi-core.workspace = true
+
+[lints]
+workspace = true

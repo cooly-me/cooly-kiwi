@@ -1,6 +1,6 @@
 [package]
 name = "kiwi-wasm"
-description = "Kiwi third-party plugins as sandboxed WebAssembly components"
+description = "wasm-bindgen bindings of the Kiwi engine: compile, assemble and merge as bytes and JSON"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,10 +9,30 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["build"]
+# The build-side calls (plan, compile, passages, assemble, backfill, merge). Without
+# it the module holds the query-side calls only and no compiler (no tokenizer data).
+build = ["dep:js-sys", "kiwi-compile/compile", "kiwi-engine/compile"]
+
 [dependencies]
 kiwi-core.workspace = true
-wasmtime.workspace = true
-wit-component.workspace = true
+kiwi-compile.workspace = true
+kiwi-policy.workspace = true
+kiwi-index.workspace = true
+kiwi-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true, optional = true }
+wasm-bindgen.workspace = true
 
 [lints]
 workspace = true

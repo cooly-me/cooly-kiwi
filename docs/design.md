@@ -10,7 +10,7 @@ configuration key, file format and flag is listed in [configuration.md](configur
 
 - [Principles](#principles)
 - [Two phases: build and query](#two-phases-build-and-query)
-- [The Kiwi Pack](#the-kiwi-pack)
+- [Snapshots: manifest and segments](#snapshots-manifest-and-segments)
 - [Atoms and zoom levels](#atoms-and-zoom-levels)
 - [Documents, metadata and the typed graph](#documents-metadata-and-the-typed-graph)
 - [Governance compiled into the index](#governance-compiled-into-the-index)
@@ -56,98 +56,150 @@ These principles settle design arguments.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/diagrams/architecture-dark.svg">
-  <img alt="Build time: a Git commit is compiled into an immutable Kiwi Pack. Query time: MCP calls pass the policy gate, and the planner reads the memory-mapped pack." src="../assets/diagrams/architecture-light.svg">
+  <img alt="Build time: a Git commit is compiled into an immutable snapshot. Query time: calls pass the policy gate, and the planner reads the snapshot's segments." src="../assets/diagrams/architecture-light.svg">
 </picture>
 
-`kiwi build` turns one snapshot of a corpus into one Kiwi Pack:
+A build turns one commit of a corpus into one **snapshot**: a manifest and the segments
+it names, all immutable and addressed by the BLAKE3 hash of their bytes. The engine
+(`kiwi-engine`) does no I/O; the host (the server's build job, or the `kiwi` CLI)
+hands it bytes and a synchronous reader of stored segments, and stores what it
+returns. A build of a commit on top of the served snapshot:
 
-1. **Read the snapshot** (`kiwi-compiler/src/source.rs`). A Git source reads blobs
-   straight from the commit's tree with `gix`, without a checkout, and pins the
-   snapshot to the commit hash. A directory source (`--worktree`) reads the working
-   files and pins the snapshot to `dir:<hash of their content>`.
-2. **Compile each document** (`compile.rs`), in parallel: parse frontmatter and
-   Markdown with `pulldown-cmark`, split it into atoms, resolve its access, count
-   tokens. A compiled document depends only on its bytes, its resolved access and the
-   configuration, so it is cached (as an rkyv file) by the BLAKE3 hash of those three;
-   an unchanged corpus compiles no atom.
-3. **Link** (`link.rs`): assign atom uids, group atoms into permission classes, build
-   the facet bitmaps, the exact-match dictionary, the glossary and the typed graph. The
-   compressed body of an atom whose content hash is unchanged is copied from the
-   previous pack.
-4. **Index**: run the indexer plugins, each producing one segment keyed by atom uid and
-   receiving its previous segment, so work is redone only for changed atoms: BM25
-   re-analyses only atoms whose text changed, vectors re-embed only those.
-5. **Store**: write the pack to `.kiwi/packs/<blake3>.kpack` through a temporary file,
-   `fsync` and an atomic rename, and point `CURRENT` at it. A pack whose content hash
-   already exists is not written again. Builds of one store take an exclusive lock, so
-   concurrent builds (a `--watch` server and a CI job) run one after the other; readers
-   never wait, and a failed build leaves the previous pack current. After the build,
-   old packs are removed: the store keeps the current pack and the newest before it,
-   `packs.keep` in all (10 by default; `kiwi gc` prunes by hand), and their snapshots
-   leave the index.
+1. **Plans** (`kiwi-engine/src/plan.rs`). The host lists the commit's tree: every
+   Markdown file and governance file with its blob id (the Git blob id; the CLI names
+   the files of a directory the same way). Each document's **compile key** is the hash
+   of everything its compilation depends on: its path, its blob id, the access and
+   default owner `KIWIOWNERS` gives its path, and the compile configuration (atom
+   sizes and the compile revision, which covers the analyzer, the index derivations and
+   how access is matched). A document whose key
+   equals the key it was compiled under keeps its place; the others compile; paths no
+   longer in the tree are removed. So an edit compiles one document, a `KIWIOWNERS`
+   change exactly the documents whose defaults changed, a policy or principals change
+   none (it is a new manifest only), and a change of the compile configuration or
+   revision every document.
+2. **Compiles** (`kiwi-compile`) each planned document, first looking its key up in
+   the compile cache that builds, pull-request checks and proposals share, so a
+   document compiles once. Compiling is pure: parse frontmatter and Markdown with
+   `pulldown-cmark`, split into atoms, resolve access, count tokens, and write the
+   document's edges symbolically (below).
+3. **Assembles** (`assemble.rs`): the compiled documents become one **delta segment**;
+   their old versions, and removed documents, become **tombstones** in the segments
+   that hold them. Atoms are analysed for BM25F, and the dense vectors the host
+   supplies are quantised (see *Vectors* below). Kept documents whose vectors must
+   change are re-indexed from their segment into the same delta, without a compile.
+   Then:
+   - **key checks** look up only the new documents' ids, aliases, document ids and
+     paths, in every segment, ignoring tombstoned atoms: an id that names two atoms
+     fails the build, and the served snapshot keeps serving;
+   - **lint** re-evaluates only the documents whose dependency keys the change touches
+     (see [Writes through Git](#writes-through-git));
+   - the new **manifest** records the document table in the snapshot's global order,
+     the segments and their tombstones, live statistics per `(segment, class)`, the
+     governance files, the lineage (`commit`, `parent`) and the lint state.
+4. **Merges** (`merge.rs`) when there are more than 8 deltas or more than 30 % of the
+   stored atoms are dead: the base and every delta become one new base holding the live
+   documents. The snapshot is the same; only its layout changes. A segment is a pure
+   function of its documents, so a merged base is byte-identical to the base a fresh
+   build of the same commit writes.
 
-The pack is one file and is rewritten whole by every build that changes anything; at
-100,000 atoms (a pack of about 157 MB) that write is most of a one-file rebuild.
+The work of a one-document change is the one compile, a delta of one document, the
+lookups of its keys, the lint subjects it touches and the manifest (whose size grows
+with the number of documents, not atoms); [Results](#results) has the measurements.
+The equivalence property test (`kiwi-engine/tests/equivalence.rs`) builds random
+sequences of commits (documents added, edited, removed and renamed; `KIWIOWNERS`,
+policy and configuration changes) incrementally and fresh, and requires the same
+snapshot: global order, documents, atoms, bodies, postings, vectors, live statistics,
+keys, edges, lint findings and governance; a build that fails must fail the same way.
 
-`kiwi serve` then answers MCP calls from the pack of the snapshot its governance was
-read from: the commit of `--rev` (or `HEAD`), or for a directory the files as they are
-now (`dir:<hash>`, the id a build of the same files gives its pack). `kiwi query`,
-`export` and `gaps` do the same. A snapshot without a pack is refused, never answered
-from another one: the current pack under an older revision's policy could show what
-that policy hides. Each call resolves the
-caller to an identity, asks the policy gate for the caller's view, runs the planner on
-that view, caches the response bytes and appends one audit record. With `--watch`, the
-server rebuilds what it serves when that changes (with `--worktree`, a file under the
-corpus; otherwise `HEAD` or a branch of the repository, so it keeps serving commits,
-never the working files) and then serves the new pack
-together with the policy, principals, configuration and audit sinks read from the same
-snapshot, swapped at once: a call takes one such state and answers from it throughout,
-so no answer mixes a new pack with an old policy. A snapshot without a policy, or one
-that fails to load, leaves the previous state serving; a namespace change and rerank
-settings need a restart.
+The `kiwi` CLI runs the same build natively on a directory or a Git commit (read
+straight from the commit's tree with `gix`, without a checkout) into a local blob
+directory, `.kiwi/build`, which keeps the served snapshot (segments, manifest, compile
+cache and `HEAD`). `kiwi lint` and `kiwi check` build the same way without writing;
+`check` also fails on duplicate ids, lint errors and failing policy tests, as a
+pull-request check does.
 
-With `--follow`, building is someone else's job (`kiwi build` on a timer, in CI, as
-another user) and the server only reads: it serves the pack its store's `CURRENT`
-names and, each time a build moves `CURRENT`, the new pack with the policy,
-principals and configuration of that pack's own snapshot, swapped in the same way.
-A build writes the pack first and replaces `CURRENT` last, by an atomic rename, so the
-server never sees a pointer to a partial file. Three triggers lead to one idempotent
-check (`kiwi-cli/src/follow.rs`): a file system notification on the store, `SIGHUP`,
-and a re-read every 30 seconds in case a notification is lost; a check that finds the
-served pack current does nothing. Calls in flight finish on the state they took, new
-calls take the new one, and no call waits for or fails because of a swap; the old
-pack's memory map stays valid after `gc` removes its file. A pack of a kind the server
-does not serve (a `dir:` snapshot on a server of commits, or the reverse), or one
-whose snapshot's policy fails to load, is reported on standard error and the previous
-state keeps serving until the next build.
+The server answers calls from the served snapshot of its corpus, pinned to its commit;
+a call takes one snapshot, with the governance that snapshot carries, and answers from
+it throughout, so no answer mixes a new index with an old policy.
 
-## The Kiwi Pack
+## Snapshots: manifest and segments
 
-A pack (`kiwi-core/src/pack.rs`, `model.rs`) is one immutable, content-addressed file:
-a 32-byte header (`KIWIPACK`, the format version, reserved bytes) followed by an
-[rkyv](https://rkyv.org) archive in rkyv's unaligned format, so plugin segments are
-themselves rkyv archives readable in place at any offset. The archive is validated once
-when the pack is opened (on a cold page cache this read of the whole file dominates
-start-up); every later read is zero-copy from the memory map. It holds:
+A **segment** (`kiwi-core/src/segment.rs`, `kiwi-index`) holds whole documents, sorted
+by path, and their atoms in document order: an atom's position in its segment is its
+*local id*. A segment is a container of sections, each with its absolute offset and
+length in the header, so a reader fetches the header, then only the sections, or the
+single records, it needs:
 
-| Part | Contents |
+| Section | Contents |
 | --- | --- |
-| Header data | format version, namespace, snapshot, source kind, snapshot date, Kiwi version, configuration hash |
-| Documents | path, id, metadata, root atom, range of atoms |
-| Atoms | id, anchor, parent, L0, L1, token counts per level, content hash, permission class |
-| Bodies | L2 text, compressed with zstd when that saves space |
-| Permission classes | the access chain of each class and a Roaring bitmap of its atoms |
-| Facets | one bitmap per (`type` / `status` / `owner` / `tag`, value) |
-| Exact-match dictionary | an FST from folded keys (ids, paths, titles, glossary terms and aliases) to atoms |
-| Graph | typed edges with forward and backward offsets per atom |
-| Glossary | each term with its aliases |
-| Plugin segments | one byte segment per indexer, with its version (BM25 postings, vectors) |
+| classes | the permission classes of the segment's atoms, each with its access chain |
+| documents, atoms | record tables (readable one record at a time): path, id, title, metadata, blob, compile key; and per atom its id, anchor, parent, L0, L1, token counts, content hash, class |
+| bodies | L2 text in `lz4` blocks of about 32 KiB; one body is one block read |
+| field lengths | per atom, the analysed length of title, breadcrumb, abstract and body |
+| postings | BM25F postings: a keyed table from term to its partitions by (class, field), each its posting count and a list of (local id gap, frequency) varints |
+| vectors | binary codes (256 bits) and int8 values with a scale, laid out by class |
+| trigrams | lowercased byte trigrams within lines, to the atoms that contain them, for literal search |
+| paragraph hashes | the hash of each paragraph of each atom, to find a cited paragraph again at another revision |
+| keys | a keyed table from folded key (ids, aliases, paths, document ids, titles, headings, glossary terms) to atoms, each with the kinds of the key |
+| edges, reverse edges | outgoing edges by source atom, and a keyed table from target key to the edges that name it |
 
-Because the pack is immutable and addressed by its content, many readers can map the
-same file without coordination, and a response computed from it never goes stale. A
-pack's id is always the hash of its bytes, computed when it is opened (alongside the
-validation, which reads the whole file anyway); a stored pack whose bytes do not match
-its name is refused, so caches keyed by the id cannot be fooled by a renamed file.
+A **keyed table** holds its entries sorted by key in blocks of 64, behind a sparse index
+of each block's first key: a lookup binary-searches the index one key at a time and reads
+one block, a few small ranges whatever the table's size. An atom's plain text is a
+function of its stored body, so every index of a document (terms, lengths, trigrams,
+paragraph hashes, passages) can be derived again from its segment alone.
+| glossary | each definition: term, aliases, atom |
+
+Edges are **symbolic**: a link, a reference or an id written in the text keeps the
+folded key it names, never a position, and resolves when it is read against the keys
+of the live documents (a link to an atom id, alias or document; a frontmatter reference
+or a mention to a document). A segment's edges therefore never change when another
+document does, and a document that comes to define a key resolves every edge that names
+it. A mention of the document itself is no edge; two edges that resolve to the same
+target are one.
+
+A **permission class** is identified by the first 16 bytes of the BLAKE3 hash of its
+access chain, never by its rank, so a new chain renumbers nothing and a class keeps its
+id across segments and snapshots.
+
+The **manifest** (`kiwi-core/src/manifest.rs`) holds the snapshot:
+
+| Section | Contents |
+| --- | --- |
+| meta | revisions, namespace, source (`git`, `dir`, `records`), lineage (`commit`, `parent`), the snapshot date, the compile-configuration hash, for a record corpus the governance hash it uses, the merge policy |
+| governance | the governance files as bytes: `kiwi.toml`, `KIWIOWNERS`, `policy.cedar`, `policy.tests.yaml`, `principals.yaml` |
+| segments | the base, then the deltas oldest first: id, length, counts, tombstone bitmap |
+| classes | every class with live atoms, sorted by id, with its chain |
+| statistics | per `(segment, class)`: live atoms and total field lengths |
+| documents | the document table ordered by path, which is the snapshot's single global order (every tie, successor choice, literal walk and trace follows it): segment, position, atoms, blob, compile key, `review_by`, statistics by class |
+| files | the governance files' blob ids |
+| lint | the findings, each with its dependency keys |
+
+Statistics are integers summed in a fixed order, so a query's view (the allowed
+classes) gives the same document counts and average lengths whatever the segment
+layout. Formats carry two revisions: `format_revision` (how segments and manifests are
+read; a reader accepts the previous one too) and `compile_revision` (how documents
+compile, how atoms are analysed and indexed, and how access is matched; a snapshot of
+another one is rebuilt in full). "Byte-identical" is defined within one engine version.
+
+**Vectors.** The embedder is a principal (`plugin:<name>`, on the `network` or `local`
+channel): only atoms of classes its policy lets it read are ever given to it, and only
+they get a vector. The host embeds the passages the engine lists (`passages`,
+`kept_passages`) and supplies each vector under the hash of the embedder's model, the
+dimensions and the passage text, so vectors of two models or two texts never mix. The
+manifest records the embedder and the classes it may read, and per document how many
+atoms want a vector and how many have one. An atom whose vector the embedder could not
+give (it was down, or over quota) is built lexical-only and counted as missing; the next
+build, or a `backfill`, re-indexes from its segment, without compiling, every kept
+document whose vectors are missing, whose classes the policy now allows or denies, or
+whose embedder or model changed. Once the embedder answers, the snapshot is the one a
+fresh build would make (the equivalence test makes the embedder unavailable and changes
+its policy and model at random).
+
+**Untrusted bytes.** Every reader checks its bounds and arithmetic, caps an `lz4`
+block's claimed size by what `lz4` can expand to, and answers corrupt bytes with an
+error; a property test feeds corrupted and random segments, manifests and compiled
+documents to every reader.
 
 ## Atoms and zoom levels
 
@@ -172,9 +224,7 @@ the atoms follow that division.
   `tiktoken-rs`):
   - **L0**: the title with its breadcrumb (about 10 tokens);
   - **L1**: an abstract, at most 320 characters: the document's `summary` for its
-    first atom, otherwise the first sentence of the section's first paragraph, or an
-    enricher plugin's summary when one is configured (it never replaces an authored
-    `summary`);
+    first atom, otherwise the first sentence of the section's first paragraph;
   - **L2**: the full Markdown text.
 - **Hash.** Each atom carries a BLAKE3 hash of its body and access chain, which keys
   incremental builds and embedding reuse.
@@ -255,9 +305,9 @@ unknown or repeated attribute keys on headings and in `KIWIOWNERS`, attributes t
 not close the heading line, and anchors or access on headings inside quotes, lists or
 footnotes (which do not start sections) are all errors.
 
-**Permission classes.** Atoms with the same chain of declarations form one class, and
-each class is stored as a Roaring bitmap of atom uids. A corpus has few classes (the
-example corpus has 6), however many atoms it has.
+**Permission classes.** Atoms with the same chain of declarations form one class,
+identified by the hash of the chain. A corpus has few classes (the example corpus has
+6), however many atoms it has; postings and vectors are stored partitioned by class.
 
 **The policy** (`.kiwi/policy.cedar`) is written in [Cedar](https://www.cedarpolicy.com/).
 Resources are `Kiwi::Content` entities with a `label` and `groups`; principals are
@@ -650,11 +700,18 @@ Finally, after the commit's tree is written, Kiwi compares it with the base: a c
 that would change any path the plan does not name fails closed. A proposal compiles
 only the documents it changes, through the build's compile cache.
 
-Built-in lint rules (`lint.rs`): `broken-link`, `broken-reference`, `missing-owner`
+Built-in lint rules (`kiwi-lint`): `broken-link`, `broken-reference`, `missing-owner`
 (no frontmatter `owner:` and no `KIWIOWNERS` `owner=`), `missing-summary`, `review-overdue`, `conflicting-decisions`,
 `deprecated-without-successor`, `duplicate-term` and `amendment-unmatched` (an
-`amends` or `amended_by` the other document does not answer). They run in `kiwi lint`, at build
-time and on every proposal.
+`amends` or `amended_by` the other document does not answer). Lint is state per
+snapshot, kept in its manifest. Each rule is evaluated for one subject document as a
+function of the snapshot, and each finding carries the dependency keys of its rule: the
+subject itself, the keys its links and references name, the edges that target its keys
+(its successors), the term it defines. A build re-evaluates only the subjects a change
+can affect, found through the snapshot's key dictionary, reverse-edge table and
+glossary and through the findings' own keys; `review-overdue` rescans the documents'
+`review_by` dates, which the manifest holds, at every snapshot. Lint never blocks
+publishing; `kiwi lint` and `kiwi check` exit with 1 on errors.
 
 `kiwi_feedback` records `useful`, `wrong` or `missing` verdicts. `missing` verdicts and
 searches that nothing answered form the knowledge-gap queue (`kiwi gaps`), so writers
@@ -833,3 +890,19 @@ the caller sees 90,000), BM25 and the `hash` embedder, 20 timed repetitions:
 
 Full build 14.4 s, rebuild after changing one file 1.7 s, cold start in-process 27 ms,
 pack 157.7 MB.
+
+**Build cost** (`cargo bench -p kiwi-engine --bench build`, Apple M1, 8 cores): a
+synthetic corpus of documents of 10 sections that link to and mention each other, one
+document edited at a time, median of 7 edits. The one-file change covers the plan, the
+one compile, the delta, key checks, lint and the manifest; documents are compiled in
+parallel for the fresh build.
+
+| Atoms | Fresh: compile / assemble | One-file change | of which plan | Lint subjects | Manifest | Merge |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 398 ms / 584 ms | 7.9 ms | 0.7 ms | 37 | 173 KiB | 149 ms |
+| 100,000 | 4.41 s / 5.35 s | 15.4 ms | 5.5 ms | 37 | 1.7 MiB | 1.36 s |
+
+Ten times the corpus costs a one-file change twice as much: what remains in
+proportion to the corpus is the manifest's document table (read, rebuilt and written
+once per build, about half a microsecond per document) and the plan's lookup of each
+path. The merge, which runs after 8 deltas, rewrites the live documents.
