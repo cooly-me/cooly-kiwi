@@ -6,7 +6,8 @@ import {
   type BuildDeps,
   type QueryOrchestrator,
 } from "@kiwi/server";
-import type { ShardEngineFactory } from "@kiwi/ports";
+import type { ForgeCredentials } from "@kiwi/connect-client";
+import type { Embedder, ShardEngineFactory } from "@kiwi/ports";
 import type { KiwiNode, NodeComponents } from "./serve.js";
 
 /**
@@ -29,6 +30,11 @@ export interface NodeComposition {
     readonly orchestrator: QueryOrchestrator;
     readonly shardEngines: ShardEngineFactory;
   };
+  /** Replacements for tests: the forge, outbound HTTP to GitHub, the embedder. */
+  readonly forge?: () => Promise<ForgeCredentials | null>;
+  readonly fetch?: typeof globalThis.fetch;
+  readonly githubApi?: string;
+  readonly embedder?: Embedder | null;
 }
 
 export function wasmNodeComponents(composition: NodeComposition): NodeComponents {
@@ -53,6 +59,7 @@ export function wasmNodeComponents(composition: NodeComposition): NodeComponents
     shardEngines: composition.query?.shardEngines ?? new UnboundShardEngines(),
     attach(node: KiwiNode): void {
       const host = node.host;
+      const embedder = composition.embedder !== undefined ? composition.embedder : host.embedder;
       deps = {
         config: node.config,
         engine,
@@ -64,12 +71,10 @@ export function wasmNodeComponents(composition: NodeComposition): NodeComponents
         jobs: host.jobs,
         events: host.events,
         telemetry: host.telemetry,
-        forge: () => node.server.runtime.forge(),
-        fetch: (input, init) => globalThis.fetch(input, init),
-        embedder:
-          host.embedder === null
-            ? null
-            : { port: host.embedder, name: EMBEDDER_NAME, network: true },
+        forge: composition.forge ?? (() => node.server.runtime.forge()),
+        fetch: composition.fetch ?? ((input, init) => globalThis.fetch(input, init)),
+        embedder: embedder === null ? null : { port: embedder, name: EMBEDDER_NAME, network: true },
+        ...(composition.githubApi === undefined ? {} : { githubApi: composition.githubApi }),
       };
     },
   };
