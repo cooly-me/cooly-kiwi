@@ -481,10 +481,13 @@ export function describeQueries(name: string, make: () => Promise<QueryHarness>)
       // all refused alike.
       const refusal = (await call(harness, alice, "kiwi_read", { ...next, after: "kc1.AAAA" }))
         .text;
-      const last = next.after.at(-1) === "A" ? "B" : "A";
+      // A character inside the payload: the last one may carry only base64url padding bits,
+      // which decode to the same bytes.
+      const at = 8;
+      const swapped = next.after[at] === "A" ? "B" : "A";
       for (const [reader, after] of [
         [bob, next.after],
-        [alice, `${next.after.slice(0, -1)}${last}`],
+        [alice, `${next.after.slice(0, at)}${swapped}${next.after.slice(at + 1)}`],
         [alice, "L-1#part-1"],
       ] as const) {
         const refused = await call(harness, reader, "kiwi_read", { ...next, after });
