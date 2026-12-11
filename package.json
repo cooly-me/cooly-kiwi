@@ -8,6 +8,9 @@
     "node": ">=22.5"
   },
   "scripts": {
+    "build": "pnpm --filter @kiwi/engine-wasm prebuilt",
+    "deploy": "wrangler deploy",
+    "kiwi": "pnpm --silent --filter @cooly/kiwi build && node host/packages/cli/dist/kiwi.mjs",
     "typecheck": "pnpm -r --parallel run typecheck",
     "test": "pnpm -r run test",
     "lint": "eslint . && prettier --check .",
@@ -19,6 +22,38 @@
     "prettier": "^3.6.2",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.46.4",
-    "vitest": "^3.2.4"
+    "vitest": "^3.2.4",
+    "wrangler": "4.72.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "KIWI_ORIGIN": {
+        "description": "Your deployment's https origin: its custom domain (`https://kiwi.example.org`) or its `workers.dev` URL. `npx @cooly/kiwi connect --origin <url>` can set it later."
+      },
+      "KIWI_CORPUS_NAME": {
+        "description": "The corpus's name; keep `default` unless you serve several."
+      },
+      "KIWI_FORGE": {
+        "description": "Keep `none`: `npx @cooly/kiwi connect` switches it to `connect` once you install the [Cooly Kiwi](https://github.com/apps/cooly-kiwi) GitHub App."
+      },
+      "KIWI_CONNECT_URL": {
+        "description": "Kiwi Connect, the Kiwi project's relay to GitHub. Keep the default."
+      },
+      "KIWI_REPOSITORY": {
+        "description": "Your knowledge repository, `owner/name`; `kiwi connect` asks for it."
+      },
+      "KIWI_BRANCH": {
+        "description": "The branch Kiwi serves."
+      },
+      "KIWI_JURISDICTION": {
+        "description": "Empty, or `eu`, `us` or `fedramp` to keep every Durable Object there. Choose before the first build; see [data jurisdiction](https://github.com/cooly-me/cooly-kiwi/blob/main/docs/deploy.md#2-choose-where-data-lives-optional)."
+      },
+      "KIWI_BLOBS": {
+        "description": "The R2 bucket for segments, manifests and the telemetry archive."
+      },
+      "KIWI_OAUTH_KV": {
+        "description": "OAuth grants and tokens."
+      }
+    }
   }
 }

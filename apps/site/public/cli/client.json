@@ -1,0 +1,9 @@
+{
+  "client_id": "https://kiwi.cooly.me/cli/client.json",
+  "client_name": "Kiwi CLI",
+  "client_uri": "https://kiwi.cooly.me",
+  "redirect_uris": ["http://127.0.0.1/callback"],
+  "grant_types": ["authorization_code"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none"
+}
