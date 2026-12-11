@@ -311,9 +311,9 @@ export const HYDRATE_WINDOW = 4 * 1024 * 1024;
 const MAX_RECORD_BYTES = 1024 * 1024;
 
 const SHARD_SCHEMA: readonly Migration[] = Object.freeze([
-  {
+  Object.freeze({
     version: 1,
-    statements: [
+    statements: Object.freeze([
       "CREATE TABLE shard_identity (id INTEGER PRIMARY KEY CHECK (id = 1), corpus TEXT NOT NULL, shard INTEGER NOT NULL)",
       "CREATE TABLE segments (key TEXT PRIMARY KEY, size INTEGER NOT NULL, complete INTEGER NOT NULL)",
       "CREATE TABLE blocks (segment TEXT NOT NULL, idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (segment, idx)) WITHOUT ROWID",
@@ -323,8 +323,8 @@ const SHARD_SCHEMA: readonly Migration[] = Object.freeze([
       "CREATE TABLE audit_head (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL, chain TEXT NOT NULL)",
       "CREATE TABLE audit_batches (seq INTEGER PRIMARY KEY, count INTEGER NOT NULL, root TEXT NOT NULL, prev_chain TEXT NOT NULL, chain TEXT NOT NULL)",
       "CREATE TABLE audit_records (seq INTEGER NOT NULL, idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (seq, idx)) WITHOUT ROWID",
-    ],
-  },
+    ]),
+  }),
 ]);
 
 export class ShardCore {

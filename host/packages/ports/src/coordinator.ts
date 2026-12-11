@@ -318,9 +318,9 @@ export class RpcCorpusClient implements CorpusClient {
 // ---------------------------------------------------------------------------------------
 
 const COORDINATOR_SCHEMA: readonly Migration[] = Object.freeze([
-  {
+  Object.freeze({
     version: 1,
-    statements: [
+    statements: Object.freeze([
       "CREATE TABLE corpus_identity (id INTEGER PRIMARY KEY CHECK (id = 1), corpus TEXT NOT NULL)",
       "CREATE TABLE lease (id INTEGER PRIMARY KEY CHECK (id = 1), holder TEXT NOT NULL, token INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
       "CREATE TABLE lease_counter (id INTEGER PRIMARY KEY CHECK (id = 1), last INTEGER NOT NULL)",
@@ -332,8 +332,8 @@ const COORDINATOR_SCHEMA: readonly Migration[] = Object.freeze([
       "CREATE INDEX tokens_owner ON tokens (owner)",
       "CREATE TABLE deny_list (subject TEXT PRIMARY KEY, until INTEGER NOT NULL, reason TEXT NOT NULL) WITHOUT ROWID",
       "CREATE TABLE anchors (shard INTEGER NOT NULL, seq INTEGER NOT NULL, count INTEGER NOT NULL, root TEXT NOT NULL, prev_chain TEXT NOT NULL, chain TEXT NOT NULL, anchored_at INTEGER NOT NULL, PRIMARY KEY (shard, seq)) WITHOUT ROWID",
-    ],
-  },
+    ]),
+  }),
 ]);
 
 const LEASE_MIN_MS = 100;

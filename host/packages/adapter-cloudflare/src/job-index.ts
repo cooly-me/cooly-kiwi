@@ -53,12 +53,12 @@ export type JobIndexRequest = RpcRequest &
   );
 
 const SCHEMA: readonly Migration[] = Object.freeze([
-  {
+  Object.freeze({
     version: 1,
-    statements: [
+    statements: Object.freeze([
       "CREATE TABLE job (id TEXT PRIMARY KEY, kind TEXT NOT NULL, input TEXT NOT NULL, state TEXT NOT NULL, output TEXT, error TEXT) WITHOUT ROWID",
-    ],
-  },
+    ]),
+  }),
 ]);
 
 /** The record's logic over SQLite. */

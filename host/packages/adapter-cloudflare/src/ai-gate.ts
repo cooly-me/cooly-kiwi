@@ -37,12 +37,12 @@ export type AiGateRequest = RpcRequest &
   );
 
 const SCHEMA: readonly Migration[] = Object.freeze([
-  {
+  Object.freeze({
     version: 1,
-    statements: [
+    statements: Object.freeze([
       "CREATE TABLE pauses (id INTEGER PRIMARY KEY CHECK (id = 1), query_until INTEGER NOT NULL, backfill_until INTEGER NOT NULL)",
-    ],
-  },
+    ]),
+  }),
 ]);
 
 /**

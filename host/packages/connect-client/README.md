@@ -1,0 +1,51 @@
+# @kiwi/connect-client
+
+`@kiwi/connect-client` gives a Kiwi deployment and the `npx kiwi` CLI their side of GitHub. It
+has two implementations of the `ForgeCredentials` port (see
+[docs/architecture.md](../../../docs/architecture.md)): installation tokens, verified forge
+signals and sign-in through GitHub. It runs on Workers and on Node 22, using WebCrypto only.
+
+```ts
+interface ForgeCredentials {
+  readonly kind: "connect" | "github-app";
+  installationToken(request?: { repositories?: string[]; permissions?: Permissions }): Promise<InstallationToken>;
+  verifySignal(request: Request): Promise<ForgeSignal | null>; // null: a verified event Kiwi does not use
+  beginSignIn(redirectUri: string): Promise<{ url: string; session: SignInSession }>;
+  completeSignIn(callbackUrl: string | URL, session: SignInSession): Promise<VerifiedIdentity>;
+}
+```
+
+- `ConnectForgeCredentials` works through [Kiwi Connect](../../../apps/connect). It needs
+  `connectUrl`, `installationId`, `deploymentUrl` (the registered origin), `privateJwk` (the
+  deployment's key) and `replayGuard`. It also has `audit()`, which reads every mint and every
+  registration change.
+- `GitHubAppForgeCredentials` works through the deployment's own GitHub App, with no Connect.
+  It needs `appId`, `privateKeyPem` (PKCS#1 as GitHub issues it, or PKCS#8), `clientId`,
+  `clientSecret`, `webhookSecret`, `installationId` and `replayGuard`.
+
+Both refuse a signal or an assertion they have seen before, through the `ReplayGuard` they are
+given. `MemoryReplayGuard` serves a single process. A deployment spread over many isolates backs
+the guard with its coordinator.
+
+**Signals and sign-in.**
+
+- Serve `POST /connect/signal` (`SIGNAL_PATH`) and pass the request to `verifySignal`.
+- Keep the `session` from `beginSignIn` in the person's session, for example an encrypted
+  `HttpOnly` cookie. Then pass it, with the URL the person returns to, to `completeSignIn`.
+- Every failure is a `ConnectError` with a stable `code`.
+
+**Registration (the CLI).**
+
+- First `generateDeploymentKey()`, store the private JWK as the deployment's secret, and make
+  sure the deployment answers `POST /connect/verify` (`VERIFY_PATH`) with
+  `answerVerification(request, { connectUrl, deploymentUrl, privateJwk, installationIds })`.
+  Connect calls it during registration to check that the origin holds the key.
+- Then `connectDeployment({ connectUrl, installationId, deploymentUrl, redirectUris, key,
+  onUserCode })` runs GitHub's device flow (`onUserCode` shows the person the code to enter)
+  and registers with Connect. It returns the registration.
+- Lower-level building blocks are exported too: `generateDeploymentKey`, `startDeviceFlow`,
+  `pollDeviceFlow`, `registerDeployment` and `fetchConnectMetadata`.
+
+**Shared with Connect.** The wire schemas and `typ` values are in `protocol.ts`. The webhook
+signature check and the payload-to-signal reduction are in `webhook.ts`. The GitHub REST calls
+are exported as `github`. Connect imports them, so the two sides cannot drift.

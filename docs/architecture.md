@@ -287,6 +287,17 @@ How the ports are built:
   the served one) is never a descendant, and going back to it takes an explicit re-root.
 - **Events** carry at most 64 KiB of data, measured as UTF-8 JSON.
 
+- **Module-scope state**: the lint rule `kiwi/no-module-state` (`eslint/no-module-state.js`)
+  holds `host/packages/*/src` and `apps/*/src` to this contract. Module-scope bindings are
+  `const`. Their initializers (and `export default`) are immutable expressions: literals;
+  template, unary, binary, logical and conditional expressions of immutable parts;
+  identifier and member reads; functions and classes; `Object.freeze(x)` where every object
+  or array literal inside `x` is frozen too (spreads of immutable values allowed); zod
+  schemas (call chains rooted at `z` imported from `zod`); and calls of module-local arrow
+  functions whose body is such an expression. Static class fields are `readonly` and
+  immutable, and static blocks are refused. Anything else (`new`, other calls, IIFEs,
+  `Object.create`, bare literals) lives on an instance.
+
 Cloudflare-specific notes:
 
 - **Jobs on Workflows**: one Workflow class runs every job kind; an instance is named
@@ -363,7 +374,9 @@ Two kinds of principal, three credentials, one access token on the wire.
 ## GitHub and Kiwi Connect
 
 A deployment uses the **Kiwi GitHub App**: users install it on the knowledge repository
-and grant its permissions (contents write, pull requests, checks, email read); the
+and grant its permissions (contents write, pull requests write, checks write, metadata read,
+the organisation permission members read, and the account permission email addresses read);
+the
 documentation requires branch protection on `main`. A GitHub App has one webhook URL and
 its installation tokens are signed with its private key, so the project runs **Kiwi
 Connect** (`apps/connect`, a Worker and a Durable Object):
@@ -384,6 +397,33 @@ Every token Connect mints is audited and visible to the deployment through `kiwi
 If Connect is down, builds, proposals and new sign-ins pause and queries keep working; the
 reconcile tick catches up. A deployment may instead configure **its own GitHub App**
 (`ForgeCredentials` reads its id and key from secrets) and skip Connect entirely.
+
+The protocol (`host/packages/connect-client`, which Connect and every deployment share;
+[apps/connect/README.md](../apps/connect/README.md) has the endpoints):
+
+- A deployment is identified by its **https origin** and its **ES256 key**. Signals and
+  assertions name the origin as their audience. Each one carries its own JOSE `typ`, so none
+  can be replayed as another.
+- **Registration** accepts only a GitHub user token issued to the Kiwi App (checked with
+  GitHub's token API before any installation's state is touched). The token's user must be
+  the installation's own account or an active owner of its organisation (a check GitHub
+  answers only for Apps holding members read). The deployment must then prove it holds the
+  key it registers: Connect sends a nonce to `<origin>/connect/verify`, and the answer must
+  be that nonce and installation signed with the key. The origin is https on the default
+  port; redirect URIs must be https URLs on it.
+- **Rate limits** count unauthenticated traffic per client IP and authenticated traffic per
+  installation (tokens, audit) or per GitHub user (registration), so failures never spend an
+  installation's allowance.
+- **Requests** to Connect are JWTs signed with the registered key. Each is bound to one
+  endpoint (`htu`), lives at most 60 s and is accepted once (`jti`). Token permissions never
+  exceed the App's.
+- **Signals** are JWTs signed with Connect's key, posted to `<origin>/connect/signal`.
+- **Sign-in** uses PKCE end to end. Connect redirects to the exact registered URI with the
+  assertion, which names the installation. The assertion's `nonce` binds it to the
+  deployment's `state` and PKCE challenge, so only the session that started the sign-in can
+  use it.
+- `ForgeCredentials` is defined in `connect-client`, with both implementations, until
+  `host/packages/ports` takes it over.
 
 ## Telemetry, audit and hooks
 

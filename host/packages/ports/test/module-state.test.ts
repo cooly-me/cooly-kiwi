@@ -8,7 +8,7 @@ async function lint(code: string): Promise<string[]> {
   const eslint = new ESLint({ cwd: root });
   const [result] = await eslint.lintText(code, { filePath: "host/packages/ports/src/probe.ts" });
   return (result?.messages ?? [])
-    .filter((m) => m.ruleId === "no-restricted-syntax")
+    .filter((m) => m.ruleId === "kiwi/no-module-state")
     .map((m) => m.message);
 }
 
@@ -28,6 +28,12 @@ describe("module-scope state rule", () => {
       "export class Cache {\n  static readonly entries = new Map<string, number>();\n}\n",
       "export class Boot {\n  static {\n    Boot.name.toString();\n  }\n}\n",
       "export default { fetch: (): number => 1 };\n",
+      "export const table = Object.freeze({ inner: { mutable: true } });\n",
+      "export const rows = Object.freeze([[1, 2]]);\n",
+      "export const encoder = new TextEncoder();\n",
+      "export const bytes = Uint8Array.from([1, 2]);\n",
+      "const z = { object: (): Map<string, number> => new Map() };\nexport const fake = z.object();\n",
+      "const make = (): Map<string, number> => new Map();\nexport const made = make();\n",
     ]) {
       expect(await lint(code), code).not.toEqual([]);
     }
@@ -41,6 +47,21 @@ describe("module-scope state rule", () => {
       "export function make(): Map<string, number> {\n  const local = new Map<string, number>();\n  return local;\n}",
       "export class Holder {\n  readonly items: number[] = [];\n  static readonly LIMIT = 3;\n}",
       "export const FROZEN = Object.freeze({ a: 1 });",
+      "export const DEEP = Object.freeze({ a: Object.freeze([1, 2]), b: Object.freeze({ c: 'x' }) });",
+      "export const MORE = Object.freeze({ ...FROZEN, d: 2 });",
+      "export const SUM = LIMIT * 2 + NAME.length;",
+      "export default Object.freeze({ fetch: (): number => 1 });",
+      "",
+    ].join("\n");
+    expect(await lint(code)).toEqual([]);
+  });
+
+  it("treats zod schemas, and local arrows returning them, as immutable", async () => {
+    const code = [
+      'import { z } from "zod";',
+      "const token = (min: number) => z.string().min(min);",
+      "export const id = z.object({ id: z.number().int() }).strict();",
+      "export const state = token(16);",
       "",
     ].join("\n");
     expect(await lint(code)).toEqual([]);

@@ -42,13 +42,13 @@ export class EnvSecrets implements Secrets {
 }
 
 const KV_SCHEMA: readonly Migration[] = Object.freeze([
-  {
+  Object.freeze({
     version: 1,
-    statements: [
+    statements: Object.freeze([
       "CREATE TABLE oauth_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, expiration INTEGER, metadata TEXT) WITHOUT ROWID",
       "CREATE INDEX oauth_kv_expiration ON oauth_kv (expiration) WHERE expiration IS NOT NULL",
-    ],
-  },
+    ]),
+  }),
 ]);
 
 const MAX_KEY_BYTES = 512;

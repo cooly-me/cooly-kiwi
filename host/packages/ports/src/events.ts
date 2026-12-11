@@ -118,14 +118,14 @@ export function assertDeliveryPolicy(policy: DeliveryPolicy): void {
 }
 
 const OUTBOX_SCHEMA: readonly Migration[] = Object.freeze([
-  {
+  Object.freeze({
     version: 1,
-    statements: [
+    statements: Object.freeze([
       "CREATE TABLE outbox_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL, id TEXT NOT NULL, time INTEGER NOT NULL, data TEXT NOT NULL, UNIQUE (topic, id))",
       "CREATE TABLE outbox_deliveries (seq INTEGER NOT NULL, destination TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, PRIMARY KEY (destination, seq)) WITHOUT ROWID",
       "CREATE INDEX outbox_due ON outbox_deliveries (destination, next_at)",
-    ],
-  },
+    ]),
+  }),
 ]);
 
 export interface OutboxReport {

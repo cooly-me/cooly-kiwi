@@ -169,14 +169,14 @@ export function errorMessage(error: unknown): string {
 // ---------------------------------------------------------------------------------------
 
 const JOB_SCHEMA: readonly Migration[] = Object.freeze([
-  {
+  Object.freeze({
     version: 1,
-    statements: [
+    statements: Object.freeze([
       "CREATE TABLE jobs (id TEXT PRIMARY KEY, kind TEXT NOT NULL, input TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'succeeded', 'failed')), output TEXT, error TEXT, runs INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, lease_until INTEGER, claim TEXT) WITHOUT ROWID",
       "CREATE INDEX jobs_claim ON jobs (state, created_at)",
       "CREATE TABLE job_steps (job_id TEXT NOT NULL, name TEXT NOT NULL, done INTEGER NOT NULL, output TEXT, attempts INTEGER NOT NULL, error TEXT, PRIMARY KEY (job_id, name)) WITHOUT ROWID",
-    ],
-  },
+    ]),
+  }),
 ]);
 
 /**
