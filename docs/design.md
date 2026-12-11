@@ -863,3 +863,19 @@ the caller sees 90,000), BM25 and the `hash` embedder, 20 timed repetitions:
 
 Full build 14.4 s, rebuild after changing one file 1.7 s, cold start in-process 27 ms,
 pack 157.7 MB.
+
+**Build cost** (`cargo bench -p kiwi-engine --bench build`, Apple M1, 8 cores): a
+synthetic corpus of documents of 10 sections that link to and mention each other, one
+document edited at a time, median of 7 edits. The one-file change covers the plan, the
+one compile, the delta, key checks, lint and the manifest; documents are compiled in
+parallel for the fresh build.
+
+| Atoms | Fresh: compile / assemble | One-file change | of which plan | Lint subjects | Manifest | Merge |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 473 ms / 457 ms | 4.1 ms | 0.3 ms | 37 | 165 KiB | 117 ms |
+| 100,000 | 4.39 s / 4.80 s | 12.0 ms | 3.6 ms | 37 | 1.6 MiB | 1.36 s |
+
+Ten times the corpus costs a one-file change three times as much: what remains in
+proportion to the corpus is the manifest's document table (read, rebuilt and written
+once per build, about half a microsecond per document) and the plan's lookup of each
+path. The merge, which runs after 8 deltas, rewrites the live documents.
