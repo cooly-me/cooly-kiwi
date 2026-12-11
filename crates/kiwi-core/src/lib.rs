@@ -12,6 +12,7 @@ pub mod date;
 pub mod error;
 pub mod ids;
 pub mod manifest;
+pub mod markdown;
 pub mod model;
 pub mod segment;
 pub mod text;

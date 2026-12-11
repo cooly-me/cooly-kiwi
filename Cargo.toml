@@ -22,18 +22,17 @@ keywords = ["mcp", "knowledge-base", "agents", "markdown", "governance"]
 
 [workspace.dependencies]
 kiwi-core = { path = "crates/kiwi-core", version = "0.3.0" }
-kiwi-compile = { path = "crates/kiwi-compile", version = "0.3.0" }
+kiwi-compile = { path = "crates/kiwi-compile", version = "0.3.0", default-features = false }
 kiwi-policy = { path = "crates/kiwi-policy", version = "0.3.0" }
 kiwi-index = { path = "crates/kiwi-index", version = "0.3.0" }
 kiwi-lint = { path = "crates/kiwi-lint", version = "0.3.0" }
-kiwi-engine = { path = "crates/kiwi-engine", version = "0.3.0" }
+kiwi-engine = { path = "crates/kiwi-engine", version = "0.3.0", default-features = false }
 
 anyhow = "=1.0.105"
 blake3 = { version = "=1.8.7", default-features = false, features = ["std"] }
 cedar-policy = { version = "=4.15.0", default-features = false }
 clap = { version = "=4.6.9", features = ["derive", "env"] }
 frostem = { version = "=1.20260821.8", default-features = false, features = ["english"] }
-fst = "=0.4.7"
 gix = { version = "=0.91.0", default-features = false }
 globset = { version = "=0.4.22", default-features = false }
 js-sys = "=0.3.107"

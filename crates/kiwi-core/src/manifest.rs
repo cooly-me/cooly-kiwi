@@ -29,7 +29,7 @@ use crate::model::{AccessDecl, Finding};
 use crate::segment::FIELDS;
 
 /// The revision of the manifest format.
-pub const MANIFEST_REVISION: u32 = 1;
+pub const MANIFEST_REVISION: u32 = 2;
 
 /// Section kinds of a manifest.
 pub mod section {
@@ -196,6 +196,35 @@ pub struct ManifestDoc {
     pub review_by: Option<String>,
     /// Its atoms' contribution to the live statistics, by class.
     pub stats: Vec<(ClassId, ClassStats)>,
+    /// Its vectors.
+    pub vectors: VectorCounts,
+}
+
+/// The embedder the snapshot's vectors come from, and what its policy let it read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedderState {
+    /// Its plugin name: the policy governs it as the principal `plugin:<name>`.
+    pub name: String,
+    /// The model; part of every passage hash, so vectors of two models never mix.
+    pub model: String,
+    /// The dimensions of the vectors it supplies; part of every passage hash.
+    pub dims: u32,
+    /// Whether it sends text off the machine (the `network` channel), else `local`.
+    pub network: bool,
+    /// The live classes its policy lets it read, sorted: atoms of these classes have a
+    /// vector, or count as missing one.
+    pub allowed: Vec<ClassId>,
+}
+
+/// A document's vectors: how many of its atoms should have one (their class is allowed
+/// to the embedder) and how many have one. The difference is missing because the
+/// embedder was unavailable; atoms of other classes are lexical-only by policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VectorCounts {
+    /// Atoms whose class the embedder may read.
+    pub wanted: u32,
+    /// Atoms that have a vector.
+    pub present: u32,
 }
 
 /// One snapshot of a corpus.
@@ -221,6 +250,8 @@ pub struct Manifest {
     pub governance_pin: Option<[u8; 32]>,
     /// When deltas merge.
     pub merge: MergePolicy,
+    /// The embedder, when the corpus has one.
+    pub embedder: Option<EmbedderState>,
     /// Governance files `(path, bytes)`, sorted by path.
     pub governance: Vec<(String, Vec<u8>)>,
     /// Segments: the base (if any) first, then deltas oldest first.
@@ -266,6 +297,13 @@ impl Manifest {
 
     /// Encodes the manifest.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_as(MANIFEST_REVISION)
+    }
+
+    /// Encodes the manifest at `revision` (this one, or the one before it, which lacks
+    /// the embedder and the vector counts).
+    fn encode_as(&self, revision: u32) -> Result<Vec<u8>> {
+        let current = revision == MANIFEST_REVISION;
         let class_index: BTreeMap<ClassId, u32> = self
             .classes
             .iter()
@@ -278,7 +316,7 @@ impl Manifest {
                 .copied()
                 .ok_or_else(|| KiwiError::InvalidInput(format!("class {id} is not in the class table")))
         };
-        let mut c = ContainerWriter::new(MANIFEST_MAGIC, MANIFEST_REVISION);
+        let mut c = ContainerWriter::new(MANIFEST_MAGIC, revision);
 
         let mut w = Writer::new();
         w.str(&self.compile_revision);
@@ -298,6 +336,21 @@ impl Manifest {
         }
         w.u32(self.merge.max_deltas);
         w.u32(self.merge.max_dead_permille);
+        match self.embedder.as_ref().filter(|_| current) {
+            Some(e) => {
+                w.u8(1);
+                w.str(&e.name);
+                w.str(&e.model);
+                w.u32(e.dims);
+                w.bool(e.network);
+                w.varint(e.allowed.len() as u64);
+                for class in &e.allowed {
+                    w.raw(&class.0);
+                }
+            }
+            None if current => w.u8(0),
+            None => {}
+        }
         c.section(section::META, w.into_bytes())?;
 
         let mut w = Writer::new();
@@ -319,12 +372,16 @@ impl Manifest {
             w.u64(segment.bytes);
             w.u32(segment.docs);
             w.u32(segment.atoms);
-            let mut bitmap = Vec::with_capacity(segment.tombstones.serialized_size());
-            segment
-                .tombstones
-                .serialize_into(&mut bitmap)
-                .map_err(|e| KiwiError::InvalidInput(format!("tombstones: {e}")))?;
-            w.bytes(&bitmap);
+            if current {
+                encode_runs(&mut w, &segment.tombstones);
+            } else {
+                let mut bitmap = Vec::with_capacity(segment.tombstones.serialized_size());
+                segment
+                    .tombstones
+                    .serialize_into(&mut bitmap)
+                    .map_err(|e| KiwiError::InvalidInput(format!("tombstones: {e}")))?;
+                w.bytes(&bitmap);
+            }
         }
         c.section(section::SEGMENTS, w.into_bytes())?;
 
@@ -361,6 +418,10 @@ impl Manifest {
                 w.varint(u64::from(class_of(class)?));
                 stats.encode(&mut w);
             }
+            if current {
+                w.u32(doc.vectors.wanted);
+                w.u32(doc.vectors.present);
+            }
             table.push(&w.into_bytes())?;
         }
         c.section(section::DOCS, table.finish())?;
@@ -385,12 +446,15 @@ impl Manifest {
     /// Decodes a manifest.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let c = Container::parse(bytes, MANIFEST_MAGIC)?;
-        if c.header().revision != MANIFEST_REVISION {
+        // The engine reads its own revision and the one before it.
+        let revision = c.header().revision;
+        if revision != MANIFEST_REVISION && revision + 1 != MANIFEST_REVISION {
             return Err(KiwiError::Format(format!(
-                "manifest revision {} (this engine reads {MANIFEST_REVISION})",
-                c.header().revision
+                "manifest revision {revision} (this engine reads {} and {MANIFEST_REVISION})",
+                MANIFEST_REVISION - 1
             )));
         }
+        let current = revision == MANIFEST_REVISION;
         let mut r = Reader::new(c.section(section::META)?);
         let compile_revision = r.string()?;
         let engine = r.string()?;
@@ -404,6 +468,30 @@ impl Manifest {
         let merge = MergePolicy {
             max_deltas: r.u32()?,
             max_dead_permille: r.u32()?,
+        };
+        let embedder = if current && r.bool()? {
+            let name = r.string()?;
+            let model = r.string()?;
+            let dims = r.u32()?;
+            let network = r.bool()?;
+            let count = r.count()?;
+            let mut allowed: Vec<ClassId> = Vec::with_capacity(count);
+            for _ in 0..count {
+                let class = ClassId(r.array()?);
+                if allowed.last().is_some_and(|last| *last >= class) {
+                    return Err(KiwiError::Corrupt("the embedder's classes are not sorted".into()));
+                }
+                allowed.push(class);
+            }
+            Some(EmbedderState {
+                name,
+                model,
+                dims,
+                network,
+                allowed,
+            })
+        } else {
+            None
         };
         r.finish("manifest meta")?;
 
@@ -428,8 +516,12 @@ impl Manifest {
             let bytes = r.u64()?;
             let docs = r.u32()?;
             let atoms = r.u32()?;
-            let tombstones = RoaringBitmap::deserialize_from(r.bytes()?)
-                .map_err(|e| KiwiError::Corrupt(format!("tombstones: {e}")))?;
+            let tombstones = if current {
+                decode_runs(&mut r, atoms)?
+            } else {
+                RoaringBitmap::deserialize_from(r.bytes()?)
+                    .map_err(|e| KiwiError::Corrupt(format!("tombstones: {e}")))?
+            };
             segments.push(SegmentEntry {
                 id,
                 tier,
@@ -488,6 +580,14 @@ impl Manifest {
                 let class = class_at(r.varint()?)?;
                 doc_stats.push((class, ClassStats::decode(&mut r)?));
             }
+            let vectors = if current {
+                VectorCounts {
+                    wanted: r.u32()?,
+                    present: r.u32()?,
+                }
+            } else {
+                VectorCounts::default()
+            };
             r.finish("manifest document")?;
             docs.push(ManifestDoc {
                 path,
@@ -499,6 +599,7 @@ impl Manifest {
                 compile_key,
                 review_by,
                 stats: doc_stats,
+                vectors,
             });
         }
 
@@ -529,6 +630,7 @@ impl Manifest {
             config_hash,
             governance_pin,
             merge,
+            embedder,
             governance,
             segments,
             classes,
@@ -574,6 +676,44 @@ impl Manifest {
     }
 }
 
+/// Writes a bitmap as runs: their count, then each run's distance from the previous
+/// run's end and its length, as varints.
+fn encode_runs(w: &mut Writer, bitmap: &RoaringBitmap) {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for value in bitmap {
+        match runs.last_mut() {
+            Some((start, len)) if *start + *len == value => *len += 1,
+            _ => runs.push((value, 1)),
+        }
+    }
+    w.varint(runs.len() as u64);
+    let mut end = 0u32;
+    for (start, len) in runs {
+        w.varint(u64::from(start - end));
+        w.varint(u64::from(len));
+        end = start + len;
+    }
+}
+
+/// Reads runs written by [`encode_runs`], every value below `limit`.
+fn decode_runs(r: &mut Reader<'_>, limit: u32) -> Result<RoaringBitmap> {
+    let count = r.count()?;
+    let mut bitmap = RoaringBitmap::new();
+    let mut end = 0u64;
+    let out_of_range = || KiwiError::Corrupt("tombstones are out of range".into());
+    for _ in 0..count {
+        let start = end.checked_add(r.varint()?).ok_or_else(out_of_range)?;
+        let len = r.varint()?;
+        let stop = start.checked_add(len).ok_or_else(out_of_range)?;
+        if len == 0 || stop > u64::from(limit) {
+            return Err(out_of_range());
+        }
+        bitmap.insert_range(start as u32..stop as u32);
+        end = stop;
+    }
+    Ok(bitmap)
+}
+
 /// The governance hash of a set of governance files.
 pub fn governance_hash(files: &[(String, Vec<u8>)]) -> [u8; 32] {
     let mut w = Writer::new();
@@ -612,6 +752,13 @@ mod tests {
             config_hash: [9; 32],
             governance_pin: None,
             merge: MergePolicy::default(),
+            embedder: Some(EmbedderState {
+                name: "embed".into(),
+                model: "m".into(),
+                dims: 256,
+                network: true,
+                allowed: vec![class],
+            }),
             governance: vec![("KIWIOWNERS".into(), b"* label=internal\n".to_vec())],
             segments: vec![SegmentEntry {
                 id: ContentId::of(b"segment"),
@@ -633,6 +780,10 @@ mod tests {
                 compile_key: "k1".into(),
                 review_by: Some("2026-01-01".into()),
                 stats: vec![(class, stats)],
+                vectors: VectorCounts {
+                    wanted: 2,
+                    present: 1,
+                },
             }],
             files: vec![("KIWIOWNERS".into(), "b2".into())],
             lint: vec![Finding {
@@ -657,6 +808,35 @@ mod tests {
             decoded.governance_file("KIWIOWNERS"),
             Some(&b"* label=internal\n"[..])
         );
+    }
+
+    #[test]
+    fn the_revision_before_is_read() {
+        let manifest = sample();
+        let old = manifest.encode_as(MANIFEST_REVISION - 1).unwrap();
+        let decoded = Manifest::decode(&old).unwrap();
+        let mut expected = manifest.clone();
+        expected.embedder = None;
+        for doc in &mut expected.docs {
+            doc.vectors = VectorCounts::default();
+        }
+        assert_eq!(decoded, expected);
+        let mut future = manifest.encode().unwrap();
+        future[8] = 9;
+        assert!(matches!(Manifest::decode(&future), Err(KiwiError::Format(_))));
+    }
+
+    #[test]
+    fn tombstone_runs_round_trip_and_stay_in_range() {
+        let mut bitmap = RoaringBitmap::new();
+        bitmap.insert_range(0..3);
+        bitmap.insert(7);
+        bitmap.insert_range(9..12);
+        let mut w = Writer::new();
+        encode_runs(&mut w, &bitmap);
+        let bytes = w.into_bytes();
+        assert_eq!(decode_runs(&mut Reader::new(&bytes), 12).unwrap(), bitmap);
+        assert!(decode_runs(&mut Reader::new(&bytes), 11).is_err());
     }
 
     #[test]

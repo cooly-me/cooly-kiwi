@@ -19,9 +19,9 @@
 //! | 8 | vectors | binary and int8 vectors laid out by class |
 //! | 9 | trigrams | literal-search trigrams to atoms |
 //! | 10 | paragraphs | paragraph hashes per atom |
-//! | 11 | keys | the key FST to atoms with their kinds |
+//! | 11 | keys | a keyed table from folded key to atoms with their kinds |
 //! | 12 | edges | symbolic outgoing edges by source atom |
-//! | 13 | reverse edges | an FST from target key to the edges that name it |
+//! | 13 | reverse edges | a keyed table from target key to the edges that name it |
 //! | 14 | glossary | the glossary definitions by atom |
 
 use crate::codec::{Reader, RecordTable, Writer};
@@ -29,9 +29,10 @@ use crate::error::{KiwiError, Result};
 use crate::ids::{ClassId, decode_chain, encode_chain};
 use crate::model::{AccessDecl, Meta, Tokens};
 
-/// The revision of the segment format (how segments are read). Readers accept this
-/// revision and the one before it.
-pub const SEGMENT_REVISION: u32 = 1;
+/// The revision of the segment format (how segments are read). Revision 2 replaced the
+/// FST tables of revision 1, which never shipped, with keyed tables read by range; from
+/// the first released revision on, a reader also reads the revision before it.
+pub const SEGMENT_REVISION: u32 = 2;
 
 /// Sentinel for "no atom" in `u32` fields (no parent).
 pub const NO_ATOM: u32 = u32::MAX;
@@ -400,13 +401,20 @@ impl<'a> Bodies<'a> {
             return Err(KiwiError::Corrupt(format!("block {index} of {}", self.blocks)));
         }
         let mut r = Reader::new(&self.bytes[8 + 12 * self.atoms + 16 * index..]);
-        let (offset, compressed, raw) = (r.u64()? as usize, r.u32()? as usize, r.u32()? as usize);
-        let start = self.data_start() + offset;
+        let (offset, compressed, raw) = (r.u64()?, u64::from(r.u32()?), r.u32()?);
+        let out_of_range = || KiwiError::Corrupt("a body block is out of range".into());
+        let start = (self.data_start() as u64)
+            .checked_add(offset)
+            .ok_or_else(out_of_range)?;
+        let end = start.checked_add(compressed).ok_or_else(out_of_range)?;
         let data = self
             .bytes
-            .get(start..start + compressed)
-            .ok_or_else(|| KiwiError::Corrupt("a body block is out of range".into()))?;
-        decompress_block(data, raw)
+            .get(
+                usize::try_from(start).map_err(|_| out_of_range())?
+                    ..usize::try_from(end).map_err(|_| out_of_range())?,
+            )
+            .ok_or_else(out_of_range)?;
+        decompress_block(data, raw as usize)
     }
 
     /// The body of atom `index`.
@@ -433,14 +441,27 @@ impl<'a> Bodies<'a> {
 }
 
 /// Decompresses one body block of `raw` bytes.
+///
+/// `lz4` expands at most 255 times, so a block claiming more is corrupt and never
+/// allocated.
 pub fn decompress_block(data: &[u8], raw: usize) -> Result<Vec<u8>> {
+    if raw as u64 > (data.len() as u64).saturating_mul(255).saturating_add(16) {
+        return Err(KiwiError::Corrupt(
+            "a body block claims more than lz4 can expand to".into(),
+        ));
+    }
     lz4_flex::block::decompress(data, raw).map_err(|e| KiwiError::Corrupt(format!("a body block: {e}")))
 }
 
 /// One body out of a decompressed block.
 pub fn slice_body(block: &[u8], start: usize, len: usize) -> Result<String> {
     let bytes = block
-        .get(start..start + len)
+        .get(
+            start
+                ..start
+                    .checked_add(len)
+                    .ok_or_else(|| KiwiError::Corrupt("a body overflows".into()))?,
+        )
         .ok_or_else(|| KiwiError::Corrupt("a body is out of its block".into()))?;
     String::from_utf8(bytes.to_vec()).map_err(|_| KiwiError::Corrupt("a body is not UTF-8".into()))
 }

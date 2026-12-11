@@ -293,10 +293,16 @@ impl<'a> Reader<'a> {
 ///
 /// Record `i` lies at `payload[offsets[i]..offsets[i + 1]]`, so a reader fetches the two
 /// offsets (8 bytes at `4 + 4i`) and then the record, without reading the rest.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RecordTableWriter {
     offsets: Vec<u32>,
     payload: Vec<u8>,
+}
+
+impl Default for RecordTableWriter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RecordTableWriter {

@@ -12,6 +12,7 @@ keywords.workspace = true
 [dependencies]
 blake3.workspace = true
 lz4_flex.workspace = true
+pulldown-cmark.workspace = true
 roaring.workspace = true
 serde.workspace = true
 thiserror.workspace = true
