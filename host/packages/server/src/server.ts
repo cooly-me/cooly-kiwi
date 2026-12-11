@@ -1,0 +1,618 @@
+import {
+  AuthorizationError,
+  GrantType,
+  OAuthError,
+  OAuthProvider,
+  authorizationErrorRedirect,
+  type OAuthHelpers,
+  type OAuthProviderOptions,
+  type ResolveExternalTokenResult,
+  type TokenExchangeCallbackOptions,
+  type TokenExchangeCallbackResult,
+} from "@cloudflare/workers-oauth-provider";
+import {
+  ConnectError,
+  SIGNAL_PATH,
+  VERIFY_PATH,
+  answerVerification,
+  randomToken,
+} from "@kiwi/connect-client";
+import {
+  errorMessage,
+  parseToken,
+  type EventConsumer,
+  type ScheduledTask,
+  type Telemetry,
+} from "@kiwi/ports";
+import { createMcpHandler, type McpServer } from "@modelcontextprotocol/server";
+import type { JWK } from "jose";
+import { FORGE_SECRETS, resourceOf } from "./config.js";
+import {
+  CallerRefused,
+  personOf,
+  resolveCaller,
+  stdioCaller,
+  grantPropsSchema,
+  type Caller,
+  type GrantProps,
+  type TokenProps,
+} from "./identity/caller.js";
+import { SCOPES, grantedScopes, ingestCorpora, scopesSupported } from "./identity/scopes.js";
+import { SignInFailed } from "./identity/signin.js";
+import type { CallContext } from "./mcp/calls.js";
+import { buildMcpServer } from "./mcp/server.js";
+import { Runtime, type ServerDeps } from "./runtime.js";
+import type { ServedSnapshot } from "./snapshots.js";
+import { WebhookConsumer } from "./telemetry/webhooks.js";
+
+/** The parts of an execution context the server uses (Workers' `ExecutionContext` has them). */
+export interface RequestContext {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
+/** Paths the server answers. */
+export const PATHS = Object.freeze({
+  mcp: "/mcp",
+  authorize: "/authorize",
+  callback: "/oauth/callback",
+  token: "/oauth/token",
+  register: "/oauth/register",
+  ingest: "/ingest/",
+  health: "/healthz",
+  signal: SIGNAL_PATH,
+  verify: VERIFY_PATH,
+});
+
+/** Lifetimes of OAuth credentials: an access token an hour; a grant idles out after a week. */
+export const OAUTH_LIFETIMES = Object.freeze({
+  accessTokenSeconds: 3_600,
+  refreshTokenSeconds: 30 * 86_400,
+  refreshIdleSeconds: 7 * 86_400,
+});
+
+interface ProviderEnv {
+  OAUTH_KV: ServerDeps["oauthKV"];
+  OAUTH_PROVIDER?: OAuthHelpers;
+}
+
+interface ApiContext extends RequestContext {
+  props?: unknown;
+  auth?: { scope: string[]; clientId?: string; token: string; expiresAt?: number };
+}
+
+function json(body: unknown, status: number, headers: Record<string, string> = {}): Response {
+  return Response.json(body, { status, headers: { "cache-control": "no-store", ...headers } });
+}
+
+function localError(error: AuthorizationError | string): Response {
+  const description = typeof error === "string" ? error : error.description;
+  return new Response(`Kiwi could not sign you in: ${description}`, {
+    status: 400,
+    headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+  });
+}
+
+/**
+ * The platform-neutral Kiwi server: OAuth 2.1 (authorization server and the `/mcp`
+ * resource), MCP over stateless Streamable HTTP, Kiwi tokens, the Connect endpoints, record
+ * ingest, and the server's scheduled tasks and telemetry consumers. Adapters build one per
+ * request (Cloudflare) or one per process (Node) and hand it requests.
+ */
+export class KiwiServer {
+  readonly runtime: Runtime;
+
+  constructor(deps: ServerDeps) {
+    this.runtime = new Runtime(deps);
+  }
+
+  get #deps(): ServerDeps {
+    return this.runtime.deps;
+  }
+
+  async fetch(request: Request, context: RequestContext): Promise<Response> {
+    const url = new URL(request.url);
+    const telemetry = this.#deps.telemetry;
+    try {
+      return await telemetry.span(
+        "kiwi.http",
+        { "http.request.method": request.method, "url.path": url.pathname },
+        async (span) => {
+          const response = await this.#route(request, url, context);
+          span.setAttributes({ "http.response.status_code": response.status });
+          return response;
+        },
+      );
+    } catch (error) {
+      telemetry.log("error", "request failed", { "exception.message": errorMessage(error) });
+      return json({ error: "server_error" }, 500);
+    } finally {
+      context.waitUntil(this.runtime.flushTelemetry());
+    }
+  }
+
+  async #route(request: Request, url: URL, context: RequestContext): Promise<Response> {
+    switch (url.pathname) {
+      case PATHS.health:
+        return json({ ok: true }, 200);
+      case PATHS.signal:
+        return this.#signal(request);
+      case PATHS.verify:
+        return this.#verify(request);
+    }
+    const snapshot = await this.runtime.snapshots.current(this.runtime.config.corpus);
+    if (url.pathname.startsWith(PATHS.ingest)) {
+      return this.#ingest(request, url, snapshot);
+    }
+    const provider = new OAuthProvider<ProviderEnv>(this.#providerOptions(snapshot));
+    const ctx: ApiContext = { waitUntil: (promise) => context.waitUntil(promise) };
+    return provider.fetch(request, { OAUTH_KV: this.#deps.oauthKV }, ctx as never);
+  }
+
+  #providerOptions(snapshot: ServedSnapshot | null): OAuthProviderOptions<ProviderEnv> {
+    const { config } = this.runtime;
+    return {
+      apiRoute: PATHS.mcp,
+      apiHandler: {
+        fetch: (request: Request, env: ProviderEnv, ctx: ApiContext) =>
+          this.#mcp(request, env, ctx, snapshot),
+      },
+      defaultHandler: {
+        fetch: (request: Request, env: ProviderEnv) => this.#default(request, env, snapshot),
+      },
+      authorizeEndpoint: PATHS.authorize,
+      tokenEndpoint: PATHS.token,
+      clientRegistrationEndpoint: PATHS.register,
+      scopesSupported: scopesSupported(snapshot?.governance.labels ?? []),
+      requiredScopes: [SCOPES.read],
+      resourceMetadata: {
+        resource: resourceOf(config),
+        authorization_servers: [config.origin],
+        resource_name: "Kiwi",
+      },
+      clientIdMetadataDocumentEnabled: true,
+      accessTokenTTL: OAUTH_LIFETIMES.accessTokenSeconds,
+      refreshTokenTTL: OAUTH_LIFETIMES.refreshTokenSeconds,
+      refreshTokenIdleTTL: OAUTH_LIFETIMES.refreshIdleSeconds,
+      resolveExternalToken: ({ token }) => this.#kiwiToken(token),
+      tokenExchangeCallback: (options) => this.#onTokenExchange(options),
+      onError: ({ code, status, internal }) => {
+        this.#deps.telemetry.log(status >= 500 ? "error" : "info", "oauth error", {
+          "kiwi.oauth.error": code,
+          "kiwi.oauth.category": internal.category,
+          "kiwi.oauth.reason": internal.reason,
+        });
+      },
+    } as OAuthProviderOptions<ProviderEnv>;
+  }
+
+  // --- Credentials. -----------------------------------------------------------------------
+
+  /** A Kiwi token presented as a bearer token: accepted only when this deployment issued it. */
+  async #kiwiToken(token: string): Promise<ResolveExternalTokenResult | null> {
+    const parsed = parseToken(token);
+    if (parsed === null) {
+      return null;
+    }
+    const record = await this.runtime.coordinator.verifyToken(parsed.id, parsed.secretHash);
+    if (record === null) {
+      return null;
+    }
+    const props: TokenProps = {
+      v: 1,
+      kind: "token",
+      token: record.id,
+      tokenKind: record.kind,
+      principal: record.owner,
+      scopes: [...record.scopes],
+    };
+    return { props, audience: resourceOf(this.runtime.config) };
+  }
+
+  /** A refresh re-checks the person against the current governance and the deny-list. */
+  async #onTokenExchange(
+    options: TokenExchangeCallbackOptions<ProviderEnv>,
+  ): Promise<TokenExchangeCallbackResult | undefined> {
+    if (options.grantType !== GrantType.REFRESH_TOKEN) {
+      return undefined;
+    }
+    const props = grantPropsSchema.safeParse(options.props);
+    const snapshot = await this.runtime.snapshots.current(this.runtime.config.corpus);
+    const person =
+      props.success && snapshot !== null
+        ? personOf(snapshot.governance.directory, props.data)
+        : null;
+    if (person === null || snapshot === null) {
+      throw new OAuthError("invalid_grant", { description: "The person may no longer sign in." });
+    }
+    if (
+      (
+        await this.runtime.coordinator.denied([
+          `principal:${person.id}`,
+          `client:${options.clientId}`,
+        ])
+      ).length > 0
+    ) {
+      throw new OAuthError("invalid_grant", { description: "Access was revoked." });
+    }
+    const admin = snapshot.governance.directory.admins.includes(person.id);
+    return admin
+      ? undefined
+      : { accessTokenScope: options.requestedScope.filter((scope) => scope !== SCOPES.admin) };
+  }
+
+  // --- MCP. -------------------------------------------------------------------------------
+
+  async #mcp(
+    request: Request,
+    env: ProviderEnv,
+    ctx: ApiContext,
+    snapshot: ServedSnapshot | null,
+  ): Promise<Response> {
+    if (snapshot === null) {
+      return json(
+        { error: "not_built", message: "The knowledge base has not been built yet." },
+        503,
+      );
+    }
+    const tokenScopes = (ctx.props as Partial<TokenProps> | undefined)?.scopes;
+    let caller: Caller;
+    try {
+      caller = await resolveCaller(
+        ctx.props,
+        {
+          scopes: ctx.auth?.scope.length ? ctx.auth.scope : (tokenScopes ?? []),
+          clientId: ctx.auth?.clientId ?? null,
+        },
+        snapshot.governance.directory,
+        this.runtime.coordinator,
+      );
+    } catch (error) {
+      if (error instanceof CallerRefused) {
+        return json({ error: "access_denied", reason: error.reason }, 403, {
+          "www-authenticate": `Bearer error="invalid_token", error_description="${error.reason}"`,
+        });
+      }
+      throw error;
+    }
+    const telemetry = await this.runtime.telemetryFor(snapshot.settings);
+    const context: CallContext = {
+      runtime: this.runtime,
+      caller,
+      snapshot,
+      telemetry,
+      waitUntil: (promise) =>
+        ctx.waitUntil(promise.catch((error: unknown) => this.#backgroundFailed(error))),
+      oauth: env.OAUTH_PROVIDER ?? null,
+    };
+    const handler = createMcpHandler(() => buildMcpServer(context), {
+      legacy: "stateless",
+      logger: sdkLogger(telemetry),
+      onerror: (error) =>
+        telemetry.log("warn", "mcp request rejected", { "exception.message": error.message }),
+    });
+    return handler.fetch(request, {
+      authInfo: {
+        token: ctx.auth?.token ?? "",
+        clientId: caller.clientId ?? caller.client,
+        scopes: [...caller.scopes],
+        ...(ctx.auth?.expiresAt === undefined ? {} : { expiresAt: ctx.auth.expiresAt }),
+      },
+    });
+  }
+
+  /**
+   * The MCP server of a local stdio session, for a principal the operator names. Every call
+   * is audited like an HTTP one; the deny-list applies.
+   */
+  async stdio(
+    principal: string,
+    client: string,
+    waitUntil: RequestContext["waitUntil"],
+  ): Promise<McpServer> {
+    const snapshot = await this.runtime.snapshots.current(this.runtime.config.corpus);
+    if (snapshot === null) {
+      throw new CallerRefused("unknown_principal");
+    }
+    const caller = stdioCaller(snapshot.governance.directory, principal, client);
+    if ((await this.runtime.coordinator.denied([`principal:${caller.principal.id}`])).length > 0) {
+      throw new CallerRefused("denied");
+    }
+    return buildMcpServer({
+      runtime: this.runtime,
+      caller,
+      snapshot,
+      telemetry: await this.runtime.telemetryFor(snapshot.settings),
+      waitUntil: (promise) =>
+        waitUntil(promise.catch((error: unknown) => this.#backgroundFailed(error))),
+      oauth: null,
+    });
+  }
+
+  #backgroundFailed(error: unknown): void {
+    this.#deps.telemetry.log("error", "background work failed", {
+      "exception.message": errorMessage(error),
+    });
+  }
+
+  // --- Sign-in. ---------------------------------------------------------------------------
+
+  async #default(
+    request: Request,
+    env: ProviderEnv,
+    snapshot: ServedSnapshot | null,
+  ): Promise<Response> {
+    const url = new URL(request.url);
+    const oauth = env.OAUTH_PROVIDER;
+    if (oauth === undefined) {
+      return json({ error: "server_error" }, 500);
+    }
+    if (url.pathname === PATHS.authorize && request.method === "GET") {
+      return this.#authorize(request, oauth, snapshot);
+    }
+    if (url.pathname === PATHS.callback && request.method === "GET") {
+      return this.#callback(request, oauth);
+    }
+    if (url.pathname === "/" && request.method === "GET") {
+      return json({ name: "kiwi", mcp: resourceOf(this.runtime.config) }, 200);
+    }
+    return json({ error: "not_found" }, 404);
+  }
+
+  /**
+   * `/authorize`: consent is automatic (a client's grant is governance, in principals.yaml),
+   * so the person goes straight to sign-in upstream. The OAuth library's browser-bound
+   * transaction handle is the upstream `state`; the PKCE verifier stays in the transaction.
+   */
+  async #authorize(
+    request: Request,
+    oauth: OAuthHelpers,
+    snapshot: ServedSnapshot | null,
+  ): Promise<Response> {
+    let authRequest;
+    try {
+      authRequest = await oauth.parseAuthRequest(request);
+    } catch (error) {
+      if (error instanceof AuthorizationError) {
+        return error.redirectTo === undefined
+          ? localError(error)
+          : Response.redirect(error.redirectTo, 302);
+      }
+      throw error;
+    }
+    const signIn = snapshot === null ? null : await this.runtime.signIn(snapshot.settings);
+    if (signIn === null) {
+      return Response.redirect(
+        authorizationErrorRedirect(
+          authRequest,
+          "temporarily_unavailable",
+          "Sign-in is not set up yet.",
+        ),
+        302,
+      );
+    }
+    const verifier = randomToken(32);
+    const upstream = await oauth.beginUpstream(authRequest, {
+      data: { verifier, provider: signIn.name },
+    });
+    const location = await signIn.begin({
+      state: upstream.state,
+      verifier,
+      redirectUri: `${this.runtime.config.origin}${PATHS.callback}`,
+    });
+    upstream.headers.set("location", location);
+    return new Response(null, { status: 302, headers: upstream.headers });
+  }
+
+  /** `/oauth/callback`: verify who signed in, match a principal, complete the grant. */
+  async #callback(request: Request, oauth: OAuthHelpers): Promise<Response> {
+    let resumed;
+    try {
+      resumed = await oauth.finishUpstream<{ verifier: string; provider: string }>(request);
+    } catch (error) {
+      if (error instanceof AuthorizationError) {
+        return localError(error);
+      }
+      throw error;
+    }
+    const { request: authRequest, data, headers } = resumed;
+    const deny = (description: string): Response => {
+      headers.set(
+        "location",
+        authorizationErrorRedirect(authRequest, "access_denied", description),
+      );
+      return new Response(null, { status: 302, headers });
+    };
+    const snapshot = await this.runtime.snapshots.current(this.runtime.config.corpus);
+    const signIn = snapshot === null ? null : await this.runtime.signIn(snapshot.settings);
+    if (snapshot === null || signIn?.name !== data.provider) {
+      return deny("Sign-in changed while you were away; start again.");
+    }
+    const state = new URL(request.url).searchParams.get("state") ?? "";
+    let identity;
+    try {
+      identity = await signIn.complete(request.url, {
+        state,
+        verifier: data.verifier,
+        redirectUri: `${this.runtime.config.origin}${PATHS.callback}`,
+      });
+    } catch (error) {
+      if (error instanceof SignInFailed) {
+        return deny("Sign-in did not complete.");
+      }
+      throw error;
+    }
+    const { directory, labels } = snapshot.governance;
+    const person = personOf(directory, identity);
+    if (person === null) {
+      return deny("You are not a person of this knowledge base who may sign in.");
+    }
+    if ((await this.runtime.coordinator.denied([`principal:${person.id}`])).length > 0) {
+      return deny("Your access is revoked.");
+    }
+    const props: GrantProps = {
+      v: 1,
+      kind: "person",
+      provider: identity.provider,
+      subject: identity.subject,
+      email: identity.email,
+      principal: person.id,
+    };
+    const { redirectTo } = await oauth.completeAuthorization({
+      request: authRequest,
+      userId: encodeURIComponent(`${identity.provider}.${identity.subject}`),
+      metadata: { principal: person.id },
+      scope: grantedScopes(
+        authRequest.scope,
+        scopesSupported(labels),
+        directory.admins.includes(person.id),
+      ),
+      props,
+    });
+    headers.set("location", redirectTo);
+    return new Response(null, { status: 302, headers });
+  }
+
+  // --- Ingest. ----------------------------------------------------------------------------
+
+  async #ingest(request: Request, url: URL, snapshot: ServedSnapshot | null): Promise<Response> {
+    const ingest = this.#deps.components.ingest;
+    const corpus = url.pathname.slice(PATHS.ingest.length);
+    if (ingest === null || snapshot === null || corpus === "" || corpus.includes("/")) {
+      return json({ error: "not_found" }, 404);
+    }
+    const challenge = { "www-authenticate": 'Bearer realm="kiwi"' };
+    const bearer = /^Bearer[\t ]+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
+    const resolved = bearer === undefined ? null : await this.#kiwiToken(bearer);
+    if (resolved === null) {
+      return json({ error: "invalid_token" }, 401, challenge);
+    }
+    const props = resolved.props as TokenProps;
+    let caller: Caller;
+    try {
+      caller = await resolveCaller(
+        props,
+        { scopes: props.scopes, clientId: null },
+        snapshot.governance.directory,
+        this.runtime.coordinator,
+      );
+    } catch (error) {
+      if (error instanceof CallerRefused) {
+        return json({ error: "invalid_token", reason: error.reason }, 401, challenge);
+      }
+      throw error;
+    }
+    if (!ingestCorpora(caller.scopes).includes(corpus)) {
+      return json({ error: "insufficient_scope", scope: SCOPES.ingest(corpus) }, 403, {
+        "www-authenticate": `Bearer error="insufficient_scope", scope="${SCOPES.ingest(corpus)}"`,
+      });
+    }
+    return ingest.handle({
+      corpus,
+      principal: caller.principal.id,
+      credential: caller.credential,
+      request,
+    });
+  }
+
+  // --- Kiwi Connect. ----------------------------------------------------------------------
+
+  /** `/connect/signal`: a verified forge signal starts the jobs the build component names. */
+  async #signal(request: Request): Promise<Response> {
+    const forge = await this.runtime.forge();
+    if (forge === null) {
+      return json({ error: "not_found" }, 404);
+    }
+    let signal;
+    try {
+      signal = await forge.verifySignal(request);
+    } catch (error) {
+      if (error instanceof ConnectError) {
+        const status = error.code === "replay" ? 409 : error.code === "invalid_request" ? 400 : 401;
+        return json({ error: error.code }, status);
+      }
+      throw error;
+    }
+    const router = this.#deps.components.signals;
+    if (signal === null || router === null) {
+      return json({ accepted: false }, 202);
+    }
+    const jobs = router.route(signal);
+    const started = await Promise.all(
+      jobs.map((job) => this.#deps.jobs.start(job.kind, job.id, job.input)),
+    );
+    return json(
+      { accepted: true, jobs: started.map((status) => ({ id: status.id, state: status.state })) },
+      202,
+    );
+  }
+
+  /** `/connect/verify`: proves to Kiwi Connect that this origin holds the registered key. */
+  async #verify(request: Request): Promise<Response> {
+    const forge = this.runtime.config.forge;
+    if (forge.kind !== "connect") {
+      return json({ error: "not_found" }, 404);
+    }
+    const key = JSON.parse(await this.#deps.secrets.require(FORGE_SECRETS.connectKey)) as JWK;
+    return answerVerification(request, {
+      connectUrl: forge.connectUrl,
+      deploymentUrl: this.runtime.config.origin,
+      privateJwk: key,
+      installationIds: [forge.installationId],
+      clock: this.#deps.clock,
+    });
+  }
+
+  // --- Scheduled work and consumers. ----------------------------------------------------------
+
+  /** The server's periodic tasks: moving audit batches out of the shard, OAuth cleanup. */
+  tasks(): ScheduledTask[] {
+    return [
+      {
+        name: "kiwi.audit.flush",
+        periodMinutes: 1,
+        run: async () => {
+          const snapshot = await this.runtime.snapshots.current(this.runtime.config.corpus);
+          await this.runtime.audit.flush(
+            this.runtime.config.corpus,
+            snapshot?.settings.telemetry.archive ?? true,
+          );
+        },
+      },
+      {
+        name: "kiwi.oauth.purge",
+        periodMinutes: 60,
+        run: async () => {
+          const provider = new OAuthProvider<ProviderEnv>(this.#providerOptions(null));
+          await provider.purgeExpiredData({ OAUTH_KV: this.#deps.oauthKV }, { batchSize: 100 });
+        },
+      },
+    ];
+  }
+
+  /** The event bus consumers of the current governance: one per telemetry webhook. */
+  async consumers(): Promise<EventConsumer[]> {
+    const snapshot = await this.runtime.snapshots.current(this.runtime.config.corpus);
+    return (snapshot?.settings.telemetry.webhooks ?? []).map(
+      (hook) =>
+        new WebhookConsumer(hook, {
+          origin: this.runtime.config.origin,
+          corpus: this.runtime.config.corpus,
+          coordinator: this.#deps.coordinator,
+          secrets: this.#deps.secrets,
+          clock: this.#deps.clock,
+          fetch: this.#deps.fetch,
+        }),
+    );
+  }
+}
+
+/** Routes the MCP SDK's diagnostics to the telemetry's logs. */
+function sdkLogger(telemetry: Telemetry): {
+  debug: (...args: unknown[]) => void;
+  warn: (...args: unknown[]) => void;
+} {
+  return {
+    debug: (...args) => telemetry.log("debug", args.map(String).join(" ")),
+    warn: (...args) => telemetry.log("warn", args.map(String).join(" ")),
+  };
+}

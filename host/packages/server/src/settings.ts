@@ -1,0 +1,187 @@
+import { parse as parseToml } from "smol-toml";
+import { z } from "zod";
+
+/**
+ * The server's tables of `.kiwi/kiwi.toml`. They are reviewed like any governance change and
+ * applied with the snapshot that carries them, without a redeploy. Secrets are named, never
+ * written: each `*secret*` key names a platform secret (`npx kiwi secret set`).
+ *
+ * ```toml
+ * [signin]
+ * provider = "github"            # or "oidc"
+ *
+ * [signin.oidc]
+ * issuer = "https://accounts.google.com"
+ * client_id = "1234.apps.googleusercontent.com"
+ * client_secret = "OIDC_CLIENT_SECRET"
+ *
+ * [telemetry]
+ * record_requests = false        # audit records carry the queries only when true
+ * archive = true                 # NDJSON archive of audit and events in the blob store
+ *
+ * [telemetry.otlp]
+ * endpoint = "https://otlp.example.com"
+ * headers_secret = "OTLP_HEADERS" # "name=value,name=value"
+ *
+ * [telemetry.webhooks.siem]
+ * url = "https://siem.example.com/kiwi"
+ * secret = "SIEM_WEBHOOK_SECRET" # a Standard Webhooks secret (`whsec_…`)
+ * events = ["kiwi.audit", "kiwi.build.*"]
+ * batch = 50
+ * ```
+ *
+ * `[retrieval]` and `[records]` belong to the query and record components, which validate
+ * them; any other table is an error.
+ */
+
+const secretName = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/, "a secret's name: A-Z, 0-9, _");
+const httpsUrl = z.url({ protocol: /^https$/ }).max(2_048);
+const destinationName = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
+const eventPattern = z.string().regex(/^kiwi(\.[a-z_]+)*(\.\*)?$/, "an event type or `prefix.*`");
+
+const oidcSchema = z
+  .object({
+    issuer: httpsUrl,
+    client_id: z.string().min(1).max(512),
+    client_secret: secretName.optional(),
+    scopes: z.array(z.string().min(1).max(64)).max(16).optional(),
+  })
+  .strict();
+
+const signinSchema = z
+  .object({
+    provider: z.enum(["github", "oidc"]).optional(),
+    oidc: oidcSchema.optional(),
+  })
+  .strict()
+  .refine((signin) => signin.provider !== "oidc" || signin.oidc !== undefined, {
+    message: 'provider = "oidc" needs [signin.oidc]',
+  });
+
+const webhookSchema = z
+  .object({
+    url: httpsUrl,
+    secret: secretName,
+    events: z.array(eventPattern).min(1).max(32).optional(),
+    batch: z.number().int().min(1).max(100).optional(),
+  })
+  .strict();
+
+const telemetrySchema = z
+  .object({
+    record_requests: z.boolean().optional(),
+    archive: z.boolean().optional(),
+    otlp: z
+      .object({ endpoint: httpsUrl, headers_secret: secretName.optional() })
+      .strict()
+      .optional(),
+    webhooks: z.record(destinationName, webhookSchema).optional(),
+  })
+  .strict();
+
+const tomlSchema = z
+  .object({
+    corpus: z.unknown().optional(),
+    atoms: z.unknown().optional(),
+    retrieval: z.unknown().optional(),
+    records: z.unknown().optional(),
+    signin: signinSchema.optional(),
+    telemetry: telemetrySchema.optional(),
+  })
+  .strict();
+
+export interface OidcSettings {
+  readonly issuer: string;
+  readonly clientId: string;
+  readonly clientSecret: string | null;
+  readonly scopes: readonly string[];
+}
+
+export interface WebhookDestination {
+  readonly name: string;
+  readonly url: string;
+  readonly secret: string;
+  readonly events: readonly string[];
+  readonly batch: number;
+}
+
+export interface OtlpDestination {
+  readonly endpoint: string;
+  readonly headersSecret: string | null;
+}
+
+export interface ServerSettings {
+  readonly signin: { readonly provider: "github" | "oidc"; readonly oidc: OidcSettings | null };
+  readonly telemetry: {
+    readonly recordRequests: boolean;
+    readonly archive: boolean;
+    readonly otlp: OtlpDestination | null;
+    readonly webhooks: readonly WebhookDestination[];
+  };
+  /** `[records]` as written; the record component validates it. */
+  readonly records: unknown;
+}
+
+export class SettingsError extends Error {
+  override readonly name = "SettingsError";
+}
+
+/** Reads the server's tables of `kiwi.toml`; throws a {@link SettingsError}. */
+export function readSettings(kiwiToml: string): ServerSettings {
+  let raw: unknown;
+  try {
+    raw = parseToml(kiwiToml);
+  } catch (error) {
+    throw new SettingsError(`kiwi.toml: ${error instanceof Error ? error.message : "not TOML"}`);
+  }
+  const parsed = tomlSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new SettingsError(`kiwi.toml: ${z.prettifyError(parsed.error)}`);
+  }
+  const { signin, telemetry, records } = parsed.data;
+  const oidc = signin?.oidc;
+  return {
+    signin: {
+      provider: signin?.provider ?? "github",
+      oidc:
+        oidc === undefined
+          ? null
+          : {
+              issuer: oidc.issuer.replace(/\/$/, ""),
+              clientId: oidc.client_id,
+              clientSecret: oidc.client_secret ?? null,
+              scopes: oidc.scopes ?? ["openid", "email"],
+            },
+    },
+    telemetry: {
+      recordRequests: telemetry?.record_requests ?? false,
+      archive: telemetry?.archive ?? true,
+      otlp:
+        telemetry?.otlp === undefined
+          ? null
+          : {
+              endpoint: telemetry.otlp.endpoint.replace(/\/$/, ""),
+              headersSecret: telemetry.otlp.headers_secret ?? null,
+            },
+      webhooks: Object.entries(telemetry?.webhooks ?? {})
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([name, hook]) => ({
+          name,
+          url: hook.url,
+          secret: hook.secret,
+          events: hook.events ?? ["kiwi.*"],
+          batch: hook.batch ?? 50,
+        })),
+    },
+    records: records ?? null,
+  };
+}
+
+/** Whether an event type matches a destination's patterns (`kiwi.build.*`, `kiwi.audit`). */
+export function eventMatches(patterns: readonly string[], type: string): boolean {
+  return patterns.some((pattern) =>
+    pattern.endsWith(".*")
+      ? type === pattern.slice(0, -2) || type.startsWith(pattern.slice(0, -1))
+      : type === pattern,
+  );
+}

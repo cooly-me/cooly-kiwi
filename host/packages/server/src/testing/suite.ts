@@ -1,0 +1,726 @@
+import { generateDeploymentKey, pkceChallenge, randomToken } from "@kiwi/connect-client";
+import { fromUtf8, type BlobStore, type CorpusClient } from "@kiwi/ports";
+import { describe, expect, it } from "vitest";
+import { signWebhook } from "../telemetry/webhooks.js";
+import { fakeCommit, type FakeConnect } from "./fakes.js";
+
+/**
+ * The server's behaviour on an adapter: OAuth end to end with a fake Kiwi Connect, CIMD
+ * narrowing, Kiwi tokens (scopes, expiry, revocation), audience binding, the MCP tools and
+ * their auth errors, audit, telemetry webhooks (signing, retries, dead letters, replay, the
+ * kill switch) and the Connect endpoints. Each adapter runs it with its own harness.
+ */
+export interface ServerHarness {
+  readonly origin: string;
+  readonly corpus: string;
+  readonly connect: FakeConnect;
+  readonly blobs: BlobStore;
+  readonly coordinator: CorpusClient;
+  /** A request to the deployment. */
+  fetch(request: Request): Promise<Response>;
+  /** The same deployment's storage served under another origin (another deployment's audience). */
+  peer(origin: string): (request: Request) => Promise<Response>;
+  /** Builds and publishes a snapshot of `files` at `commit`. */
+  publish(commit: string, files: Readonly<Record<string, string>>): Promise<void>;
+  /** Serves a Client ID Metadata Document at `url` to the OAuth library. */
+  serveCimd(url: string, document: Readonly<Record<string, unknown>>): Promise<void>;
+  /** Webhook posts the deployment sent; `status` is what the destination answers. */
+  readonly webhooks: { readonly posts: WebhookPost[]; status: number };
+  /** Moves audit batches out and delivers every telemetry event, retries included. */
+  deliver(): Promise<void>;
+  /** Moves the deployment's clock forward, where the adapter can (`null`: it cannot). */
+  readonly advance: ((ms: number) => Promise<void>) | null;
+}
+
+export interface WebhookPost {
+  readonly url: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: string;
+}
+
+/** The secrets a harness sets: the deployment key and a webhook destination's secret. */
+export async function harnessSecrets(): Promise<Record<string, string>> {
+  const key = await generateDeploymentKey();
+  return {
+    KIWI_CONNECT_KEY: JSON.stringify(key.privateJwk),
+    SIEM_SECRET: `whsec_${btoa("kiwi-test-webhook-secret-32bytes")}`,
+  };
+}
+
+const CIMD = "https://client.example/kiwi.json";
+const CIMD_PUBLIC = "https://narrow.example/kiwi.json";
+const CIMD_UNLISTED = "https://unlisted.example/kiwi.json";
+const REDIRECT = "https://client.example/callback";
+
+export const SUITE_PRINCIPALS = `
+principals:
+  - id: alice
+    name: Alice
+    groups: [finance]
+    sso: true
+    github: 1001
+  - id: bob
+    groups: []
+    sso: true
+    emails: [bob@acme.test]
+  - id: carol
+    groups: [finance]
+    github: 1003
+  - id: release-bot
+    kind: agent
+    owner: alice
+    groups: [finance]
+clients:
+  - id: ${CIMD}
+  - id: ${CIMD_PUBLIC}
+    labels: [public]
+default_client:
+  labels: [public, internal]
+dynamic:
+  labels: []
+admins: [alice]
+`;
+
+export const SUITE_TOML = `
+[corpus]
+namespace = "acme"
+
+[telemetry.webhooks.siem]
+url = "https://siem.example/hook"
+secret = "SIEM_SECRET"
+events = ["kiwi.audit", "kiwi.token.*"]
+batch = 10
+`;
+
+export const SUITE_FILES = Object.freeze({
+  ".kiwi/kiwi.toml": SUITE_TOML,
+  ".kiwi/principals.yaml": SUITE_PRINCIPALS,
+  KIWIOWNERS: "* label=internal\nfinance/ label=finance\nvision.md label=public\n",
+  "vision.md": "# Vision\nThe budget serves people.\n",
+  "finance/budget.md": "# Budget 2027\nThe budget is confidential.\n",
+  "runbooks/deploy.md": "# Deploy\nHow the budget service deploys.\n",
+});
+
+interface Tokens {
+  readonly access_token: string;
+  readonly refresh_token?: string;
+  readonly scope?: string;
+}
+
+function cookiesOf(response: Response): string {
+  return response.headers
+    .getSetCookie()
+    .map((cookie) => cookie.split(";")[0] ?? "")
+    .join("; ");
+}
+
+async function cimdDocument(harness: ServerHarness, url: string): Promise<void> {
+  await harness.serveCimd(url, {
+    client_id: url,
+    client_name: "Test client",
+    redirect_uris: [REDIRECT],
+    token_endpoint_auth_method: "none",
+    grant_types: ["authorization_code", "refresh_token"],
+    response_types: ["code"],
+  });
+}
+
+/** Runs the OAuth flow for the fake Connect's current user; resolves the client's redirect. */
+async function authorize(
+  harness: ServerHarness,
+  clientId: string,
+  scope: string,
+): Promise<{ redirect: URL; verifier: string }> {
+  const verifier = randomToken(32);
+  const url = new URL(`${harness.origin}/authorize`);
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("client_id", clientId);
+  url.searchParams.set("redirect_uri", REDIRECT);
+  url.searchParams.set("scope", scope);
+  url.searchParams.set("state", "client-state");
+  url.searchParams.set("code_challenge", await pkceChallenge(verifier));
+  url.searchParams.set("code_challenge_method", "S256");
+  url.searchParams.set("resource", `${harness.origin}/mcp`);
+  const start = await harness.fetch(new Request(url, { redirect: "manual" }));
+  expect(start.status).toBe(302);
+  const login = new URL(start.headers.get("location") ?? "");
+  expect(login.origin).toBe(harness.connect.origin);
+  const back = await harness.connect.handle(new Request(login));
+  const callback = new URL(back?.headers.get("location") ?? "");
+  expect(callback.origin + callback.pathname).toBe(`${harness.origin}/oauth/callback`);
+  const done = await harness.fetch(
+    new Request(callback, { headers: { cookie: cookiesOf(start) }, redirect: "manual" }),
+  );
+  expect(done.status).toBe(302);
+  return { redirect: new URL(done.headers.get("location") ?? ""), verifier };
+}
+
+async function signIn(
+  harness: ServerHarness,
+  clientId: string,
+  scope = "kiwi:read",
+): Promise<Tokens> {
+  const { redirect, verifier } = await authorize(harness, clientId, scope);
+  const code = redirect.searchParams.get("code");
+  expect(redirect.searchParams.get("error")).toBeNull();
+  expect(redirect.searchParams.get("state")).toBe("client-state");
+  const response = await harness.fetch(
+    new Request(`${harness.origin}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: code ?? "",
+        redirect_uri: REDIRECT,
+        client_id: clientId,
+        code_verifier: verifier,
+        resource: `${harness.origin}/mcp`,
+      }),
+    }),
+  );
+  expect(response.status).toBe(200);
+  return (await response.json()) as Tokens;
+}
+
+async function refresh(harness: ServerHarness, clientId: string, token: string): Promise<Response> {
+  return harness.fetch(
+    new Request(`${harness.origin}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: token,
+        client_id: clientId,
+      }),
+    }),
+  );
+}
+
+interface RpcAnswer {
+  readonly status: number;
+  readonly result?: { readonly [key: string]: unknown };
+  readonly error?: { readonly message: string };
+}
+
+/** One JSON-RPC call to `/mcp` (the stateless 2025 protocol). */
+async function rpc(
+  fetch: (request: Request) => Promise<Response>,
+  origin: string,
+  token: string | null,
+  method: string,
+  params: Record<string, unknown> = {},
+): Promise<RpcAnswer> {
+  const response = await fetch(
+    new Request(`${origin}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": "2025-06-18",
+        ...(token === null ? {} : { authorization: `Bearer ${token}` }),
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    }),
+  );
+  const text = await response.text();
+  if (response.status !== 200) {
+    return { status: response.status };
+  }
+  const payload = text.includes("data:")
+    ? (text
+        .split("\n")
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trim())
+        .at(-1) ?? "{}")
+    : text;
+  const parsed = JSON.parse(payload) as {
+    result?: RpcAnswer["result"];
+    error?: RpcAnswer["error"];
+  };
+  return {
+    status: 200,
+    ...(parsed.result ? { result: parsed.result } : {}),
+    ...(parsed.error ? { error: parsed.error } : {}),
+  };
+}
+
+async function tool(
+  harness: ServerHarness,
+  token: string,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<{ isError: boolean; json: Record<string, unknown> | null; text: string }> {
+  const answer = await rpc((r) => harness.fetch(r), harness.origin, token, "tools/call", {
+    name,
+    arguments: args,
+  });
+  expect(answer.status).toBe(200);
+  const result = answer.result as { content?: { text?: string }[]; isError?: boolean } | undefined;
+  const text = result?.content?.[0]?.text ?? answer.error?.message ?? "";
+  let json: Record<string, unknown> | null = null;
+  try {
+    json = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    json = null;
+  }
+  return { isError: result?.isError === true || answer.error !== undefined, json, text };
+}
+
+function ids(json: Record<string, unknown> | null): string[] {
+  const results = (json?.results ?? json?.atoms ?? []) as { id: string }[];
+  return results.map((result) => result.id).sort();
+}
+
+export function describeKiwiServer(name: string, make: () => Promise<ServerHarness>): void {
+  describe(`Kiwi server: ${name}`, () => {
+    const ready = async (): Promise<ServerHarness> => {
+      const harness = await make();
+      await harness.publish(fakeCommit("c1"), SUITE_FILES);
+      for (const url of [CIMD, CIMD_PUBLIC, CIMD_UNLISTED]) {
+        await cimdDocument(harness, url);
+      }
+      return harness;
+    };
+
+    describe("discovery and challenges", () => {
+      it("publishes RFC 9728 metadata and the corpus's real labels as scopes", async () => {
+        const harness = await ready();
+        const resource = await harness.fetch(
+          new Request(`${harness.origin}/.well-known/oauth-protected-resource/mcp`),
+        );
+        expect(resource.status).toBe(200);
+        expect(await resource.json()).toMatchObject({
+          resource: `${harness.origin}/mcp`,
+          authorization_servers: [harness.origin],
+          scopes_supported: ["kiwi:read"],
+        });
+        const server = (await (
+          await harness.fetch(
+            new Request(`${harness.origin}/.well-known/oauth-authorization-server`),
+          )
+        ).json()) as Record<string, unknown>;
+        expect(server.scopes_supported).toEqual([
+          "kiwi:read",
+          "kiwi:propose",
+          "kiwi:admin",
+          "kiwi:label:finance",
+          "kiwi:label:internal",
+          "kiwi:label:public",
+        ]);
+        expect(server.code_challenge_methods_supported).toEqual(["S256"]);
+      });
+
+      it("challenges a request without a token, and refuses a malformed one", async () => {
+        const harness = await ready();
+        const anonymous = await harness.fetch(
+          new Request(`${harness.origin}/mcp`, { method: "POST" }),
+        );
+        expect(anonymous.status).toBe(401);
+        expect(anonymous.headers.get("www-authenticate")).toContain(
+          `${harness.origin}/.well-known/oauth-protected-resource/mcp`,
+        );
+        expect(
+          (await rpc((r) => harness.fetch(r), harness.origin, "kiwi_nope", "tools/list")).status,
+        ).toBe(401);
+        const foreign = `kiwi_${"0".repeat(24)}_${"A".repeat(43)}`;
+        expect(
+          (await rpc((r) => harness.fetch(r), harness.origin, foreign, "tools/list")).status,
+        ).toBe(401);
+      });
+    });
+
+    describe("OAuth sign-in through Connect", () => {
+      it("signs a person in with PKCE and serves the tools of their view", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const tokens = await signIn(harness, CIMD);
+        expect(tokens.scope).toBe("kiwi:read");
+        const listed = await rpc(
+          (r) => harness.fetch(r),
+          harness.origin,
+          tokens.access_token,
+          "tools/list",
+        );
+        const names = ((listed.result?.tools ?? []) as { name: string }[]).map((t) => t.name);
+        expect(names).toEqual([
+          "kiwi_map",
+          "kiwi_search",
+          "kiwi_read",
+          "kiwi_trace",
+          "kiwi_propose",
+          "kiwi_feedback",
+          "kiwi_token",
+        ]);
+        const search = await tool(harness, tokens.access_token, "kiwi_search", {
+          queries: ["budget"],
+        });
+        expect(ids(search.json)).toEqual(["finance/budget", "runbooks/deploy", "vision"]);
+        const invalid = await tool(harness, tokens.access_token, "kiwi_search", {});
+        expect(invalid.isError).toBe(true);
+      });
+
+      it("matches a person by verified e-mail and refuses anyone who may not sign in", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 2002, login: "bob", email: "bob@acme.test" };
+        expect((await signIn(harness, CIMD)).access_token).toMatch(/:/);
+        harness.connect.user = { githubId: 1003, login: "carol", email: "carol@acme.test" };
+        const refused = await authorize(harness, CIMD, "kiwi:read");
+        expect(refused.redirect.searchParams.get("error")).toBe("access_denied");
+        harness.connect.user = { githubId: 9999, login: "mallory", email: "mallory@evil.test" };
+        const unknown = await authorize(harness, CIMD, "kiwi:read");
+        expect(unknown.redirect.searchParams.get("error")).toBe("access_denied");
+      });
+
+      it("narrows by a CIMD client's grant: listed, unlisted and dynamically registered", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const narrow = await signIn(harness, CIMD_PUBLIC);
+        expect(
+          ids(
+            (await tool(harness, narrow.access_token, "kiwi_search", { queries: ["budget"] })).json,
+          ),
+        ).toEqual(["vision"]);
+        const unlisted = await signIn(harness, CIMD_UNLISTED);
+        expect(
+          ids(
+            (await tool(harness, unlisted.access_token, "kiwi_search", { queries: ["budget"] }))
+              .json,
+          ),
+        ).toEqual(["runbooks/deploy", "vision"]);
+        const registered = await harness.fetch(
+          new Request(`${harness.origin}/oauth/register`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              client_name: "Some app",
+              redirect_uris: [REDIRECT],
+              token_endpoint_auth_method: "none",
+            }),
+          }),
+        );
+        expect(registered.status).toBe(201);
+        const dynamic = (await registered.json()) as { client_id: string };
+        const tokens = await signIn(harness, dynamic.client_id);
+        expect(
+          ids(
+            (await tool(harness, tokens.access_token, "kiwi_search", { queries: ["budget"] })).json,
+          ),
+        ).toEqual([]);
+      });
+
+      it("resolves the principal on every request and re-checks it on refresh", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 2002, login: "bob", email: "bob@acme.test" };
+        const tokens = await signIn(harness, CIMD);
+        expect(
+          (await rpc((r) => harness.fetch(r), harness.origin, tokens.access_token, "tools/list"))
+            .status,
+        ).toBe(200);
+        const refreshed = await refresh(harness, CIMD, tokens.refresh_token ?? "");
+        expect(refreshed.status).toBe(200);
+        const next = (await refreshed.json()) as Tokens;
+        await harness.publish(fakeCommit("c2"), {
+          ...SUITE_FILES,
+          ".kiwi/principals.yaml": SUITE_PRINCIPALS.replace(
+            "emails: [bob@acme.test]",
+            "emails: []",
+          ),
+        });
+        expect(
+          (await rpc((r) => harness.fetch(r), harness.origin, next.access_token, "tools/list"))
+            .status,
+        ).toBe(403);
+        expect((await refresh(harness, CIMD, next.refresh_token ?? "")).status).toBe(400);
+      });
+
+      it("binds tokens to this deployment's resource", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const tokens = await signIn(harness, CIMD);
+        const other = harness.peer("https://other.example");
+        expect(
+          (await rpc(other, "https://other.example", tokens.access_token, "tools/list")).status,
+        ).toBe(401);
+        expect(
+          (await rpc((r) => harness.fetch(r), harness.origin, tokens.access_token, "tools/list"))
+            .status,
+        ).toBe(200);
+      });
+
+      it("denies a principal at once through the deny-list", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const tokens = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
+        expect(tokens.scope?.split(" ").sort()).toEqual(["kiwi:admin", "kiwi:read"]);
+        harness.connect.user = { githubId: 2002, login: "bob", email: "bob@acme.test" };
+        const bob = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
+        expect(bob.scope).toBe("kiwi:read");
+        const denied = await tool(harness, tokens.access_token, "kiwi_admin", {
+          action: "deny",
+          subject: "principal:bob",
+          minutes: 60,
+        });
+        expect(denied.isError).toBe(false);
+        expect(
+          (await rpc((r) => harness.fetch(r), harness.origin, bob.access_token, "tools/list"))
+            .status,
+        ).toBe(403);
+      });
+    });
+
+    describe("Kiwi tokens", () => {
+      it("issues a personal token within the person's scopes, used on /mcp, revoked at once", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const session = await signIn(harness, CIMD);
+        const broad = await tool(harness, session.access_token, "kiwi_token", {
+          action: "issue",
+          scopes: ["kiwi:admin"],
+          expires_in_days: 30,
+        });
+        expect(broad.isError).toBe(true);
+        const issued = await tool(harness, session.access_token, "kiwi_token", {
+          action: "issue",
+          scopes: ["kiwi:label:public", "kiwi:label:internal"],
+          expires_in_days: 30,
+        });
+        const token = String(issued.json?.token);
+        expect(token).toMatch(/^kiwi_[0-9a-f]{24}_[A-Za-z0-9_-]{43}$/);
+        expect(
+          ids((await tool(harness, token, "kiwi_search", { queries: ["budget"] })).json),
+        ).toEqual(["runbooks/deploy", "vision"]);
+        const listed = await tool(harness, session.access_token, "kiwi_token", { action: "list" });
+        expect((listed.json?.tokens as unknown[]).length).toBe(1);
+        const revoked = await tool(harness, session.access_token, "kiwi_token", {
+          action: "revoke",
+          id: issued.json?.id,
+        });
+        expect(revoked.isError).toBe(false);
+        expect(
+          (await rpc((r) => harness.fetch(r), harness.origin, token, "tools/list")).status,
+        ).toBe(401);
+      });
+
+      it("lets an admin issue an agent token; others never see kiwi_admin", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const admin = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
+        const issued = await tool(harness, admin.access_token, "kiwi_admin", {
+          action: "issue_token",
+          agent: "release-bot",
+          scopes: ["kiwi:read"],
+          expires_in_days: 7,
+        });
+        const token = String(issued.json?.token);
+        const listed = await rpc((r) => harness.fetch(r), harness.origin, token, "tools/list");
+        expect(
+          ((listed.result?.tools ?? []) as { name: string }[]).map((t) => t.name),
+        ).not.toContain("kiwi_admin");
+        expect(
+          ids((await tool(harness, token, "kiwi_search", { queries: ["budget"] })).json),
+        ).toEqual(["runbooks/deploy", "vision"]);
+        const self = await tool(harness, token, "kiwi_token", {
+          action: "issue",
+          scopes: ["kiwi:read"],
+          expires_in_days: 1,
+        });
+        expect(self.isError).toBe(true);
+        const notAdmin = await tool(harness, token, "kiwi_admin", { action: "status" });
+        expect(notAdmin.isError).toBe(true);
+        const status = await tool(harness, admin.access_token, "kiwi_admin", { action: "status" });
+        expect(status.json).toMatchObject({
+          origin: harness.origin,
+          corpus: { name: harness.corpus, snapshot: { commit: fakeCommit("c1") } },
+          signin: "github",
+          telemetry: { webhooks: [{ name: "siem", paused: false }] },
+        });
+      });
+
+      it("stops accepting a token once it expires", async () => {
+        const harness = await ready();
+        if (harness.advance === null) {
+          return;
+        }
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const session = await signIn(harness, CIMD);
+        const issued = await tool(harness, session.access_token, "kiwi_token", {
+          action: "issue",
+          scopes: ["kiwi:read"],
+          expires_in_days: 1,
+        });
+        const token = String(issued.json?.token);
+        expect(
+          (await rpc((r) => harness.fetch(r), harness.origin, token, "tools/list")).status,
+        ).toBe(200);
+        await harness.advance(86_400_000 + 1_000);
+        expect(
+          (await rpc((r) => harness.fetch(r), harness.origin, token, "tools/list")).status,
+        ).toBe(401);
+      });
+    });
+
+    describe("audit and telemetry", () => {
+      it("audits every call, archives it, and posts signed CloudEvents in batches", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const session = await signIn(harness, CIMD);
+        await tool(harness, session.access_token, "kiwi_search", { queries: ["budget"] });
+        await tool(harness, session.access_token, "kiwi_read", { ids: ["vision"] });
+        await harness.deliver();
+        const events = harness.webhooks.posts.flatMap(
+          (post) =>
+            JSON.parse(post.body) as { type: string; data: Record<string, unknown>; id: string }[],
+        );
+        const calls = events
+          .filter((event) => event.type === "kiwi.audit")
+          .map((event) => event.data);
+        expect(calls.map((call) => call.tool)).toEqual(["kiwi_search", "kiwi_read"]);
+        expect(calls[0]).toMatchObject({
+          principal: "alice",
+          client: CIMD,
+          credential: `oauth:${CIMD}`,
+          status: "ok",
+          snapshot: fakeCommit("c1"),
+          ids: ["finance/budget", "runbooks/deploy", "vision"],
+        });
+        expect(calls[0]?.queries).toBeUndefined();
+        const post = harness.webhooks.posts[0];
+        if (post === undefined) {
+          throw new Error("no webhook post");
+        }
+        expect(post.headers["content-type"]).toBe("application/cloudevents-batch+json");
+        const secret = `whsec_${btoa("kiwi-test-webhook-secret-32bytes")}`;
+        expect(post.headers["webhook-signature"]).toBe(
+          await signWebhook(
+            secret,
+            post.headers["webhook-id"] ?? "",
+            Number(post.headers["webhook-timestamp"]),
+            post.body,
+          ),
+        );
+        const archived = await harness.blobs.list(`telemetry/${harness.corpus}/0/`);
+        expect(archived.keys.length).toBeGreaterThan(0);
+        const first = await harness.blobs.get(archived.keys[0]?.key ?? "");
+        expect(fromUtf8(first ?? new Uint8Array())).toContain('"kind":"call"');
+      });
+
+      it("retries a failing destination with backoff, then dead-letters to the blob store", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const session = await signIn(harness, CIMD);
+        harness.webhooks.status = 503;
+        await tool(harness, session.access_token, "kiwi_map", {});
+        await harness.deliver();
+        expect(harness.webhooks.posts.length).toBeGreaterThan(1);
+        const letters = await harness.blobs.list("dead-letters/webhook.siem/");
+        expect(letters.keys.length).toBeGreaterThan(0);
+      });
+
+      it("pauses and resumes a destination, and replays from a seq", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const admin = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
+        const paused = await tool(harness, admin.access_token, "kiwi_admin", {
+          action: "telemetry",
+          telemetry: "pause",
+          destination: "siem",
+        });
+        expect(paused.isError).toBe(false);
+        await tool(harness, admin.access_token, "kiwi_map", {});
+        await harness.deliver();
+        expect(harness.webhooks.posts).toEqual([]);
+        await tool(harness, admin.access_token, "kiwi_admin", {
+          action: "telemetry",
+          telemetry: "resume",
+          destination: "siem",
+        });
+        const replay = await tool(harness, admin.access_token, "kiwi_admin", {
+          action: "telemetry",
+          telemetry: "replay",
+          destination: "siem",
+          from_seq: 1,
+        });
+        expect(replay.json?.records).toBeGreaterThan(0);
+        await harness.deliver();
+        const tools = harness.webhooks.posts
+          .flatMap((post) => JSON.parse(post.body) as { data: { tool?: string } }[])
+          .map((event) => event.data.tool);
+        expect(tools).toContain("kiwi_map");
+      });
+
+      it("expires a pause after 24 hours", async () => {
+        const harness = await ready();
+        if (harness.advance === null) {
+          return;
+        }
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const admin = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
+        // OAuth access tokens live an hour; a Kiwi token outlives the clock's jump.
+        const issued = await tool(harness, admin.access_token, "kiwi_token", {
+          action: "issue",
+          scopes: ["kiwi:read", "kiwi:admin"],
+          expires_in_days: 30,
+        });
+        const token = String(issued.json?.token);
+        await tool(harness, token, "kiwi_admin", {
+          action: "telemetry",
+          telemetry: "pause",
+          destination: "siem",
+        });
+        await harness.advance(24 * 3_600_000 + 1_000);
+        await tool(harness, token, "kiwi_map", {});
+        await harness.deliver();
+        expect(harness.webhooks.posts.length).toBeGreaterThan(0);
+      });
+    });
+
+    describe("Kiwi Connect endpoints", () => {
+      it("starts a build for a verified signal, once", async () => {
+        const harness = await ready();
+        const signal = {
+          delivery: randomToken(16),
+          kind: "push" as const,
+          action: null,
+          repository: { id: 1, name: "acme/kb" },
+          ref: "refs/heads/main",
+          sha: fakeCommit("c3"),
+          before: fakeCommit("c1"),
+          forced: false,
+          pullRequest: null,
+          baseRef: null,
+          merged: null,
+          repositoriesAdded: [],
+          repositoriesRemoved: [],
+        };
+        const request = await harness.connect.signal(signal);
+        const first = await harness.fetch(request.clone());
+        expect(first.status).toBe(202);
+        expect(await first.json()).toMatchObject({
+          accepted: true,
+          jobs: [{ id: `${harness.corpus}/${fakeCommit("c3")}` }],
+        });
+        expect((await harness.fetch(request)).status).toBe(409);
+        const forged = await harness.fetch(
+          new Request(`${harness.origin}/connect/signal`, { method: "POST", body: "not.a.jwt" }),
+        );
+        expect(forged.status).toBe(401);
+      });
+
+      it("answers Connect's proof-of-control challenge for its installation only", async () => {
+        const harness = await ready();
+        const challenge = (installation: number) =>
+          harness.fetch(
+            new Request(`${harness.origin}/connect/verify`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ nonce: randomToken(32), installation_id: installation }),
+            }),
+          );
+        const answer = await challenge(harness.connect.installationId);
+        expect(answer.status).toBe(200);
+        expect((await answer.text()).split(".")).toHaveLength(3);
+        expect((await challenge(harness.connect.installationId + 1)).status).toBe(403);
+      });
+    });
+  });
+}

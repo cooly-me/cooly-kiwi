@@ -1,0 +1,173 @@
+import type { ForgeCredentials } from "@kiwi/connect-client";
+import type { KiwiEngine } from "@kiwi/engine";
+import {
+  randomId,
+  type BlobStore,
+  type Clock,
+  type CorpusCoordinator,
+  type EventBus,
+  type JobRunner,
+  type OAuthKV,
+  type Random,
+  type Secrets,
+  type ShardHost,
+  type Telemetry,
+} from "@kiwi/ports";
+import type { DeploymentConfig } from "./config.js";
+import {
+  CoordinatorReplayGuard,
+  ForgeSignIn,
+  OidcSignIn,
+  forgeCredentials,
+  type SignInProvider,
+} from "./identity/signin.js";
+import type {
+  IngestService,
+  JobCatalog,
+  ProposalService,
+  QueryOrchestrator,
+  SignalRouter,
+} from "./orchestration.js";
+import type { OtlpDestination, ServerSettings } from "./settings.js";
+import { Snapshots } from "./snapshots.js";
+import { AuditLog } from "./telemetry/audit.js";
+
+/** What the components a deployment composes provide beside the ports. */
+export interface KiwiComponents {
+  readonly engine: KiwiEngine;
+  readonly query: QueryOrchestrator;
+  /** `kiwi_propose`; absent on a deployment that does not propose (no forge). */
+  readonly proposals: ProposalService | null;
+  /** Record ingest; absent when no record corpus is served. */
+  readonly ingest: IngestService | null;
+  /** Which jobs a forge signal starts; absent without builds. */
+  readonly signals: SignalRouter | null;
+  /** The job kinds the job runner registers (builds and the like). */
+  readonly jobs: JobCatalog;
+}
+
+/** Telemetry configured with an OTLP metrics destination from `kiwi.toml`. */
+export interface OtlpTarget {
+  readonly endpoint: string;
+  readonly headers: Readonly<Record<string, string>>;
+}
+
+/** Everything the server runs on: the ports, the deployment's configuration, the components. */
+export interface ServerDeps {
+  readonly config: DeploymentConfig;
+  readonly components: KiwiComponents;
+  readonly clock: Clock;
+  readonly random: Random;
+  readonly secrets: Secrets;
+  readonly blobs: BlobStore;
+  readonly shards: ShardHost;
+  readonly coordinator: CorpusCoordinator;
+  readonly jobs: JobRunner;
+  readonly events: EventBus;
+  readonly oauthKV: OAuthKV;
+  /** The adapter's telemetry, without a destination from `kiwi.toml`. */
+  readonly telemetry: Telemetry;
+  /** The adapter's telemetry with an OTLP metrics destination (`[telemetry.otlp]`). */
+  readonly telemetryWith?: (target: OtlpTarget) => Telemetry;
+  /** Outbound HTTP for webhooks, OIDC and the forge. On Cloudflare, public addresses only. */
+  readonly fetch: typeof globalThis.fetch;
+}
+
+/**
+ * The per-instance helpers every part of the server shares: on Cloudflare one instance
+ * serves one request (or one batch, one tick), on Node the process. Nothing here outlives
+ * its instance, so there is no module state.
+ */
+export class Runtime {
+  readonly deps: ServerDeps;
+  readonly snapshots: Snapshots;
+  readonly audit: AuditLog;
+  #forge: Promise<ForgeCredentials | null> | null = null;
+  readonly #telemetry = new Map<string, Telemetry>();
+
+  constructor(deps: ServerDeps) {
+    this.deps = deps;
+    this.snapshots = new Snapshots(deps.coordinator, deps.blobs, deps.components.engine);
+    this.audit = new AuditLog({
+      shards: deps.shards,
+      coordinator: deps.coordinator,
+      blobs: deps.blobs,
+      events: deps.events,
+      clock: deps.clock,
+    });
+  }
+
+  get config(): DeploymentConfig {
+    return this.deps.config;
+  }
+
+  /** The primary corpus's coordinator: tokens, the deny-list, claims and audit anchors. */
+  get coordinator(): ReturnType<CorpusCoordinator["corpus"]> {
+    return this.deps.coordinator.corpus(this.deps.config.corpus);
+  }
+
+  newId(): string {
+    return randomId(this.deps.random, 16);
+  }
+
+  /** The forge credentials, built once per instance from the configuration and secrets. */
+  forge(): Promise<ForgeCredentials | null> {
+    this.#forge ??= forgeCredentials(
+      this.deps.config,
+      this.deps.secrets,
+      new CoordinatorReplayGuard(this.coordinator),
+      this.deps.fetch,
+      this.deps.clock,
+    );
+    return this.#forge;
+  }
+
+  /** The sign-in provider `[signin]` names, or `null` when it cannot be used. */
+  async signIn(settings: ServerSettings): Promise<SignInProvider | null> {
+    if (settings.signin.provider === "oidc") {
+      const oidc = settings.signin.oidc;
+      if (oidc === null) {
+        return null;
+      }
+      const secret =
+        oidc.clientSecret === null ? null : await this.deps.secrets.get(oidc.clientSecret);
+      return new OidcSignIn(oidc, secret, this.deps.fetch, this.deps.clock);
+    }
+    const forge = await this.forge();
+    return forge === null ? null : new ForgeSignIn(forge);
+  }
+
+  /** The telemetry of a request under `settings`: with its OTLP destination when it has one. */
+  async telemetryFor(settings: ServerSettings | null): Promise<Telemetry> {
+    const otlp = settings?.telemetry.otlp ?? null;
+    if (otlp === null || this.deps.telemetryWith === undefined) {
+      return this.deps.telemetry;
+    }
+    const target = await this.#otlpTarget(otlp);
+    const key = JSON.stringify(target);
+    let telemetry = this.#telemetry.get(key);
+    if (telemetry === undefined) {
+      telemetry = this.deps.telemetryWith(target);
+      this.#telemetry.set(key, telemetry);
+    }
+    return telemetry;
+  }
+
+  async #otlpTarget(otlp: OtlpDestination): Promise<OtlpTarget> {
+    const raw =
+      otlp.headersSecret === null ? null : await this.deps.secrets.get(otlp.headersSecret);
+    const headers: Record<string, string> = {};
+    for (const pair of (raw ?? "").split(",")) {
+      const index = pair.indexOf("=");
+      if (index > 0) {
+        headers[pair.slice(0, index).trim()] = pair.slice(index + 1).trim();
+      }
+    }
+    return { endpoint: otlp.endpoint, headers };
+  }
+
+  /** Flushes every telemetry this instance used. */
+  async flushTelemetry(): Promise<void> {
+    await Promise.all([this.deps.telemetry, ...this.#telemetry.values()].map((t) => t.flush()));
+  }
+}
