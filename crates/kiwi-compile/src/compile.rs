@@ -3,132 +3,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiwi_core::model::{AccessDecl, Meta, Tokens};
+use kiwi_core::codec::Writer;
+use kiwi_core::date;
+use kiwi_core::model::{AccessDecl, EdgeKind, GlossaryDef, Meta, ResolveMode, SymEdge, Tokens};
 use kiwi_core::text;
 use kiwi_policy::PathDefaults;
-use serde::{Deserialize, Serialize};
 
-use crate::config::KiwiConfig;
+use crate::config::CompileConfig;
+use crate::doc::{CompiledAtom, CompiledDoc, SectionSpan};
 use crate::error::{CompileError, Result};
 use crate::parse::{self, RawSection};
-use kiwi_core::date;
 
 const L1_MAX_CHARS: usize = 320;
 
 /// Counts tokens with the `cl100k` vocabulary, as an estimate for budgets.
 pub fn count_tokens(text: &str) -> u32 {
     tiktoken_rs::cl100k_base_singleton().encode_ordinary(text).len() as u32
-}
-
-/// Typed references declared in frontmatter, unresolved.
-#[derive(
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    rkyv::Archive,
-    rkyv::Serialize,
-    rkyv::Deserialize,
-)]
-pub struct Refs {
-    /// `implements`.
-    pub implements: Vec<String>,
-    /// `supersedes`.
-    pub supersedes: Vec<String>,
-    /// `decided_by`.
-    pub decided_by: Vec<String>,
-    /// `depends_on`.
-    pub depends_on: Vec<String>,
-    /// `amends`.
-    pub amends: Vec<String>,
-    /// `amended_by`.
-    pub amended_by: Vec<String>,
-    /// `code` globs.
-    pub code: Vec<String>,
-}
-
-/// Where one section lies in its source and the access chain it carries.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
-)]
-pub struct SectionSpan {
-    /// Byte offset of its heading (or of the body, for a root without a heading).
-    pub start: u32,
-    /// Byte offset where it ends.
-    pub end: u32,
-    /// Access chain.
-    pub chain: Vec<AccessDecl>,
-}
-
-/// One atom of a compiled document.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
-)]
-pub struct CompiledAtom {
-    /// Atom id.
-    pub id: String,
-    /// Anchor (empty for the root).
-    pub anchor: String,
-    /// Parent index within the document.
-    pub parent: Option<usize>,
-    /// Depth (0 for the root).
-    pub depth: u8,
-    /// BLAKE3 of the content and access chain.
-    pub hash: [u8; 32],
-    /// Heading text.
-    pub title: String,
-    /// L0 breadcrumb.
-    pub l0: String,
-    /// L1 abstract.
-    pub l1: String,
-    /// Whether L1 came from frontmatter (an enricher never replaces it).
-    pub l1_authored: bool,
-    /// Token counts.
-    pub tokens: Tokens,
-    /// Access chain.
-    pub chain: Vec<AccessDecl>,
-    /// Ids of sections merged into this atom.
-    pub aliases: Vec<String>,
-    /// Heading line.
-    pub line: u32,
-    /// L2 Markdown.
-    pub body: String,
-    /// Plain text for indexers.
-    pub plain: String,
-    /// Link targets as corpus ids (`path` or `path#anchor`), or `missing:` prefixes for
-    /// relative links that resolve nowhere in the corpus layout.
-    pub links: Vec<String>,
-    /// Words that look like document ids (`adr-005`), resolved at link time.
-    pub id_words: Vec<String>,
-}
-
-/// A compiled document.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
-)]
-pub struct CompiledDoc {
-    /// Path without `.md`.
-    pub path: String,
-    /// BLAKE3 of the file bytes.
-    pub file_hash: [u8; 32],
-    /// Frontmatter id.
-    pub doc_id: Option<String>,
-    /// Title.
-    pub title: String,
-    /// Metadata.
-    pub meta: Meta,
-    /// Frontmatter references.
-    pub refs: Refs,
-    /// Atoms in document order; the first is the root.
-    pub atoms: Vec<CompiledAtom>,
-    /// Glossary entries: term, aliases, atom index.
-    pub glossary: Vec<(String, Vec<String>, usize)>,
-    /// Every section as written, in source order, so the document can be cut to what
-    /// one reader may see without parsing it again.
-    pub sections: Vec<SectionSpan>,
 }
 
 struct Node {
@@ -188,13 +78,29 @@ pub struct SectionInfo {
     pub atom: String,
 }
 
+/// Compiles the bytes of the file at corpus path `file` (with `.md`); they must be
+/// UTF-8.
+pub fn compile(
+    file: &str,
+    bytes: &[u8],
+    defaults: &PathDefaults,
+    config: &CompileConfig,
+) -> Result<CompiledDoc> {
+    let source = std::str::from_utf8(bytes).map_err(|e| CompileError::Document {
+        path: file.to_owned(),
+        line: 1,
+        message: format!("not UTF-8: {e}"),
+    })?;
+    compile_doc(file, source, defaults, config)
+}
+
 /// Compiles `source` (the file at corpus path `file`, with `.md`) with the access and
 /// default owner `KIWIOWNERS` gives it, `defaults`; its frontmatter replaces either.
 pub fn compile_doc(
     file: &str,
     source: &str,
     defaults: &PathDefaults,
-    config: &KiwiConfig,
+    config: &CompileConfig,
 ) -> Result<CompiledDoc> {
     compile_with_outline(file, source, defaults, config).map(|(doc, _)| doc)
 }
@@ -204,7 +110,7 @@ pub fn compile_with_outline(
     file: &str,
     source: &str,
     defaults: &PathDefaults,
-    config: &KiwiConfig,
+    config: &CompileConfig,
 ) -> Result<(CompiledDoc, Vec<SectionInfo>)> {
     let parsed = parse::parse(file, source)?;
     let front = parsed.front;
@@ -473,7 +379,8 @@ pub fn compile_with_outline(
         None => title.clone(),
     };
     let mut atoms: Vec<CompiledAtom> = Vec::with_capacity(expanded.len());
-    let mut glossary = Vec::new();
+    let mut glossary: Vec<GlossaryDef> = Vec::new();
+    let mut atom_links: Vec<(Vec<String>, Vec<String>)> = Vec::with_capacity(expanded.len());
     let dir = match path.rfind('/') {
         Some(i) => &path[..i],
         None => "",
@@ -513,16 +420,20 @@ pub fn compile_with_outline(
                     .collect();
                 paragraphs.remove(0);
             }
-            glossary.push((section.title.clone(), aliases_for_term, i));
+            glossary.push(GlossaryDef {
+                term: section.title.clone(),
+                aliases: aliases_for_term,
+                atom: i as u32,
+            });
         }
-        let (l1, l1_authored) = match (&front.summary, i) {
-            (Some(summary), 0) => (text::truncate_chars(summary.trim(), L1_MAX_CHARS), true),
+        let l1 = match (&front.summary, i) {
+            (Some(summary), 0) => text::truncate_chars(summary.trim(), L1_MAX_CHARS),
             _ => {
                 let source = paragraphs
                     .first()
                     .cloned()
                     .unwrap_or_else(|| section.plain.lines().next().unwrap_or("").to_owned());
-                (text::first_sentence(&source, L1_MAX_CHARS), false)
+                text::first_sentence(&source, L1_MAX_CHARS)
             }
         };
         let body = section.markdown.clone();
@@ -555,24 +466,103 @@ pub fn compile_with_outline(
             .collect();
         links.sort();
         links.dedup();
+        atom_links.push((links, id_words));
         atoms.push(CompiledAtom {
             id: node.id.clone(),
             anchor: node.anchor.clone(),
-            parent: node.parent,
+            parent: node.parent.map(|p| p as u32),
             depth: depth_of(&expanded, i),
             hash: *hasher.finalize().as_bytes(),
             title: title_text,
             l0,
             l1,
-            l1_authored,
             tokens,
             chain: node.chain.clone(),
             aliases: node.aliases.clone(),
             line: section.line as u32,
             body,
             plain: section.plain.clone(),
-            links,
-            id_words,
+        });
+    }
+
+    // Edges are symbolic: a target is kept as the folded key it names, and resolves
+    // against the snapshot's keys when read. A mention of the document itself (one of
+    // its own ids, aliases, its path or its id) is no edge; typed references keep it.
+    let mut own_keys: BTreeSet<String> = BTreeSet::new();
+    own_keys.insert(text::key(&path));
+    if let Some(id) = &front.id {
+        own_keys.insert(text::key(id));
+    }
+    for atom in &atoms {
+        own_keys.insert(text::key(&atom.id));
+        own_keys.extend(atom.aliases.iter().map(|alias| text::key(alias)));
+    }
+    let own_doc_keys: BTreeSet<String> = std::iter::once(text::key(&path))
+        .chain(front.id.iter().map(|id| text::key(id)))
+        .collect();
+    let mut edges: BTreeSet<SymEdge> = BTreeSet::new();
+    for (i, (links, id_words)) in atom_links.into_iter().enumerate() {
+        let from = i as u32;
+        for link in links {
+            if let Some(missing) = link.strip_prefix("missing:") {
+                edges.insert(SymEdge {
+                    from,
+                    kind: EdgeKind::Mentions,
+                    mode: ResolveMode::External,
+                    key: String::new(),
+                    target: missing.to_owned(),
+                });
+                continue;
+            }
+            let key = text::key(&link);
+            if !own_keys.contains(&key) {
+                edges.insert(SymEdge {
+                    from,
+                    kind: EdgeKind::Mentions,
+                    mode: ResolveMode::Link,
+                    key,
+                    target: link,
+                });
+            }
+        }
+        for word in id_words {
+            if !own_doc_keys.contains(&word) {
+                edges.insert(SymEdge {
+                    from,
+                    kind: EdgeKind::Mentions,
+                    mode: ResolveMode::Mention,
+                    key: word.clone(),
+                    target: word,
+                });
+            }
+        }
+    }
+    let typed = [
+        (EdgeKind::Implements, &front.implements),
+        (EdgeKind::Supersedes, &front.supersedes),
+        (EdgeKind::DecidedBy, &front.decided_by),
+        (EdgeKind::DependsOn, &front.depends_on),
+        (EdgeKind::Amends, &front.amends),
+        (EdgeKind::AmendedBy, &front.amended_by),
+    ];
+    for (kind, targets) in typed {
+        for target in targets {
+            edges.insert(SymEdge {
+                from: 0,
+                kind,
+                mode: ResolveMode::Document,
+                key: text::key(target),
+                target: target.clone(),
+            });
+        }
+    }
+    for glob in &front.code {
+        edges.insert(SymEdge {
+            from: 0,
+            kind: EdgeKind::Code,
+            mode: ResolveMode::External,
+            key: String::new(),
+            target: glob.clone(),
         });
     }
 
@@ -580,6 +570,7 @@ pub fn compile_with_outline(
     tags.sort();
     tags.dedup();
     let doc = CompiledDoc {
+        revision: config.revision.clone(),
         path,
         file_hash: *blake3::hash(source.as_bytes()).as_bytes(),
         doc_id: front.id.clone(),
@@ -592,16 +583,9 @@ pub fn compile_with_outline(
             tags,
             summary: front.summary.clone(),
         },
-        refs: Refs {
-            implements: front.implements.clone(),
-            supersedes: front.supersedes.clone(),
-            decided_by: front.decided_by.clone(),
-            depends_on: front.depends_on.clone(),
-            amends: front.amends.clone(),
-            amended_by: front.amended_by.clone(),
-            code: front.code.clone(),
-        },
+        declares_access: front.access.is_some(),
         atoms,
+        edges: edges.into_iter().collect(),
         glossary,
         sections: outline
             .iter()
@@ -787,47 +771,20 @@ fn first_paragraphs(markdown: &str) -> Vec<String> {
     out
 }
 
-/// The revision of how documents compile, part of every cache key: a compiler that
-/// compiles the same bytes differently never reuses an older compiler's output.
-const COMPILE_REVISION: &[u8] = b"kiwi-compile-7";
-
-/// A key for the compile cache: everything a compiled document depends on.
-pub fn cache_key(file: &str, bytes: &[u8], defaults: &PathDefaults, config: &KiwiConfig) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(COMPILE_REVISION);
-    hasher.update(&config.build_hash());
-    hasher.update(file.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(defaults.access.label.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(defaults.access.groups.join(",").as_bytes());
-    hasher.update(b"\0");
-    match &defaults.owner {
-        Some(owner) => {
-            hasher.update(b"1");
-            hasher.update(&(owner.len() as u64).to_le_bytes());
-            hasher.update(owner.as_bytes());
-        }
-        None => {
-            hasher.update(b"0");
-        }
-    }
-    hasher.update(bytes);
-    hasher.finalize().to_hex().to_string()
-}
-
-/// Groups glossary entries by folded key, for duplicate-term lint.
-pub fn glossary_keys(docs: &[CompiledDoc]) -> BTreeMap<String, Vec<String>> {
-    let mut keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for doc in docs {
-        for (term, aliases, index) in &doc.glossary {
-            let id = doc.atoms[*index].id.clone();
-            for name in std::iter::once(term).chain(aliases.iter()) {
-                keys.entry(text::key(name)).or_default().push(id.clone());
-            }
-        }
-    }
-    keys
+/// The compile key: the content address of everything a compiled document depends on
+/// (the compile configuration and revision, its path, its `KIWIOWNERS` defaults and its
+/// bytes, named by their hash). Equal keys compile to equal documents, so a document
+/// compiles once for every build, check and proposal that needs it.
+pub fn compile_key(file: &str, bytes_hash: &str, defaults: &PathDefaults, config: &CompileConfig) -> String {
+    let mut w = Writer::new();
+    w.str("kiwi-compile-key-1");
+    w.raw(&config.hash());
+    w.str(file);
+    w.str(&defaults.access.label);
+    w.strs(&defaults.access.groups);
+    w.opt_str(defaults.owner.as_deref());
+    w.str(bytes_hash);
+    blake3::hash(&w.into_bytes()).to_hex().to_string()
 }
 
 #[cfg(test)]
@@ -845,7 +802,7 @@ mod tests {
         let source = format!(
             "---\nid: PRD-001\ntype: prd\nstatus: approved\nsummary: The checkout PRD.\n---\n# Checkout\n\n{long}\n\n## Pricing {{#pricing access=finance}}\n\n{long}\n\n### Tiers\n\n{long}\n\n## Goals\n\n{long} See ADR-005 and [x](../adr/a.md#decision).\n"
         );
-        let doc = compile_doc("product/prd.md", &source, &internal(), &KiwiConfig::default()).unwrap();
+        let doc = compile_doc("product/prd.md", &source, &internal(), &CompileConfig::default()).unwrap();
         let ids: Vec<&str> = doc.atoms.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -865,15 +822,26 @@ mod tests {
         );
         assert_eq!(doc.atoms[3].chain.len(), 1);
         assert_eq!(doc.atoms[2].parent, Some(1));
-        assert_eq!(doc.atoms[3].id_words, vec!["adr-005"]);
-        assert_eq!(doc.atoms[3].links, vec!["adr/a#decision"]);
+        let mentions: Vec<(u32, ResolveMode, &str)> = doc
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Mentions)
+            .map(|e| (e.from, e.mode, e.key.as_str()))
+            .collect();
+        assert_eq!(
+            mentions,
+            vec![
+                (3, ResolveMode::Link, "adr/a#decision"),
+                (3, ResolveMode::Mention, "adr-005"),
+            ]
+        );
     }
 
     #[test]
     fn short_sections_merge_and_long_ones_split() {
         let long = "A sentence that is long enough to count. ".repeat(10);
         let source = format!("# Doc\n\n{long}\n\n## Tiny\n\nShort.\n");
-        let doc = compile_doc("d.md", &source, &internal(), &KiwiConfig::default()).unwrap();
+        let doc = compile_doc("d.md", &source, &internal(), &CompileConfig::default()).unwrap();
         assert_eq!(doc.atoms.len(), 1);
         assert_eq!(doc.atoms[0].aliases, vec!["d#tiny"]);
         assert!(doc.atoms[0].body.contains("## Tiny"));
@@ -881,7 +849,7 @@ mod tests {
         let para = "Paragraph text that goes on for a while with many words. ".repeat(12);
         let big = (0..12).map(|_| para.clone()).collect::<Vec<_>>().join("\n\n");
         let source = format!("# Doc\n\nIntro long enough. {long}\n\n## Big {{#big}}\n\n{big}\n");
-        let doc = compile_doc("d.md", &source, &internal(), &KiwiConfig::default()).unwrap();
+        let doc = compile_doc("d.md", &source, &internal(), &CompileConfig::default()).unwrap();
         let parts: Vec<&CompiledAtom> = doc.atoms.iter().filter(|a| a.id.starts_with("d#big")).collect();
         assert!(parts.len() > 1);
         assert_eq!(parts[1].id, "d#big~2");
@@ -892,9 +860,10 @@ mod tests {
     #[test]
     fn glossary_terms_and_aliases() {
         let source = "---\ntype: glossary\n---\n# Glossary\n\n## Payout {#payout}\n\nAliases: settlement, disbursement\n\nMoney sent to a seller.\n";
-        let doc = compile_doc("glossary.md", source, &internal(), &KiwiConfig::default()).unwrap();
+        let doc = compile_doc("glossary.md", source, &internal(), &CompileConfig::default()).unwrap();
         assert_eq!(doc.glossary.len(), 1);
-        assert_eq!(doc.glossary[0].1, vec!["settlement", "disbursement"]);
+        assert_eq!(doc.glossary[0].aliases, vec!["settlement", "disbursement"]);
+        assert_eq!(doc.glossary[0].atom, 1);
         assert_eq!(doc.atoms[1].l1, "Money sent to a seller.");
     }
 
@@ -905,18 +874,27 @@ mod tests {
             "standards/quality.md",
             source,
             &internal(),
-            &KiwiConfig::default(),
+            &CompileConfig::default(),
         )
         .unwrap();
         assert_eq!(doc.meta.doc_type, "standard");
         assert_eq!(doc.meta.status, "approved");
         assert_eq!(doc.meta.review_by.as_deref(), Some("2027-06-30"));
-        assert_eq!(doc.refs.decided_by, vec!["ADR-005"]);
+        let decided: Vec<&SymEdge> = doc
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::DecidedBy)
+            .collect();
+        assert_eq!(decided.len(), 1);
+        assert_eq!(
+            (decided[0].key.as_str(), decided[0].target.as_str()),
+            ("adr-005", "ADR-005")
+        );
         assert!(doc.glossary.is_empty(), "only glossary documents define terms");
         assert_eq!(doc.atoms[0].l0, "STD-001 · Quality");
 
         let undated = "---\ntype: standard\n---\n# Quality\n";
-        let doc = compile_doc("standards/q.md", undated, &internal(), &KiwiConfig::default()).unwrap();
+        let doc = compile_doc("standards/q.md", undated, &internal(), &CompileConfig::default()).unwrap();
         assert_eq!(doc.meta.review_by, None, "no review date is invented");
         assert_eq!(doc.meta.status, "draft");
     }
@@ -941,7 +919,7 @@ mod tests {
                 "d.md",
                 "---\nstatus: shipped\n---\n# D\n",
                 &internal(),
-                &KiwiConfig::default()
+                &CompileConfig::default()
             )
             .is_err()
         );
@@ -950,7 +928,7 @@ mod tests {
                 "d.md",
                 "---\nreview_by: soon\n---\n# D\n",
                 &internal(),
-                &KiwiConfig::default()
+                &CompileConfig::default()
             )
             .is_err()
         );
@@ -959,7 +937,7 @@ mod tests {
                 "d.md",
                 "# D\n\n## A {#x}\n\nBody\n\n## B {#x}\n\nBody\n",
                 &internal(),
-                &KiwiConfig::default()
+                &CompileConfig::default()
             )
             .is_err()
         );
@@ -978,7 +956,7 @@ mod tests {
             "---\naccess: { label: \"\" }\n---\n# D\n",
         ] {
             assert!(
-                compile_doc("d.md", source, &internal(), &KiwiConfig::default()).is_err(),
+                compile_doc("d.md", source, &internal(), &CompileConfig::default()).is_err(),
                 "{source:?} must not fall back to the path rule"
             );
         }
@@ -990,7 +968,7 @@ mod tests {
         let source = format!(
             "---\nid: FIN-9\n---\n# Budget {{#budget access=finance}}\n\n{long}\n\n## Detail {{#detail}}\n\n{long}\n"
         );
-        let doc = compile_doc("plans/b.md", &source, &internal(), &KiwiConfig::default()).unwrap();
+        let doc = compile_doc("plans/b.md", &source, &internal(), &CompileConfig::default()).unwrap();
         let finance = AccessDecl::new("confidential", ["finance".to_owned()]);
         assert_eq!(doc.atoms[0].chain, vec![internal().access, finance.clone()]);
         assert_eq!(
@@ -1004,10 +982,10 @@ mod tests {
             "the root's anchor names it"
         );
         let clash = format!("# Budget {{#budget}}\n\n{long}\n\n## Budget {{#budget}}\n\n{long}\n");
-        assert!(compile_doc("b.md", &clash, &internal(), &KiwiConfig::default()).is_err());
+        assert!(compile_doc("b.md", &clash, &internal(), &CompileConfig::default()).is_err());
         // A declaration equal to the document's own adds nothing.
         let same = format!("# Plain {{label=internal}}\n\n{long}\n");
-        let doc = compile_doc("p.md", &same, &internal(), &KiwiConfig::default()).unwrap();
+        let doc = compile_doc("p.md", &same, &internal(), &CompileConfig::default()).unwrap();
         assert_eq!(doc.atoms[0].chain, vec![internal().access]);
     }
 
@@ -1017,7 +995,7 @@ mod tests {
         let source =
             format!("# Doc\n\n{long}\n\n## Alpha\n\nOne.\n\n## Beta\n\nTwo.\n\n## Gamma\n\nThree.\n");
         let (doc, outline) =
-            compile_with_outline("d.md", &source, &internal(), &KiwiConfig::default()).unwrap();
+            compile_with_outline("d.md", &source, &internal(), &CompileConfig::default()).unwrap();
         assert_eq!(doc.atoms.len(), 1);
         let body = &doc.atoms[0].body;
         let (a, b, c) = (
@@ -1039,7 +1017,7 @@ mod tests {
         let full =
             format!("# Doc\n\n{long}\n\n## Overview\n\nShort.\n\n### Margin {{access=finance}}\n\n{long}\n");
         let stripped = format!("# Doc\n\n{long}\n\n## Overview\n\nShort.\n");
-        let config = KiwiConfig::default();
+        let config = CompileConfig::default();
         let full = compile_doc("d.md", &full, &internal(), &config).unwrap();
         let stripped = compile_doc("d.md", &stripped, &internal(), &config).unwrap();
         assert_eq!(
@@ -1058,5 +1036,58 @@ mod tests {
             format!("# Doc\n\n{long}\n\n## Pricing {{access=finance}}\n\n{long}\n\n## Pricing\n\n{long}\n");
         let err = compile_doc("d.md", &crossed, &internal(), &config).unwrap_err();
         assert!(err.to_string().contains("explicit"), "{err}");
+    }
+
+    #[test]
+    fn self_mentions_are_no_edges_but_typed_self_references_stay() {
+        let long = "A sentence that is long enough to count for the size rule. ".repeat(10);
+        let source = format!(
+            "---\nid: ADR-7\namends: [ADR-7]\ncode: [\"src/**\"]\n---\n# Seven\n\n{long} ADR-7 and [up](#notes) and [gone](../../x.md).\n\n## Notes\n\n{long} ADR-8.\n"
+        );
+        let doc = compile_doc("adr/seven.md", &source, &internal(), &CompileConfig::default()).unwrap();
+        let edges: Vec<(EdgeKind, ResolveMode, &str, &str)> = doc
+            .edges
+            .iter()
+            .map(|e| (e.kind, e.mode, e.key.as_str(), e.target.as_str()))
+            .collect();
+        assert_eq!(
+            edges,
+            vec![
+                (EdgeKind::Mentions, ResolveMode::External, "", "../../x.md"),
+                (EdgeKind::Code, ResolveMode::External, "", "src/**"),
+                (EdgeKind::Amends, ResolveMode::Document, "adr-7", "ADR-7"),
+                (EdgeKind::Mentions, ResolveMode::Mention, "adr-8", "adr-8"),
+            ]
+        );
+    }
+
+    #[test]
+    fn compile_keys_cover_every_input() {
+        let config = CompileConfig::default();
+        let base = compile_key("a.md", "h1", &internal(), &config);
+        assert_eq!(base, compile_key("a.md", "h1", &internal(), &config));
+        assert_ne!(base, compile_key("b.md", "h1", &internal(), &config));
+        assert_ne!(base, compile_key("a.md", "h2", &internal(), &config));
+        let mut owned = internal();
+        owned.owner = Some("@x".into());
+        assert_ne!(base, compile_key("a.md", "h1", &owned, &config));
+        let public = PathDefaults::access(AccessDecl::new("public", Vec::new()));
+        assert_ne!(base, compile_key("a.md", "h1", &public, &config));
+        let mut sized = config.clone();
+        sized.atoms.min_tokens = 10;
+        assert_ne!(base, compile_key("a.md", "h1", &internal(), &sized));
+    }
+
+    #[test]
+    fn compiled_documents_round_trip_through_bytes() {
+        let long = "A sentence that is long enough to count for the size rule. ".repeat(10);
+        let source = format!(
+            "---\nid: G-1\ntype: glossary\nsupersedes: G-0\n---\n# Terms\n\n{long}\n\n## Payout {{#payout}}\n\nAliases: settlement\n\nMoney out.\n"
+        );
+        let doc = compile_doc("g.md", &source, &internal(), &CompileConfig::default()).unwrap();
+        let bytes = doc.encode();
+        assert_eq!(CompiledDoc::decode(&bytes).unwrap(), doc);
+        assert!(CompiledDoc::decode(&bytes[..bytes.len() - 1]).is_err());
+        assert!(compile("g.md", &[0xff, 0xfe], &internal(), &CompileConfig::default()).is_err());
     }
 }
