@@ -1,10 +1,16 @@
-import { readFileSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import type { OpenAICompatibleOptions, OpenAIEmbeddingOptions } from "@kiwi/ports";
 import type { NodeHostConfig } from "./index.js";
-import { useStrictlyPublicFetch } from "./public-fetch.js";
+import { readSecretFile, SecretFileError } from "./platform.js";
+import {
+  endpointFetch,
+  parseAllowedHost,
+  useStrictlyPublicFetch,
+  type AllowedHost,
+} from "./public-fetch.js";
 import type { KiwiNodeOptions, NodeComponents } from "./serve.js";
 
 /**
@@ -19,24 +25,36 @@ import type { KiwiNodeOptions, NodeComponents } from "./serve.js";
  * | --- | --- |
  * | `KIWI_DATA_DIR` | where the SQLite files and (by default) the blobs live (required) |
  * | `KIWI_COMPONENTS` | a module whose default export is `(env) => components`; by default the engine's wasm modules next to the entry |
- * | `KIWI_CONNECT_KEY` | the Connect key; by default read from `<KIWI_DATA_DIR>/connect-key.jwk`, where `kiwi connect` writes it |
+ * | `KIWI_CONNECT_KEY`, `KIWI_CONNECT_KEY_NEXT` | the Connect key, and the one being registered |
  * | `KIWI_S3_ENDPOINT`, `KIWI_S3_BUCKET`, `KIWI_S3_REGION`, `KIWI_S3_PREFIX`, `KIWI_S3_ACCESS_KEY_ID`, `KIWI_S3_SECRET_ACCESS_KEY` | an S3 bucket instead of the filesystem |
  * | `KIWI_EMBED_URL`, `KIWI_EMBED_MODEL`, `KIWI_EMBED_DIMENSIONS`, `KIWI_EMBED_API_KEY`, `KIWI_EMBED_QUERY_PREFIX`, `KIWI_EMBED_DOCUMENT_PREFIX` | an OpenAI-compatible embedding endpoint |
  * | `KIWI_RERANK_URL`, `KIWI_RERANK_MODEL`, `KIWI_RERANK_API_KEY` | a rerank endpoint (`/rerank`, the shape vLLM, TEI and Jina serve) |
- * | `KIWI_INTERNAL_HOSTS` | hosts on the private network outbound requests may reach (comma-separated) |
+ * | `KIWI_INTERNAL_HOSTS` | `host[:port]`s on the private network every outbound request may reach (comma-separated; no port: 80 and 443) |
  * | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` | the deployment's own OpenTelemetry collector |
  *
  * Plus the deployment's variables and secrets (`KIWI_ORIGIN`, `KIWI_CORPUS_NAME`, `KIWI_FORGE`, …).
+ * A secret the environment lacks is read from `<KIWI_DATA_DIR>/secrets/<NAME>`, where
+ * `kiwi secret set` and `kiwi connect` write them.
  */
 
 export type NodeEnv = Readonly<Record<string, string | undefined>>;
 
-/** The file under the data directory that holds the Connect key `kiwi connect` writes. */
-export const CONNECT_KEY_FILE = "connect-key.jwk";
+/**
+ * The exit code of a configuration the process cannot run with (`EX_CONFIG`): the systemd
+ * unit stops restarting on it (`RestartPreventExitStatus=78`) instead of looping.
+ */
+export const EX_CONFIG = 78;
 
 export class UsageError extends Error {
   override readonly name = "UsageError";
 }
+
+/** Secrets read once at start (by the S3 client and the AI endpoints), not through the port. */
+const STARTUP_SECRETS = Object.freeze([
+  "KIWI_S3_SECRET_ACCESS_KEY",
+  "KIWI_EMBED_API_KEY",
+  "KIWI_RERANK_API_KEY",
+]);
 
 function optional(env: NodeEnv, name: string): string | undefined {
   const value = env[name];
@@ -71,9 +89,11 @@ export function blobsOf(env: NodeEnv): NodeHostConfig["blobs"] {
     return { kind: "fs" };
   }
   const prefix = optional(env, "KIWI_S3_PREFIX");
+  const endpoint = httpUrl(env, "KIWI_S3_ENDPOINT");
   return {
     kind: "s3",
-    endpoint: httpUrl(env, "KIWI_S3_ENDPOINT"),
+    endpoint,
+    fetch: endpointFetch(endpoint),
     bucket,
     region: optional(env, "KIWI_S3_REGION") ?? "auto",
     accessKeyId: required(env, "KIWI_S3_ACCESS_KEY_ID"),
@@ -95,8 +115,10 @@ export function embedderOf(
   }
   const queryPrefix = optional(env, "KIWI_EMBED_QUERY_PREFIX");
   const documentPrefix = optional(env, "KIWI_EMBED_DOCUMENT_PREFIX");
+  const baseUrl = httpUrl(env, "KIWI_EMBED_URL");
   return {
-    baseUrl: httpUrl(env, "KIWI_EMBED_URL"),
+    baseUrl,
+    fetch: endpointFetch(baseUrl),
     model: required(env, "KIWI_EMBED_MODEL"),
     apiKey: optional(env, "KIWI_EMBED_API_KEY") ?? null,
     dimensions,
@@ -110,51 +132,71 @@ export function rerankerOf(env: NodeEnv): OpenAICompatibleOptions | undefined {
   if (optional(env, "KIWI_RERANK_URL") === undefined) {
     return undefined;
   }
+  const baseUrl = httpUrl(env, "KIWI_RERANK_URL");
   return {
-    baseUrl: httpUrl(env, "KIWI_RERANK_URL"),
+    baseUrl,
+    fetch: endpointFetch(baseUrl),
     model: required(env, "KIWI_RERANK_MODEL"),
     apiKey: optional(env, "KIWI_RERANK_API_KEY") ?? null,
   };
 }
 
 /**
- * Hosts outbound requests may reach although they are not public: the ones the operator
- * lists, and the endpoints the operator configured (S3, the collector, the AI endpoints).
+ * The `host[:port]`s on the private network every outbound request may reach
+ * (`KIWI_INTERNAL_HOSTS`). The endpoints configured for one client (S3, the AI endpoints)
+ * are not here: only that client's own fetch reaches them.
  */
-export function internalHosts(env: NodeEnv): string[] {
-  const hosts = (env.KIWI_INTERNAL_HOSTS ?? "")
+export function internalHosts(env: NodeEnv): AllowedHost[] {
+  return (env.KIWI_INTERNAL_HOSTS ?? "")
     .split(",")
-    .map((host) => host.trim())
-    .filter(Boolean);
-  for (const name of [
-    "KIWI_S3_ENDPOINT",
-    "OTEL_EXPORTER_OTLP_ENDPOINT",
-    "KIWI_EMBED_URL",
-    "KIWI_RERANK_URL",
-  ]) {
-    const url = optional(env, name);
-    if (url !== undefined) {
-      hosts.push(new URL(url).hostname);
-    }
-  }
-  return hosts;
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => {
+      try {
+        return parseAllowedHost(entry);
+      } catch (error) {
+        throw new UsageError(`KIWI_INTERNAL_HOSTS: ${(error as Error).message}`);
+      }
+    });
 }
 
-/** The environment with the Connect key read from the data directory when it is not set. */
-export function withConnectKey(env: NodeEnv, dataDir: string): NodeEnv {
-  if (optional(env, "KIWI_CONNECT_KEY") !== undefined) {
-    return env;
-  }
-  let key: string;
+/**
+ * Checks that every secret file is readable, so a file another user owns stops the process
+ * at start with a message rather than failing a request later.
+ */
+export function checkSecretFiles(directory: string): void {
+  let names: string[];
   try {
-    key = readFileSync(join(dataDir, CONNECT_KEY_FILE), "utf8").trim();
+    names = readdirSync(directory);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return env;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return;
+    if (code === "EACCES" || code === "EPERM") {
+      throw new UsageError(
+        `${directory} is not readable by this process (uid ${process.getuid?.() ?? "?"}): give it to the user Kiwi runs as`,
+      );
     }
     throw error;
   }
-  return key === "" ? env : { ...env, KIWI_CONNECT_KEY: key };
+  for (const name of names.filter((entry) => /^[A-Z][A-Z0-9_]{0,63}$/.test(entry))) {
+    try {
+      readSecretFile(directory, name);
+    } catch (error) {
+      throw error instanceof SecretFileError ? new UsageError(error.message) : error;
+    }
+  }
+}
+
+/** The environment with the secrets read at start filled in from the secrets directory. */
+export function withSecretFiles(env: NodeEnv, directory: string): NodeEnv {
+  const filled: Record<string, string | undefined> = { ...env };
+  for (const name of STARTUP_SECRETS) {
+    if (optional(env, name) === undefined) {
+      const value = readSecretFile(directory, name);
+      if (value !== null) filled[name] = value;
+    }
+  }
+  return filled;
 }
 
 async function loadComponents(env: NodeEnv): Promise<NodeComponents> {
@@ -208,7 +250,9 @@ export async function runKiwiNode(argv: readonly string[], baseEnv: NodeEnv): Pr
     throw new UsageError(error instanceof Error ? error.message : String(error));
   }
   const dataDir = required(baseEnv, "KIWI_DATA_DIR");
-  const env = withConnectKey(baseEnv, dataDir);
+  const secretsDir = join(dataDir, "secrets");
+  checkSecretFiles(secretsDir);
+  const env = withSecretFiles(baseEnv, secretsDir);
   if (values.stdio === true && values.principal === undefined) {
     throw new UsageError("--stdio needs --principal <id>");
   }
@@ -220,6 +264,7 @@ export async function runKiwiNode(argv: readonly string[], baseEnv: NodeEnv): Pr
   const options: KiwiNodeOptions = {
     env,
     dataDir,
+    secretsDir,
     blobs: blobsOf(env),
     components: await loadComponents(env),
     ...(embedder === undefined ? {} : { embedder }),

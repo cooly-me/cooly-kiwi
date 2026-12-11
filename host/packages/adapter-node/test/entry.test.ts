@@ -163,7 +163,7 @@ describe("strictly public fetch", () => {
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const address = server.address();
     const port = typeof address === "object" && address !== null ? address.port : 0;
-    const restore = useStrictlyPublicFetch(["localhost"]);
+    const restore = useStrictlyPublicFetch([{ host: "localhost", port }]);
     try {
       await expect(fetch(`http://127.0.0.1:${port}/`)).rejects.toThrow();
       expect(await (await fetch(`http://localhost:${port}/`)).text()).toBe("internal");

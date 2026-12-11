@@ -1,5 +1,5 @@
 import { errorMessage } from "@kiwi/ports";
-import { runKiwiNode } from "./cli.js";
+import { EX_CONFIG, runKiwiNode } from "./cli.js";
 
 /**
  * `kiwi-node.mjs`: a self-hosted deployment in one process, configured by its environment
@@ -14,5 +14,7 @@ runKiwiNode(process.argv.slice(2), process.env)
   .then(() => process.exit(0))
   .catch((error: unknown) => {
     process.stderr.write(`kiwi-node: ${errorMessage(error)}\n`);
-    process.exit(1);
+    // A configuration it cannot run with is not retried by systemd (RestartPreventExitStatus).
+    const config = error instanceof Error && /^(UsageError|ConfigError)$/.test(error.name);
+    process.exit(config ? EX_CONFIG : 1);
   });

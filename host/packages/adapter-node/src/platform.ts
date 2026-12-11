@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   OAUTH_KV_MIN_TTL_SECONDS,
   PortError,
@@ -21,24 +23,62 @@ import {
 } from "@kiwi/ports";
 
 /**
- * Secrets from environment variables. With a `prefix`, secret `NAME` is read from
- * `<prefix>NAME`, so a deployment can keep Kiwi's secrets apart from the rest of its env.
+ * Secrets from environment variables and, for a name the environment lacks, from the file
+ * `<directory>/<NAME>` (where `kiwi secret set` and `kiwi connect` write them, verbatim and
+ * readable by the service's user only). Files are read at each use, so a key `kiwi connect`
+ * writes is served without a restart. With a `prefix`, secret `NAME` is read from the
+ * variable `<prefix>NAME`, so a deployment can keep Kiwi's secrets apart from the rest of its
+ * env.
  */
 export class EnvSecrets implements Secrets {
   constructor(
     readonly env: Readonly<Record<string, string | undefined>>,
     readonly prefix = "",
+    readonly directory: string | null = null,
   ) {}
 
   async get(name: string): Promise<string | null> {
     assertSecretName(name);
     const value = this.env[`${this.prefix}${name}`];
-    return value === undefined || value === "" ? null : value;
+    if (value !== undefined && value !== "") {
+      return value;
+    }
+    return this.directory === null ? null : readSecretFile(this.directory, name);
   }
 
   require(name: string): Promise<string> {
     return requireSecret(this, name);
   }
+}
+
+export class SecretFileError extends Error {
+  override readonly name = "SecretFileError";
+}
+
+/**
+ * A secret file's content, `null` when there is none. A file the process may not read is an
+ * error that says so, never a missing secret.
+ */
+export function readSecretFile(directory: string, name: string): string | null {
+  assertSecretName(name);
+  const path = join(directory, name);
+  let value: string;
+  try {
+    value = readFileSync(path, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      return null;
+    }
+    if (code === "EACCES" || code === "EPERM") {
+      throw new SecretFileError(
+        `${path} is not readable by this process (uid ${process.getuid?.() ?? "?"}): ` +
+          "give it to the user Kiwi runs as (chown) and keep it mode 600",
+      );
+    }
+    throw error;
+  }
+  return value === "" ? null : value;
 }
 
 const KV_SCHEMA: readonly Migration[] = Object.freeze([
