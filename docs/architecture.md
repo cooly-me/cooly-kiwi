@@ -1,0 +1,385 @@
+# Kiwi 0.3 architecture
+
+This document is the contract Kiwi 0.3 is built to. It describes the system as it will
+be once 0.3 ships: one engine, a platform-neutral server, and adapters for the platform
+it runs on, with Cloudflare the primary platform and a self-hosted Node server the
+second. [design.md](design.md) keeps the principles and the retrieval design; where the
+two disagree for 0.3, this document wins and design.md is rewritten to match before the
+release.
+
+## Contents
+
+- [Goals and bar](#goals-and-bar)
+- [Shape of the system](#shape-of-the-system)
+- [Repository layout](#repository-layout)
+- [The engine (Rust)](#the-engine-rust)
+- [Snapshots: manifest and segments](#snapshots-manifest-and-segments)
+- [Incremental builds](#incremental-builds)
+- [Record corpora](#record-corpora)
+- [Queries](#queries)
+- [Ports and adapters](#ports-and-adapters)
+- [Identity](#identity)
+- [GitHub and Kiwi Connect](#github-and-kiwi-connect)
+- [Telemetry, audit and hooks](#telemetry-audit-and-hooks)
+- [Configuration](#configuration)
+- [What 0.3 removes](#what-03-removes)
+- [Proof: tests and benchmarks](#proof-tests-and-benchmarks)
+
+## Goals and bar
+
+- **Easy to host.** On Cloudflare: the Deploy button, install the Kiwi GitHub App on the
+  knowledge repository, `npx kiwi connect`. Self-hosted: one Node process (or container)
+  with a data directory or an S3 bucket. No web console; governance is code.
+- **Correct.** An incrementally built snapshot answers every tool byte-for-byte like a
+  fresh build of the same commit, for every principal, whatever the shard layout, within
+  one engine version. Hidden content changes nothing a principal receives: not results,
+  snippets, scores, counts or (statistically) latency.
+- **Fast.** Server-side, shard loaded: lexical p95 < 100 ms, hybrid p95 < 250 ms; a
+  restarted shard p95 < 1 s. A commit changing ≤ 10 documents is served p95 < 10 s; a
+  record is searchable p95 < 5 s.
+- **Cheap.** Idle costs nothing beyond the platform's base plan. A change costs work in
+  proportion to what changed, never to the corpus.
+- **Accurate.** Beats Kiwi 0.2 on Kiwi-Bench (BM25 recall@5 0.848, MRR 0.677).
+- **Portable by construction.** Everything platform-specific sits behind a port with a
+  conformance suite that every adapter passes.
+
+## Shape of the system
+
+```
+ agents of people (OAuth)    autonomous agents (Kiwi tokens)    services (HTTP / Service Binding)
+            \                          |                                 /
+             ▼                         ▼                                ▼
+  ┌──────────────────────────── server (TypeScript, platform-neutral) ─────────────────────────┐
+  │ MCP (stateless) · OAuth AS · tokens · query orchestration (view, 2-phase scatter, fusion,   │
+  │ rerank) · build orchestration · ingest · propose · telemetry · kiwi_admin                    │
+  └───────┬────────────────────────────────────────────────────────────────────────────────────┘
+          │ ports: BlobStore · ShardHost · CorpusCoordinator · JobRunner · EventBus · Scheduler ·
+          │        Embedder · Reranker · Secrets · OAuthKV · ForgeCredentials · Telemetry · Clock
+   ┌──────┴───────────────────────────────┐        ┌──────────────────────────────────────────┐
+   │ adapter-cloudflare (primary)         │        │ adapter-node (self-host)                 │
+   │ R2 · Durable Objects (SQLite) ·      │        │ filesystem or S3 · SQLite · in-process   │
+   │ Workflows · Queues · cron ·          │        │ jobs with a SQLite outbox · intervals ·  │
+   │ Workers AI · Analytics Engine · KV   │        │ OpenAI-compatible AI · OTel SDK          │
+   └──────────────────────────────────────┘        └──────────────────────────────────────────┘
+          │ both run the same engine: Rust compiled to wasm (sans-IO)
+```
+
+- **The engine** is Rust, compiled to wasm for both servers and natively for the CLI. It
+  does no I/O: the host hands it bytes and a synchronous block reader.
+- **The server** is TypeScript and knows nothing about Cloudflare or Node; it talks to
+  ports.
+- **The CLI** (`kiwi`, native Rust) is for authors and CI: `build`, `lint`, `check`,
+  `query`, `bench` on a directory or a commit. `npx kiwi` (TypeScript) operates a
+  deployment: `connect`, `token`, `secret`, `serve` (Node, HTTP or stdio), `upgrade`.
+
+## Repository layout
+
+```
+crates/
+  kiwi-core      ids, model, manifest and segment formats (read and write), text, dates
+  kiwi-compile   Markdown → CompiledDoc, compile keys (pure)
+  kiwi-policy    labels, chains, directory, Cedar gate (no audit, no sinks, no network)
+  kiwi-index     BM25F, dense (binary + int8), live statistics, fusion, trigram, paragraph hashes
+  kiwi-lint      rules with dependency keys; lint state
+  kiwi-engine    build planner (delta, merge, key checks), query executor over a BlockSource
+  kiwi-wasm      wasm-bindgen bindings of kiwi-engine (the only crate built for wasm32)
+  kiwi-cli       the native authoring CLI
+host/                      pnpm workspace
+  packages/ports           port interfaces and their conformance suites
+  packages/server          the platform-neutral server
+  packages/adapter-cloudflare   Worker entry, ShardDO, CorpusDO, Workflow, Queue consumers
+  packages/adapter-node    Node entry: HTTP and stdio
+  packages/cli             npx kiwi
+apps/
+  connect                  Kiwi Connect (a Cloudflare Worker run by the Kiwi project)
+  site                     the landing page (static)
+skills/                    kiwi-answer, kiwi-write, kiwi-author
+bench/                     Kiwi-Bench: quality, latency, memory, cost; synthetic corpora
+fixtures/                  the Acme corpus and its principals
+```
+
+Library crates never touch `std::fs`, threads, sockets, clocks or randomness directly;
+the CLI and the hosts inject them. Every engine crate builds for `wasm32-unknown-unknown`
+in CI.
+
+## The engine (Rust)
+
+The wasm API is small and sans-IO:
+
+| Call | Input | Output |
+| --- | --- | --- |
+| `compile_key(input)` | path, bytes hash, defaults, compile config | the content-addressed key |
+| `compile(input)` | path, bytes, KIWIOWNERS defaults, compile config | a `CompiledDoc` (bytes) |
+| `assemble(plan)` | previous manifest, compiled docs, removed paths, governance | new segment bytes, new manifest bytes, key-check result, lint delta |
+| `merge(manifest, segments)` | a manifest and its segment readers | merged base segment, new manifest |
+| `view(governance, identity)` | the manifest's governance, an identity | an opaque view (allowed classes) |
+| `shard_stats(view, query)` | a view and parsed queries, over a `BlockSource` | per-shard live statistics (phase 1) |
+| `shard_search(view, query, stats)` | the same, plus global statistics | scored candidates (phase 2) |
+| `read`, `map`, `trace`, `literal` | view, ids or scopes, budget, over a `BlockSource` | the tool answer parts |
+| `fuse`, `cut` | per-shard candidates, budget | the final, budget-cut answer |
+
+`BlockSource` is a synchronous `read(segment, offset, len) -> bytes`, backed by SQLite in
+both hosts (a Durable Object's storage on Cloudflare, a file on Node). Shards hydrate
+segments from the blob store into SQLite before reading them, so a query never waits on
+the network once its shard is warm.
+
+## Snapshots: manifest and segments
+
+A snapshot is a **manifest** plus immutable **segments**, all content-addressed in the blob
+store.
+
+- **Segments** hold a group of documents: the document and atom tables (L0, L1, token
+  counts, chain hash), L2 bodies compressed per block (`lz4_flex`), postings by term
+  partitioned by class, field lengths, binary and int8 vectors laid out by class, the
+  key FST, symbolic outgoing edges and the reverse-edge table keyed by target, the
+  glossary, paragraph hashes, and the trigram index. Each section has an offset in the
+  header so it can be read by range.
+- **The manifest** holds: the document table ordered by `(path, atom index)`, which is the
+  snapshot's single global order (every tie, successor choice, literal walk and trace
+  order follows it); the segments and their tombstone bitmaps; live statistics per
+  `(segment, class)` (live atom count, total field lengths); the governance
+  (`policy.cedar`, `principals.yaml`, `KIWIOWNERS`, `kiwi.toml`); lineage (`commit`,
+  `parent`); the path → blob table; for a record corpus, the governance hash it uses.
+- **Classes** are identified by the hash of their access chain, never by rank, so adding a
+  chain renumbers nothing.
+- **Two tiers**: one base segment plus at most N deltas (default 8). Past N, or past a
+  tombstone ratio, the deltas and base are merged into a new base.
+- **Versions**: `format_revision` (how segments are read) and `compile_revision` (how
+  documents compile, including the analyzer) are separate. The engine reads format N−1 and
+  re-encodes in the background. "Byte-identical" is defined within one engine version.
+
+## Incremental builds
+
+One writer per corpus at a time, held by a lease in the corpus coordinator. A build is a
+durable job with id `<corpus>/<commit>`.
+
+1. **Diff**: read the commit's tree (with the forge credentials); compare blob shas with the
+   served manifest. A truncated tree is walked subtree by subtree.
+2. **Compile**: each changed document's compile key is looked up in the compile cache (blob
+   store, per deployment); only misses compile. Proposals, PR checks and merges share the
+   cache, so a document compiles once.
+3. **Assemble**: the changed documents become a delta segment; their old versions become
+   tombstones. Merges always start from the newest manifest under the lease.
+4. **Key checks**: only new keys are looked up across segments. A duplicate id fails the
+   build; the previous snapshot keeps serving.
+5. **Lint** is state per manifest: each finding carries the dependency keys of its rule
+   (keys a changed or removed document had or has, its outgoing edges, glossary keys, the
+   `status`/`supersedes` it refers to). A change reruns only rules whose keys it touches;
+   `review-overdue` rescans metadata each snapshot. Lint never blocks publishing.
+6. **Publish**: write the manifest, move the pointer forward only to a descendant of the
+   served commit. A force-push re-roots explicitly.
+7. **Reconcile**: a scheduled tick compares the forge head with the served commit; a lost
+   signal is rebuilt.
+8. **GC**: mark-and-sweep over manifests within retention (default one year, so `@rev`
+   citations resolve), running builds and open PR checks.
+9. **Governance**: a policy or principals change is a new manifest only; a KIWIOWNERS
+   change recompiles documents whose defaults changed; a config change rebuilds fully,
+   fanned out in batches, while the old snapshot serves.
+
+**PR checks** are keyed by `(head tree, base manifest)`: full-corpus lint, key checks and
+`kiwi policy test` on the head merged with the current base, posted as a check run.
+**Proposals** (`kiwi_propose`) compile into the shared cache, lint on the caller's view,
+and write through the forge's API (blobs, tree, commit, ref, pull request), keeping
+today's behaviour: a draft with `kiwi:owner-review` when hidden content conflicts,
+reviewers requested one by one, look-up before retry, fail-closed diffs.
+
+## Record corpora
+
+A corpus with `source = "records"` takes upserts and deletes by path with a monotonic
+`version`, through the HTTP ingest API (Kiwi token with `kiwi:ingest:<corpus>`) or an RPC
+binding on the same platform account.
+
+- Records land in the shard's **memtable** (SQLite) and are searchable as soon as they are
+  embedded; a background flush turns them into a segment.
+- A **reconcile session** (`begin`, `put`…, `commit(count)`) deletes absent records only
+  when complete and counted; an empty set or more than `max_rows` is refused.
+- Paths must fall under the corpus's declared prefixes; frontmatter `access:` is refused.
+- The corpus's governance is files in the knowledge repository; its manifest pins the
+  governance hash.
+
+## Queries
+
+1. **View**: identity → groups → allowed classes (Cedar, cached per governance version) →
+   a bitmap. Classes are access-chain fingerprints, so source ACLs do not explode them.
+2. **Two-phase scatter** across a corpus's shards: phase 1 gathers the view's live
+   statistics (df counts only live postings in allowed classes; N and lengths from live
+   statistics), phase 2 scores with the global statistics. Float sums run in a fixed order.
+   Results do not depend on the shard layout.
+3. **BM25F** over breadcrumb, title, abstract and body, with per-language analyzers
+   (Vietnamese: syllables plus syllable bigrams, and a diacritic-folded field).
+4. **Dense** (optional): query embedding through the `Embedder` port (Matryoshka 256);
+   exact binary scan over allowed vectors up to about 250k per shard, int8 rescoring of the
+   top 200; above that, IVF partitioned by class with exact rescans of probed lists.
+   Sub-queries are embedded in one call and cached; when the embedder is unavailable or
+   over quota the query falls back to lexical and says `degraded`.
+5. **The embedder is a principal** (`plugin:<name>`): it only ever receives classes its
+   policy allows; other classes are lexical-only.
+6. **Fusion**: RRF; a convex weight once a deployment has labels from its Kiwi-Bench.
+7. **Adaptive rerank** through the `Reranker` port: skipped on a clear margin or an exact
+   id; otherwise the top 20–30 abstracts.
+8. **Answers** at L1 within the budget, encrypted and MACed cursors, breadcrumbs of
+   readable ancestors only. Literal search uses trigrams; `kiwi://atom/{id}@{rev}` uses
+   paragraph hashes. Federation answers several corpora in one call, each corpus audited
+   with the call's id.
+9. **Isolation inside a shared process**: a shard holds at most 24 MB in memory (term
+   dictionary and block cache), has its own wasm instance, and no module-scope mutable
+   state exists anywhere in the server (a lint rule and a test).
+
+## Ports and adapters
+
+Each port is an interface in `host/packages/ports` with a conformance suite. An adapter is
+complete when it passes every suite.
+
+| Port | Contract | Cloudflare | Node |
+| --- | --- | --- | --- |
+| `BlobStore` | immutable content-addressed objects; range reads; conditional put; list by prefix; delete for GC | R2 | filesystem or S3 |
+| `ShardHost` | addressable single-threaded shard actors per `(corpus, shard)`: query phases, hydrate, memtable ingest, audit batch append | Durable Object `ShardDO` (SQLite) | in-process actors, one SQLite file per shard |
+| `CorpusCoordinator` | write lease, pointer CAS with lineage, commit → manifest, lint state, feedback, token hashes, deny-list, audit anchors | Durable Object `CorpusDO` | SQLite |
+| `JobRunner` | durable, idempotent jobs by id with retried steps; step outputs are hashes and keys | Workflows | SQLite job table and a worker loop |
+| `EventBus` | at-least-once topics with one consumer per destination | Queues | SQLite outbox |
+| `Scheduler` | periodic ticks | cron triggers | intervals |
+| `Embedder`, `Reranker` | batch embed / rerank with quota signals | Workers AI, or an OpenAI-compatible endpoint | an OpenAI-compatible endpoint |
+| `Secrets` | named secrets | Worker secrets | environment |
+| `OAuthKV` | the OAuth library's storage | KV | SQLite |
+| `ForgeCredentials` | short-lived installation tokens and sign-in assertions | Kiwi Connect, or the deployment's own GitHub App | the same |
+| `Telemetry` | spans, structured logs, metrics | Workers logs and traces (OTLP export), OTLP metrics push | OpenTelemetry SDK |
+| `Clock`, `Random` | injected for determinism | runtime | runtime |
+
+Cloudflare-specific notes:
+
+- **One Worker** holds the server and every class, so a deployment is one `wrangler
+  deploy`. A deploy resets Durable Object memory, not SQLite, so shards reload locally.
+  Durable Objects switch to new code lazily (up to five minutes), so the RPC between the
+  Worker and its objects, and the segment format, read version N−1.
+- **Internal calls go through bindings**: CIMD needs `global_fetch_strictly_public`, which
+  applies to the whole Worker.
+- **Workers AI** is an account-wide quota: queries and backfills take separate lanes, and a
+  backfill is throttled first.
+- **Jurisdiction** (`eu`, `us`, `fedramp`) applies to R2 and Durable Object storage only;
+  with it set, Workers AI is off by default and an in-region OpenAI-compatible endpoint can
+  be configured.
+
+## Identity
+
+Two kinds of principal, three credentials, one access token on the wire.
+
+| Case | Principal | Credential |
+| --- | --- | --- |
+| A person's agent (Claude Code, claude.ai, Cursor…) | the person | **delegated OAuth 2.1**: the person signs in once; the agent holds short-lived access tokens and a rotating refresh token. Rights = the person's ∩ the client's grant. |
+| The same, from a client without OAuth | the person | a **personal token** the person issues to themselves (fallback) |
+| An autonomous agent (bot, CI, scheduled agent, a service pushing records) | the agent: `kind: agent` with an `owner` in `principals.yaml` | an **agent token** an admin issues |
+
+- **OAuth** is `@cloudflare/workers-oauth-provider` on both platforms (its storage behind
+  `OAuthKV`): OAuth 2.1, PKCE, CIMD, RFC 8707 audience binding, RFC 9728 metadata, rotating
+  refresh tokens with an idle TTL, revocation. Consent is approved automatically and goes
+  straight to sign-in; there is no web page beyond OAuth redirects.
+- **Sign-in**: GitHub by default, through the Kiwi GitHub App via Kiwi Connect (principals
+  matched by GitHub's numeric user id); Google or any OIDC provider optionally, configured in
+  `kiwi.toml` (matched by verified email). A principal must have `sso: true`; an unknown one
+  is refused; a refresh re-checks the upstream account.
+- **Clients** are identified by CIMD URL or pre-registered id in `principals.yaml`. CIMD
+  names software, not an installation, so a CIMD-based client grant can only narrow a
+  person's access. Dynamically registered clients fall into an explicit `dynamic` grant;
+  `client_name` is never an identity.
+- **Kiwi tokens** (`kiwi_<id>_<secret>`): shown once, stored hashed in the corpus
+  coordinator, scoped (`kiwi:read`, `kiwi:propose`, `kiwi:ingest:<corpus>`,
+  `kiwi:label:<l>`, `kiwi:admin`), expiring (required; personal tokens at most 90 days),
+  owned, last use recorded, revocable at once. Issued through MCP (`kiwi_token` for a
+  person's own, `kiwi_admin` for agents) or `npx kiwi token`. Accepted on `/mcp` and the
+  ingest API through `resolveExternalToken`. Tokens from any other issuer are never
+  accepted.
+- **Every request** resolves the principal again against the current manifest; the audit
+  records the principal, the client (actor) and the credential id. `scopes_supported` lists
+  the corpus's real labels. `kiwi_admin revoke` takes effect at once through a deny-list
+  checked on every request.
+- **Later, when asked for**: workload identity federation (GitHub Actions OIDC), client
+  credentials with `private_key_jwt`, SAML, SCIM, ID-JAG.
+
+## GitHub and Kiwi Connect
+
+A deployment uses the **Kiwi GitHub App**: users install it on the knowledge repository
+and grant its permissions (contents write, pull requests, checks, email read); the
+documentation requires branch protection on `main`. A GitHub App has one webhook URL and
+its installation tokens are signed with its private key, so the project runs **Kiwi
+Connect** (`apps/connect`, a Worker and a Durable Object):
+
+1. **Signal relay**: it verifies every webhook and forwards only a minimal signal
+   (installation, repository, sha, event kind) to the deployment registered for that
+   installation. No content or commit messages.
+2. **Installation tokens**: a deployment signs a request with its registered key and gets a
+   one-hour token limited to its installation's repositories and permissions; content then
+   flows directly between GitHub and the deployment.
+3. **Sign-in**: Connect performs the GitHub code exchange (the App's client secret lives
+   there) and returns a signed identity assertion (GitHub id, verified email, audience the
+   deployment, five minutes).
+
+Registration has no web page: `npx kiwi connect` runs GitHub's device flow to prove the
+person administers the installation, then registers the deployment's URL and public key.
+Every token Connect mints is audited and visible to the deployment through `kiwi_admin`.
+If Connect is down, builds, proposals and new sign-ins pause and queries keep working; the
+reconcile tick catches up. A deployment may instead configure **its own GitHub App**
+(`ForgeCredentials` reads its id and key from secrets) and skip Connect entirely.
+
+## Telemetry, audit and hooks
+
+Three streams, three open standards, never mixed:
+
+| Stream | Standard | Out |
+| --- | --- | --- |
+| Logs and traces | OpenTelemetry semantic conventions, `kiwi.*` attributes; spans for view, scatter, fusion, rerank, build steps, ingest | Cloudflare: Workers logs and traces exported over OTLP to any destination. Node: the OpenTelemetry SDK. |
+| Metrics | OTLP metrics (counters, histograms, aggregated per minute): calls and latency by tool, empty results, `degraded`, budgets, build durations, segment counts, AI quota, estimated cost | pushed to any OTLP `/v1/metrics`; Analytics Engine backs `kiwi_admin stats` on Cloudflare |
+| Audit and product events | **CloudEvents 1.0**, signed per **Standard Webhooks** (`webhook-id`, `webhook-timestamp`, `webhook-signature`) | webhooks in batches, at least once, retried with backoff, idempotent by record hash, dead letters in the blob store, replay from a `seq`; R2/filesystem NDJSON archive on by default; OTLP logs for SIEMs. Audit is never sampled. |
+
+- **Audit records**: principal, client, credential, tool, returned sections, snapshot,
+  `call`, chain hash. Shards append hash-chained batches; the corpus coordinator anchors
+  their Merkle roots. `note` never leaves the coordinator (`note_mac` outside);
+  queries are recorded only with `record_requests`.
+- **Product events**: `kiwi.build.published`, `kiwi.build.failed`, `kiwi.proposal.opened`,
+  `kiwi.lint.findings`, `kiwi.ingest.rejected`, `kiwi.reconcile.done`, `kiwi.ai.degraded`,
+  `kiwi.token.expiring`, `kiwi.token.revoked`, `kiwi.connect.token_minted`.
+- **Turning it on remotely**: destinations live in `kiwi.toml` (reviewed, applied with the
+  next snapshot, no redeploy); their secrets are platform secrets set with `npx kiwi secret
+  set`. `kiwi_admin telemetry pause|resume <destination>` is an audited kill switch that
+  expires after 24 hours. Each destination is delivered independently. No telemetry ever
+  goes to the Kiwi project.
+
+## Configuration
+
+- **Governance as code** in the knowledge repository's `.kiwi/`: `kiwi.toml` (corpus,
+  atoms, retrieval, sign-in providers, telemetry destinations, record corpora),
+  `principals.yaml` (people with `sso` and GitHub ids or emails, agents with owners,
+  clients, groups, admins), `policy.cedar` with `policy.tests.yaml`, `KIWIOWNERS`.
+- **Deployment configuration**: hostname, jurisdiction, platform secrets. On Cloudflare
+  this is the Worker's configuration; on Node, environment variables.
+
+## What 0.3 removes
+
+0.3 is a breaking release.
+
+- The Rust MCP server and its HTTP transport (`kiwi serve`), JWT bearer auth flags,
+  `--follow`, the on-disk pack store for serving, the audit file and its sinks: the server
+  is now the TypeScript server on either adapter.
+- Pack format 3: 0.3 rebuilds from Git.
+- The wasmtime plugin host and the example plugin, the enrichers, and in-process
+  fastembed embeddings and rerank: embeddings and rerank go through the `Embedder` and
+  `Reranker` ports (Workers AI or any OpenAI-compatible endpoint).
+- The box-oriented parts of [deploy.md](deploy.md).
+
+Self-hosting stays first-class through the Node adapter; fully air-gapped use needs an
+OpenAI-compatible embedding endpoint inside the air gap, or runs lexical-only.
+
+## Proof: tests and benchmarks
+
+- **Equivalence property test**: for random commit sequences, an incrementally built
+  snapshot answers all tools byte-identically to a fresh build, for every principal, under
+  random shard layouts.
+- **Leak suites** (`leak`, `federation`) on the engine and on both adapters, plus a canary
+  test (byte-identical with and without a never-readable section) and a statistical timing
+  test.
+- **Port conformance suites** for every adapter.
+- **OAuth and token tests**: audience binding, CIMD narrowing, replay, revocation latency,
+  Connect registration takeover attempts.
+- **Kiwi-Bench** gates in CI: quality (recall@k, MRR, nDCG on bundled and synthetic
+  corpora, per language), latency (p50/p95 per tool, warm and restarted shards), memory
+  (shard heap), wasm size and start-up, build cost per changed document at 100k atoms, and
+  estimated cost per million queries. A release publishes the numbers.
