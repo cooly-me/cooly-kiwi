@@ -37,6 +37,10 @@ export interface KiwiNodeOptions {
   readonly dataDir: string;
   /** The filesystem under `dataDir` (default) or an S3-compatible bucket. */
   readonly blobs?: NodeHostConfig["blobs"];
+  /** An OpenAI-compatible embedding endpoint; none answers lexically. */
+  readonly embedder?: NodeHostConfig["embedder"];
+  /** An OpenAI-compatible rerank endpoint. */
+  readonly reranker?: NodeHostConfig["reranker"];
   readonly components: NodeComponents;
   /** Prefix of the environment variables that hold secrets. */
   readonly secretPrefix?: string;
@@ -48,12 +52,28 @@ export interface KiwiNodeOptions {
   readonly fetch?: typeof globalThis.fetch;
 }
 
-/** The deployment's telemetry from the standard OpenTelemetry variable, or none. */
+/** `OTEL_EXPORTER_OTLP_HEADERS`: `name=value` pairs, comma-separated, values URL-encoded. */
+export function otlpHeaders(value: string | undefined): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const pair of (value ?? "").split(",")) {
+    const equals = pair.indexOf("=");
+    if (equals <= 0) continue;
+    headers[decodeURIComponent(pair.slice(0, equals).trim())] = decodeURIComponent(
+      pair.slice(equals + 1).trim(),
+    );
+  }
+  return headers;
+}
+
+/** The deployment's telemetry from the standard OpenTelemetry variables, or none. */
 function defaultTelemetry(env: KiwiNodeOptions["env"]): Telemetry {
   const endpoint = env.OTEL_EXPORTER_OTLP_ENDPOINT;
   return endpoint === undefined || endpoint === ""
     ? new NoopTelemetry()
-    : new OtelTelemetry({ serviceName: "kiwi", ...otlpExporters({ endpoint }) });
+    : new OtelTelemetry({
+        serviceName: "kiwi",
+        ...otlpExporters({ endpoint, headers: otlpHeaders(env.OTEL_EXPORTER_OTLP_HEADERS) }),
+      });
 }
 
 /**
@@ -75,6 +95,8 @@ export class KiwiNode {
     this.host = createNodeHost({
       dataDir: options.dataDir,
       blobs: options.blobs ?? { kind: "fs" },
+      ...(options.embedder === undefined ? {} : { embedder: options.embedder }),
+      ...(options.reranker === undefined ? {} : { reranker: options.reranker }),
       engines: options.components.shardEngines,
       jobs: options.components.jobs.definitions,
       consumers: [],
