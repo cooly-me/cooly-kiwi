@@ -56,10 +56,10 @@ const LOGIN_LIFETIME_SECONDS = 600;
  * Per installation, per minute, counting only requests the registered key signed; the
  * Worker limits everything unauthenticated per client IP before it reaches an object.
  */
-const RATE_LIMITS = {
-  token: { limit: 60, windowMs: 60_000 },
-  audit: { limit: 60, windowMs: 60_000 },
-} as const;
+const RATE_LIMITS = Object.freeze({
+  token: Object.freeze({ limit: 60, windowMs: 60_000 }),
+  audit: Object.freeze({ limit: 60, windowMs: 60_000 }),
+});
 const VERIFY_TIMEOUT_MS = 10_000;
 const VERIFY_MAX_BYTES = 8 * 1024;
 type RateBucket = keyof typeof RATE_LIMITS;

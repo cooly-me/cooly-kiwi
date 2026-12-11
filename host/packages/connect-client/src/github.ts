@@ -13,7 +13,7 @@ export interface GitHubEndpoints {
   web: string;
 }
 
-export const GITHUB_DOT_COM: GitHubEndpoints = { api: GITHUB_API, web: GITHUB_WEB };
+export const GITHUB_DOT_COM: GitHubEndpoints = Object.freeze({ api: GITHUB_API, web: GITHUB_WEB });
 
 const USER_AGENT = "kiwi-connect";
 

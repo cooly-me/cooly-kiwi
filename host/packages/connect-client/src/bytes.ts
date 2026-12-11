@@ -1,9 +1,7 @@
 import { ConnectError } from "./errors.js";
 
-const encoder = new TextEncoder();
-
 export function utf8Bytes(text: string): Uint8Array<ArrayBuffer> {
-  return Uint8Array.from(encoder.encode(text));
+  return Uint8Array.from(new TextEncoder().encode(text));
 }
 
 export function base64UrlEncode(bytes: Uint8Array): string {

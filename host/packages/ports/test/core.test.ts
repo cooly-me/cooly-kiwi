@@ -1,0 +1,268 @@
+import { describe, expect, it } from "vitest";
+import {
+  AiFailure,
+  GENESIS_CHAIN,
+  GatedEmbedder,
+  LaneGate,
+  PortError,
+  RPC_READS,
+  RPC_RELEASES,
+  releasesInterlock,
+  assertBlobPrefix,
+  RPC_VERSION,
+  Sha256,
+  TickDispatcher,
+  assertBlobKey,
+  assertRpcVersion,
+  chainHash,
+  cronOf,
+  cronsFor,
+  fromHex,
+  toArrayBuffer,
+  isDue,
+  merkleRoot,
+  mintToken,
+  normalizeVector,
+  parseToken,
+  receiptIsConsistent,
+  retryAfterMs,
+  retryDelay,
+  sealBatch,
+  sha256Hex,
+  toHex,
+  utf8,
+  verifyAuditBatches,
+} from "../src/index.js";
+import { ManualClock, SeededRandom } from "../src/testing/index.js";
+
+async function webSha256(bytes: Uint8Array): Promise<string> {
+  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", toArrayBuffer(bytes))));
+}
+
+describe("sha256", () => {
+  it("matches Web Crypto for every length around block boundaries", async () => {
+    for (const length of [0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 128, 1000, 100_003]) {
+      const bytes = Uint8Array.from({ length }, (_, i) => (i * 7 + length) % 256);
+      expect(sha256Hex(bytes)).toBe(await webSha256(bytes));
+    }
+  });
+
+  it("hashes incrementally in any split", async () => {
+    const bytes = Uint8Array.from({ length: 5000 }, (_, i) => i % 253);
+    const hasher = new Sha256();
+    for (const [from, to] of [
+      [0, 1],
+      [1, 63],
+      [63, 64],
+      [64, 200],
+      [200, 4999],
+      [4999, 5000],
+    ]) {
+      hasher.update(bytes.subarray(from, to));
+    }
+    expect(toHex(hasher.digest())).toBe(await webSha256(bytes));
+  });
+
+  it("knows the empty string", () => {
+    expect(sha256Hex("")).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  });
+});
+
+describe("audit chain", () => {
+  it("builds RFC 6962 Merkle roots", () => {
+    const a = utf8("a");
+    const b = utf8("b");
+    const c = utf8("c");
+    const leaf = (x: Uint8Array): Uint8Array => {
+      const bytes = new Uint8Array(x.length + 1);
+      bytes.set(x, 1);
+      return bytes;
+    };
+    const node = (l: string, r: string): string => {
+      const bytes = new Uint8Array(65);
+      bytes[0] = 1;
+      bytes.set(fromHex(l), 1);
+      bytes.set(fromHex(r), 33);
+      return sha256Hex(bytes);
+    };
+    const [la, lb, lc] = [a, b, c].map((x) => sha256Hex(leaf(x)));
+    expect(merkleRoot([a])).toBe(la);
+    expect(merkleRoot([a, b])).toBe(node(la ?? "", lb ?? ""));
+    expect(merkleRoot([a, b, c])).toBe(node(node(la ?? "", lb ?? ""), lc ?? ""));
+    expect(() => merkleRoot([])).toThrow();
+  });
+
+  it("chains batches and detects tampering", () => {
+    const b1 = { ...sealBatch([utf8("x")], 1, GENESIS_CHAIN), records: [utf8("x")] };
+    const b2 = {
+      ...sealBatch([utf8("y"), utf8("z")], 2, b1.chain),
+      records: [utf8("y"), utf8("z")],
+    };
+    expect(receiptIsConsistent(b2)).toBe(true);
+    expect(b2.chain).toBe(chainHash(b1.chain, b2.root, 2, 2));
+    expect(verifyAuditBatches([b1, b2], GENESIS_CHAIN, 1)).toBe(-1);
+    expect(
+      verifyAuditBatches([b1, { ...b2, records: [utf8("y"), utf8("Z")] }], GENESIS_CHAIN, 1),
+    ).toBe(1);
+    expect(verifyAuditBatches([b2], GENESIS_CHAIN, 1)).toBe(0);
+    expect(receiptIsConsistent({ ...b2, count: 3 })).toBe(false);
+  });
+});
+
+describe("tokens", () => {
+  it("mints tokens that parse back to the stored hash", () => {
+    const minted = mintToken(new SeededRandom(3));
+    expect(minted.token).toMatch(/^kiwi_[0-9a-f]{24}_[A-Za-z0-9_-]{43}$/);
+    expect(parseToken(minted.token)).toEqual({ id: minted.id, secretHash: minted.secretHash });
+    expect(parseToken(`${minted.token}x`)).toBeNull();
+    expect(parseToken("Bearer abc")).toBeNull();
+  });
+});
+
+describe("blob keys", () => {
+  it("accepts ordinary keys and refuses traversal", () => {
+    expect(() => assertBlobKey("segments/ab12.seg")).not.toThrow();
+    for (const bad of ["", "/a", "a/", "a//b", "a/../b", "..", "a b", "x".repeat(513)]) {
+      expect(() => assertBlobKey(bad)).toThrow(PortError);
+    }
+  });
+});
+
+describe("rpc versions", () => {
+  it("reads what it sends and refuses what it does not read", () => {
+    expect(RPC_READS).toContain(RPC_VERSION);
+    expect(() => assertRpcVersion({ v: RPC_VERSION })).not.toThrow();
+    expect(() => assertRpcVersion({ v: Math.max(...RPC_READS) + 1 })).toThrow(PortError);
+  });
+
+  it("lets every consecutive release run side by side (expand, then contract)", () => {
+    const last = RPC_RELEASES.at(-1);
+    expect(last?.sends).toBe(RPC_VERSION);
+    expect(last?.reads).toEqual(RPC_READS);
+    for (let i = 1; i < RPC_RELEASES.length; i++) {
+      const older = RPC_RELEASES[i - 1];
+      const newer = RPC_RELEASES[i];
+      if (older !== undefined && newer !== undefined) {
+        expect(releasesInterlock(older, newer), `${older.release} → ${newer.release}`).toBe(true);
+      }
+    }
+  });
+
+  it("catches a release that sends a version the previous one cannot read", () => {
+    const current = { release: "0.3.0", sends: 1, reads: [1] };
+    // A new Worker sending v2 to an object still on 0.3.0 would be refused mid-rollout.
+    expect(releasesInterlock(current, { release: "0.3.1", sends: 2, reads: [1, 2] })).toBe(false);
+    // Expand first (read 2, send 1), then contract (send 2).
+    const expand = { release: "0.3.1", sends: 1, reads: [1, 2] };
+    const contract = { release: "0.3.2", sends: 2, reads: [1, 2] };
+    expect(releasesInterlock(current, expand)).toBe(true);
+    expect(releasesInterlock(expand, contract)).toBe(true);
+  });
+});
+
+describe("blob prefixes", () => {
+  it("never leave the namespace", () => {
+    for (const ok of ["", "segments/", "segments/ab", "a/b/c"]) {
+      expect(() => assertBlobPrefix(ok)).not.toThrow();
+    }
+    for (const bad of ["..", "../", "a/../", "a/..", "./", "/a", "a//b", "a/./b"]) {
+      expect(() => assertBlobPrefix(bad), bad).toThrow(PortError);
+    }
+  });
+});
+
+describe("jobs", () => {
+  it("computes retry delays", () => {
+    expect(retryDelay({ limit: 3, delayMs: 100, backoff: "constant" }, 3)).toBe(100);
+    expect(retryDelay({ limit: 3, delayMs: 100, backoff: "linear" }, 3)).toBe(300);
+    expect(retryDelay({ limit: 3, delayMs: 100, backoff: "exponential" }, 3)).toBe(400);
+  });
+});
+
+describe("scheduler", () => {
+  it("lists the crons a deployment needs and fires due tasks only", async () => {
+    const seen: string[] = [];
+    const tasks = [
+      {
+        name: "reconcile",
+        periodMinutes: 5 as const,
+        run: async () => void seen.push("reconcile"),
+      },
+      { name: "gc", periodMinutes: 1440 as const, run: async () => void seen.push("gc") },
+    ];
+    expect(cronsFor(tasks)).toEqual(["*/5 * * * *", "0 0 * * *"]);
+    expect(isDue(5, Date.UTC(2026, 0, 1, 10, 15))).toBe(true);
+    expect(isDue(5, Date.UTC(2026, 0, 1, 10, 16))).toBe(false);
+    const dispatcher = new TickDispatcher(tasks);
+    await dispatcher.fire(Date.UTC(2026, 0, 1, 0, 0, 30));
+    expect(seen.sort()).toEqual(["gc", "reconcile"]);
+    seen.length = 0;
+    await dispatcher.fire(Date.UTC(2026, 0, 1), cronOf(1440));
+    expect(seen).toEqual(["gc"]);
+  });
+});
+
+describe("ai", () => {
+  it("normalises and truncates vectors", () => {
+    const vector = normalizeVector([3, 4, 12], 2);
+    expect([...vector]).toEqual([expect.closeTo(0.6, 6), expect.closeTo(0.8, 6)]);
+    expect(() => normalizeVector([0, 0], 2)).toThrow();
+    expect(() => normalizeVector([1], 2)).toThrow();
+  });
+
+  it("reads Retry-After in seconds and as a date", () => {
+    expect(retryAfterMs("3", 0)).toBe(3000);
+    expect(retryAfterMs(new Date(10_000).toUTCString(), 4_000)).toBe(6_000);
+    expect(retryAfterMs(null, 0)).toBeNull();
+    expect(retryAfterMs("soon", 0)).toBeNull();
+  });
+
+  it("caps backfill concurrency", async () => {
+    const clock = new ManualClock();
+    const gate = new LaneGate(clock, { backfillConcurrency: 1 });
+    let release: () => void = () => undefined;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const embedder = new GatedEmbedder(
+      {
+        model: "slow",
+        maxBatch: 10,
+        async embed(texts) {
+          await blocked;
+          return texts.map(() => [1, 0]);
+        },
+      },
+      2,
+      gate,
+    );
+    const first = embedder.embed(["a"], { kind: "document", lane: "backfill" });
+    expect(await embedder.embed(["b"], { kind: "document", lane: "backfill" })).toMatchObject({
+      status: "degraded",
+    });
+    expect((await gate.admit("query")).admitted).toBe(true);
+    release();
+    expect((await first).status).toBe("ok");
+    expect((await embedder.embed(["c"], { kind: "document", lane: "backfill" })).status).toBe("ok");
+  });
+
+  it("treats unknown transport errors as unavailable", async () => {
+    const embedder = new GatedEmbedder(
+      {
+        model: "broken",
+        maxBatch: 1,
+        async embed() {
+          throw new TypeError("network down");
+        },
+      },
+      2,
+      new LaneGate(new ManualClock()),
+    );
+    expect(await embedder.embed(["a"], { kind: "query", lane: "query" })).toEqual({
+      status: "degraded",
+      reason: "unavailable",
+      retryAfterMs: null,
+    });
+    expect(new AiFailure("quota", "x").reason).toBe("quota");
+  });
+});

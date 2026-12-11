@@ -1,10 +1,10 @@
 import { ConnectError, type ConnectErrorCode } from "@kiwi/connect-client";
 
-const BASE_HEADERS = {
+const BASE_HEADERS = Object.freeze({
   "cache-control": "no-store",
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
-};
+});
 
 export function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -13,7 +13,7 @@ export function json(body: unknown, status = 200, headers: Record<string, string
   });
 }
 
-const STATUS: Record<ConnectErrorCode, number> = {
+const STATUS: Readonly<Record<ConnectErrorCode, number>> = Object.freeze({
   invalid_request: 400,
   bad_signature: 401,
   expired: 401,
@@ -27,7 +27,7 @@ const STATUS: Record<ConnectErrorCode, number> = {
   device_flow_failed: 400,
   upstream: 502,
   misconfigured: 500,
-};
+});
 
 export interface Failure {
   ok: false;

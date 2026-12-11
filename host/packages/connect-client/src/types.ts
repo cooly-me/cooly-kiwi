@@ -1,12 +1,12 @@
 import { z } from "zod";
 
 /** The repository permissions installation tokens carry at most; no token ever exceeds them. */
-export const KIWI_TOKEN_PERMISSIONS = {
+export const KIWI_TOKEN_PERMISSIONS = Object.freeze({
   contents: "write",
   pull_requests: "write",
   checks: "write",
   metadata: "read",
-} as const satisfies Record<string, PermissionLevel>;
+} as const satisfies Record<string, PermissionLevel>);
 
 /**
  * Every permission the Kiwi GitHub App is created with: the token permissions, the
@@ -14,11 +14,11 @@ export const KIWI_TOKEN_PERMISSIONS = {
  * installation's organisation with the person's own token, which GitHub allows only to
  * Apps holding it) and the account permission `email_addresses: read` (sign-in).
  */
-export const KIWI_APP_PERMISSIONS = {
+export const KIWI_APP_PERMISSIONS = Object.freeze({
   ...KIWI_TOKEN_PERMISSIONS,
   members: "read",
   email_addresses: "read",
-} as const satisfies Record<string, PermissionLevel>;
+} as const satisfies Record<string, PermissionLevel>);
 
 export type PermissionLevel = "read" | "write";
 export type PermissionName = keyof typeof KIWI_TOKEN_PERMISSIONS;
@@ -67,12 +67,12 @@ export interface InstallationToken {
   repositories: RepositoryRef[] | "all";
 }
 
-export const SIGNAL_KINDS = [
+export const SIGNAL_KINDS = Object.freeze([
   "push",
   "pull_request",
   "installation",
   "installation_repositories",
-] as const;
+] as const);
 export type SignalKind = (typeof SIGNAL_KINDS)[number];
 
 const repositoryRefSchema = z.object({ id: z.number().int(), name: z.string() }).strict();
@@ -151,4 +151,4 @@ export interface Clock {
   now(): number;
 }
 
-export const systemClock: Clock = { now: () => Date.now() };
+export const systemClock: Clock = Object.freeze({ now: () => Date.now() });

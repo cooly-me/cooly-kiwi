@@ -32,11 +32,11 @@ export interface DeviceFlowOptions {
   fetch?: Fetch;
 }
 
-const headers = {
+const headers = Object.freeze({
   accept: "application/json",
   "content-type": "application/json",
   "user-agent": "kiwi-connect",
-};
+});
 
 /** POST /login/device/code: starts GitHub's device flow. */
 export async function startDeviceFlow(options: DeviceFlowOptions): Promise<DeviceAuthorization> {

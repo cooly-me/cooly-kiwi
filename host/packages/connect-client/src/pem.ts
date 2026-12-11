@@ -7,7 +7,7 @@ import { ConnectError } from "./errors.js";
  *
  *   SEQUENCE { INTEGER 0, SEQUENCE { OID rsaEncryption, NULL }, OCTET STRING { pkcs1 } }
  */
-const RSA_ALGORITHM_IDENTIFIER = Uint8Array.from([
+const RSA_ALGORITHM_IDENTIFIER: readonly number[] = Object.freeze([
   0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
 ]);
 
@@ -45,7 +45,10 @@ function pemBody(pem: string, label: string): Uint8Array<ArrayBuffer> | null {
 
 export function pkcs1ToPkcs8(pkcs1: Uint8Array): Uint8Array<ArrayBuffer> {
   const version = Uint8Array.of(0x02, 0x01, 0x00);
-  const info = derNode(0x30, concat(version, RSA_ALGORITHM_IDENTIFIER, derNode(0x04, pkcs1)));
+  const info = derNode(
+    0x30,
+    concat(version, Uint8Array.from(RSA_ALGORITHM_IDENTIFIER), derNode(0x04, pkcs1)),
+  );
   return Uint8Array.from(info);
 }
 

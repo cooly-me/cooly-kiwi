@@ -48,7 +48,7 @@ const SIGNAL_MAX_BYTES = 1024 * 1024;
 /** A cached installation token is reused until this long before it expires. */
 const TOKEN_REUSE_MARGIN_MS = 5 * 60 * 1000;
 
-const KNOWN_CODES = new Set<ConnectErrorCode>([
+const KNOWN_CODES: readonly string[] = Object.freeze([
   "invalid_request",
   "bad_signature",
   "expired",
@@ -61,10 +61,10 @@ const KNOWN_CODES = new Set<ConnectErrorCode>([
   "sign_in_failed",
   "upstream",
   "misconfigured",
-]);
+] satisfies ConnectErrorCode[]);
 
 function isKnownCode(code: string): code is ConnectErrorCode {
-  return KNOWN_CODES.has(code as ConnectErrorCode);
+  return KNOWN_CODES.includes(code);
 }
 
 /** Turns a Connect error answer into a `ConnectError` carrying Connect's code. */

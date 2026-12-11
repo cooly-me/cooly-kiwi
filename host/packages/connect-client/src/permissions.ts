@@ -7,7 +7,7 @@ import {
   type Permissions,
 } from "./types.js";
 
-const RANK: Record<PermissionLevel, number> = { read: 1, write: 2 };
+const RANK: Readonly<Record<PermissionLevel, number>> = Object.freeze({ read: 1, write: 2 });
 
 function isPermissionName(name: string): name is PermissionName {
   return Object.hasOwn(KIWI_TOKEN_PERMISSIONS, name);

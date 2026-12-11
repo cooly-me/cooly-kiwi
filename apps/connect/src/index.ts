@@ -49,7 +49,7 @@ function rateLimited(): Response {
 }
 
 /** Refusals a caller without valid credentials can provoke. */
-const UNAUTHENTICATED: ReadonlySet<ConnectErrorCode> = new Set<ConnectErrorCode>([
+const UNAUTHENTICATED: readonly ConnectErrorCode[] = Object.freeze([
   "invalid_request",
   "bad_signature",
   "expired",
@@ -66,7 +66,8 @@ const UNAUTHENTICATED: ReadonlySet<ConnectErrorCode> = new Set<ConnectErrorCode>
  * only authenticated requests, so failures never spend them.
  */
 async function refuse(env: Env, ip: string, f: Failure): Promise<Response> {
-  if (UNAUTHENTICATED.has(f.error) && !(await within(env.RL_AUTH_FAIL, ip))) return rateLimited();
+  if (UNAUTHENTICATED.includes(f.error) && !(await within(env.RL_AUTH_FAIL, ip)))
+    return rateLimited();
   return failureResponse(f);
 }
 
@@ -361,7 +362,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
 }
 
-export default {
+export default Object.freeze({
   async fetch(request, env): Promise<Response> {
     try {
       return await route(request, env);
@@ -369,4 +370,4 @@ export default {
       return errorResponse(error);
     }
   },
-} satisfies ExportedHandler<Env>;
+} satisfies ExportedHandler<Env>);
