@@ -183,6 +183,10 @@ pub struct Served {
     pub snapshot: std::rc::Rc<kiwi_engine::query::Snapshot>,
     pub layout: kiwi_engine::query::Layout,
     pub shards: Vec<kiwi_engine::query::ShardEngine>,
+    /// The shard holding a memtable, if any.
+    pub memtable: Option<usize>,
+    /// An older snapshot of the same lineage, served by one shard, for pinned citations.
+    pub pinned: Option<Box<Served>>,
 }
 
 impl Served {
@@ -217,7 +221,16 @@ impl Served {
             snapshot,
             layout,
             shards,
+            memtable: None,
+            pinned: None,
         }
+    }
+
+    /// Puts `rows` in shard 0's memtable.
+    pub fn with_memtable(mut self, rows: &[kiwi_engine::query::shard::MemtableRow]) -> Self {
+        self.shards[0].set_memtable(rows).unwrap();
+        self.memtable = Some(0);
+        self
     }
 
     /// The view of `principal` through `client` on `channel`.
@@ -230,6 +243,62 @@ impl Served {
         )
         .unwrap()
     }
+
+    /// The view of the pinned snapshot, under this snapshot's governance.
+    pub fn pinned_view(
+        &self,
+        principal: &str,
+        client: &str,
+        channel: &str,
+    ) -> Option<kiwi_engine::query::View> {
+        let pinned = self.pinned.as_ref()?;
+        Some(
+            kiwi_engine::query::view_of(
+                &pinned.snapshot.manifest,
+                &self.snapshot.manifest,
+                &kiwi_policy::Identity::new(principal, client, channel),
+            )
+            .unwrap(),
+        )
+    }
+}
+
+/// How a test asks.
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    /// Embed queries and scan vectors.
+    pub dense: bool,
+    /// Show hidden atoms as stubs.
+    pub stub: bool,
+    /// Rerank the top ten with a deterministic reranker (by passage length).
+    pub rerank: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            dense: true,
+            stub: false,
+            rerank: false,
+        }
+    }
+}
+
+/// What the ports were given.
+#[derive(Debug, Default)]
+pub struct Ports {
+    pub embedded: std::cell::RefCell<Vec<String>>,
+    pub reranked: std::cell::RefCell<Vec<String>>,
+}
+
+/// A local plugin the example policy lets read everything.
+pub fn local_plugin(name: &str) -> EmbedderSpec {
+    EmbedderSpec {
+        name: name.into(),
+        model: "m1".into(),
+        dims: 256,
+        network: false,
+    }
 }
 
 /// Answers `tool` over `served` for a view per corpus: the answer's JSON, or the
@@ -240,7 +309,7 @@ pub fn ask(
     views: &[kiwi_engine::query::View],
     tool: &kiwi_engine::query::Tool<'_>,
 ) -> String {
-    ask_with(served, views, tool, true)
+    ask_opts(served, views, tool, Options::default(), None)
 }
 
 /// [`ask`], with the dense tier only when `dense`.
@@ -250,33 +319,112 @@ pub fn ask_with(
     tool: &kiwi_engine::query::Tool<'_>,
     dense: bool,
 ) -> String {
+    ask_opts(
+        served,
+        views,
+        tool,
+        Options {
+            dense,
+            ..Options::default()
+        },
+        None,
+    )
+}
+
+/// [`ask`] with options, recording what the ports were given.
+pub fn ask_opts(
+    served: &[&Served],
+    views: &[kiwi_engine::query::View],
+    tool: &kiwi_engine::query::Tool<'_>,
+    options: Options,
+    ports: Option<&Ports>,
+) -> String {
     let corpora: Vec<kiwi_engine::query::Corpus<'_>> = served
         .iter()
         .zip(views)
-        .map(|(s, view)| kiwi_engine::query::Corpus {
-            snapshot: &s.snapshot,
-            layout: &s.layout,
-            view: view.clone(),
-            config: kiwi_engine::query::QueryConfig::default(),
-            embedder: dense
-                .then(|| kiwi_engine::query::embedder_view(&s.snapshot.manifest, &embedder("m1")).unwrap()),
-            reranker: None,
+        .map(|(s, view)| {
+            let manifest = &s.snapshot.manifest;
+            let embedder = manifest.embedder.as_ref().filter(|_| options.dense).map(|e| {
+                kiwi_engine::query::embedder_view(
+                    manifest,
+                    &EmbedderSpec {
+                        name: e.name.clone(),
+                        model: e.model.clone(),
+                        dims: e.dims,
+                        network: e.network,
+                    },
+                )
+                .unwrap()
+            });
+            let mut config = kiwi_engine::query::QueryConfig::default();
+            if options.stub {
+                config.hidden = kiwi_engine::query::HiddenMode::Stub;
+            }
+            if options.rerank {
+                config.rerank_top_k = 10;
+                config.rerank_margin = f64::INFINITY;
+            }
+            kiwi_engine::query::Corpus {
+                snapshot: &s.snapshot,
+                layout: &s.layout,
+                view: view.clone(),
+                config,
+                embedder,
+                reranker: options
+                    .rerank
+                    .then(|| kiwi_engine::query::embedder_view(manifest, &local_plugin("rerank")).unwrap()),
+                memtable: s.memtable,
+            }
         })
         .collect();
     let embed = |texts: &[String]| -> Result<Vec<Vec<f32>>, String> {
+        if let Some(ports) = ports {
+            ports.embedded.borrow_mut().extend(texts.iter().cloned());
+        }
         Ok(texts
             .iter()
             .map(|t| kiwi_engine::query::embed::hash_embed(t))
             .collect())
     };
+    let rerank = |_: &str, passages: &[String]| -> Result<Vec<f32>, String> {
+        if let Some(ports) = ports {
+            ports.reranked.borrow_mut().extend(passages.iter().cloned());
+        }
+        Ok(passages.iter().map(|p| p.len() as f32).collect())
+    };
     let mut cluster =
         kiwi_engine::query::LocalCluster::new(served.iter().map(|s| s.shards.iter().collect()).collect());
+    if let Some(pinned) = served.first().and_then(|s| s.pinned.as_ref()) {
+        cluster.pinned = pinned.shards.iter().collect();
+    }
     cluster.embed = Some(&embed);
+    cluster.rerank = Some(&rerank);
     match kiwi_engine::query::run(&corpora, tool, &mut cluster) {
         Ok(answer) => answer.json,
         Err(kiwi_engine::query::Stop::Invalid(message)) => format!("invalid: {message}"),
         Err(other) => panic!("{other:?}"),
     }
+}
+
+/// A resource call on `served`'s first corpus, with its pinned snapshot when it has one.
+pub fn resource<'a>(
+    served: &'a Served,
+    view: Option<kiwi_engine::query::View>,
+    uri: &str,
+) -> kiwi_engine::query::Tool<'a> {
+    let pinned = match (&served.pinned, view) {
+        (Some(pinned), Some(view)) => Some(kiwi_engine::query::Pinned {
+            corpus: 0,
+            snapshot: &pinned.snapshot,
+            layout: &pinned.layout,
+            view,
+        }),
+        _ => None,
+    };
+    kiwi_engine::query::Tool::Resource(
+        kiwi_engine::query::api::ResourceRequest { uri: uri.into() },
+        pinned,
+    )
 }
 
 /// The tool calls the leak, federation and equivalence suites ask: searches (with the
@@ -403,29 +551,177 @@ pub fn assemble_compiled(
     commit: &str,
     as_of: &str,
 ) -> (Manifest, MemoryBlocks) {
-    let blocks = MemoryBlocks::new();
-    let assembled = kiwi_engine::assemble(kiwi_engine::AssembleInput {
-        previous: None,
-        blocks: &blocks,
-        full: false,
-        source: SourceKind::Git,
-        commit: commit.to_owned(),
-        as_of: as_of.to_owned(),
-        governance,
-        files,
-        docs,
-        removed: Vec::new(),
-        embedder: Some(embedder("m1")),
-        vectors: &HashVectors,
-        records: None,
-        merge: MergePolicy::default(),
-    })
-    .unwrap();
+    let (manifests, blocks) = assemble_layers(governance, vec![docs], files, commit, as_of, embedder("m1"));
+    (manifests.into_iter().last().unwrap(), blocks)
+}
+
+/// A snapshot assembled layer by layer: the first layer is the base, each next one a
+/// delta on it, never merged. Returns the manifest after each layer and every segment.
+pub fn assemble_layers(
+    governance: &kiwi_engine::Governance,
+    layers: Vec<Vec<kiwi_engine::CompiledInput>>,
+    files: Vec<(String, String)>,
+    commit: &str,
+    as_of: &str,
+    embedder: EmbedderSpec,
+) -> (Vec<Manifest>, MemoryBlocks) {
     let mut blocks = MemoryBlocks::new();
-    if let Some((_, bytes)) = assembled.segment {
-        blocks.insert(bytes);
+    let mut manifests: Vec<Manifest> = Vec::new();
+    for (i, docs) in layers.into_iter().enumerate() {
+        let assembled = kiwi_engine::assemble(kiwi_engine::AssembleInput {
+            previous: manifests.last(),
+            blocks: &blocks,
+            full: false,
+            source: SourceKind::Git,
+            commit: if i == 0 {
+                format!("{commit}0")
+            } else {
+                commit.to_owned()
+            },
+            as_of: as_of.to_owned(),
+            governance,
+            files: files.clone(),
+            docs,
+            removed: Vec::new(),
+            embedder: Some(embedder.clone()),
+            vectors: &HashVectors,
+            records: None,
+            merge: MergePolicy {
+                max_deltas: 16,
+                max_dead_permille: 1000,
+            },
+        })
+        .unwrap();
+        if let Some((_, bytes)) = assembled.segment {
+            blocks.insert(bytes);
+        }
+        manifests.push(assembled.manifest);
     }
-    (assembled.manifest, blocks)
+    (manifests, blocks)
+}
+
+/// The memtable row of a compiled record, with its vectors from the test embedder.
+pub fn record_row(
+    input: &kiwi_engine::CompiledInput,
+    governance: &kiwi_engine::Governance,
+    embedder: &EmbedderSpec,
+    version: u64,
+) -> kiwi_engine::query::shard::MemtableRow {
+    let mut vectors = Vec::new();
+    for passage in kiwi_engine::passages(&input.doc, governance, embedder) {
+        let hash = kiwi_core::ids::unhex::<32>(&passage.hash).unwrap();
+        if let Some(vector) = HashVectors.vector(&hash) {
+            vectors.extend_from_slice(&hash);
+            vectors.extend_from_slice(&(vector.len() as u32).to_le_bytes());
+            for v in vector {
+                vectors.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    kiwi_engine::query::shard::MemtableRow {
+        path: format!("{}.md", input.doc.path),
+        version,
+        deleted: false,
+        body: Some(input.doc.encode()),
+        vector: Some(vectors),
+    }
+}
+
+/// How a layered fixture is cut.
+#[derive(Debug, Clone, Default)]
+pub struct Layering<'a> {
+    /// Leave out what this identity may not read.
+    pub strip: Option<&'a kiwi_policy::Identity>,
+    /// Paths (with `.md`) served from the memtable; the snapshot holds older versions of
+    /// them (with one more line), which the memtable replaces.
+    pub records: &'a [&'a str],
+    /// Paths (with `.md`) the memtable deletes.
+    pub deleted: &'a [&'a str],
+    /// The seed of the shard layout.
+    pub seed: u64,
+}
+
+/// `repo` served as a base and two deltas spread over up to three shards at random,
+/// with a memtable on shard 0 and the base as the pinned snapshot (commit
+/// `{commit}0`).
+pub fn serve_layered(repo: &Repo, commit: &str, layering: &Layering<'_>) -> Served {
+    let embedder = local_plugin("embed");
+    let (governance, docs, files) = compiled(repo);
+    let cut = |input: kiwi_engine::CompiledInput| -> Option<kiwi_engine::CompiledInput> {
+        let Some(identity) = layering.strip else {
+            return Some(input);
+        };
+        let gate = governance.gate.as_ref()?;
+        let doc = strip(input.doc, |chain| gate.allows_chain(identity, chain).unwrap())?;
+        Some(kiwi_engine::CompiledInput { doc, ..input })
+    };
+    let mut older = repo.clone();
+    for path in layering.records {
+        if let Some(text) = older.files.get(*path).cloned() {
+            older.set(
+                path,
+                format!("{text}\nThis draft line was replaced by the record.\n"),
+            );
+        }
+    }
+    let (_, older_docs, _) = compiled(&older);
+    let is_record = |path: &str| {
+        layering
+            .records
+            .iter()
+            .any(|r| r.strip_suffix(".md") == Some(path))
+    };
+    let mut layers: Vec<Vec<kiwi_engine::CompiledInput>> = vec![Vec::new(), Vec::new(), Vec::new()];
+    let mut rows = Vec::new();
+    for (input, old) in docs.into_iter().zip(older_docs) {
+        let record = is_record(&input.doc.path);
+        let in_snapshot = if record { old } else { input.clone() };
+        // A document's layer follows from its path, so adding one moves no other.
+        let layer = usize::from(blake3::hash(input.doc.path.as_bytes()).as_bytes()[0]) % 3;
+        if let Some(kept) = cut(in_snapshot) {
+            layers[layer].push(kept);
+        }
+        if record {
+            match cut(input.clone()) {
+                Some(kept) => rows.push(record_row(&kept, &governance, &embedder, 7)),
+                None => rows.push(kiwi_engine::query::shard::MemtableRow {
+                    path: format!("{}.md", input.doc.path),
+                    version: 7,
+                    deleted: true,
+                    body: None,
+                    vector: None,
+                }),
+            }
+        }
+    }
+    for path in layering.deleted {
+        rows.push(kiwi_engine::query::shard::MemtableRow {
+            path: (*path).to_owned(),
+            version: 9,
+            deleted: true,
+            body: None,
+            vector: None,
+        });
+    }
+    let (manifests, blocks) = assemble_layers(&governance, layers, files, commit, "2026-11-23", embedder);
+    let current = manifests.last().unwrap();
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); 3];
+    for segment in 0..current.segments.len() {
+        let pick = (layering
+            .seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(segment as u64 * 1442695040888963407)
+            >> 33)
+            % 3;
+        groups[pick as usize].push(segment);
+    }
+    groups.retain(|g| !g.is_empty());
+    let mut served = Served::new(current, &blocks, &groups);
+    if !rows.is_empty() {
+        served = served.with_memtable(&rows);
+    }
+    served.pinned = Some(Box::new(Served::new(&manifests[0], &blocks, &[])));
+    served
 }
 
 /// A compiled document without the atoms `readable` refuses (and everything under
@@ -475,35 +771,29 @@ pub fn strip(
     Some(doc)
 }
 
-/// Two shards when a snapshot has two segments or more, else one.
-pub fn halves(manifest: &Manifest) -> Vec<Vec<usize>> {
-    let n = manifest.segments.len();
-    if n < 2 {
-        return Vec::new();
-    }
-    vec![(0..n / 2).collect(), (n / 2..n).collect()]
-}
-
-/// A fresh snapshot of `repo` as commit `commit`, served by two shards when it can be.
+/// `repo` as commit `commit`, layered and spread over shards at random.
 pub fn serve(repo: &Repo, commit: &str) -> Served {
-    let (governance, docs, files) = compiled(repo);
-    let (manifest, blocks) = assemble_compiled(&governance, docs, files, commit, "2026-11-23");
-    Served::new(&manifest, &blocks, &halves(&manifest))
+    serve_layered(
+        repo,
+        commit,
+        &Layering {
+            seed: 1,
+            ..Layering::default()
+        },
+    )
 }
 
-/// A fresh snapshot of `repo` without every atom `identity` may not read.
+/// [`serve`] without every atom `identity` may not read, on another layout.
 pub fn serve_stripped(repo: &Repo, commit: &str, identity: &kiwi_policy::Identity) -> Served {
-    let (governance, docs, files) = compiled(repo);
-    let gate = governance.gate.as_ref().unwrap();
-    let docs = docs
-        .into_iter()
-        .filter_map(|input| {
-            let doc = strip(input.doc, |chain| gate.allows_chain(identity, chain).unwrap())?;
-            Some(kiwi_engine::CompiledInput { doc, ..input })
-        })
-        .collect();
-    let (manifest, blocks) = assemble_compiled(&governance, docs, files, commit, "2026-11-23");
-    Served::new(&manifest, &blocks, &halves(&manifest))
+    serve_layered(
+        repo,
+        commit,
+        &Layering {
+            strip: Some(identity),
+            seed: 2,
+            ..Layering::default()
+        },
+    )
 }
 
 /// What an answer says on its own, without the ids the caller asked for echoed back

@@ -11,6 +11,14 @@
 //!    served by two shards, so the scatter runs too.
 //! 3. Canary: a section no principal may ever read, added to the corpus, changes no
 //!    byte of any answer to anyone.
+//! 4. Stubs: in stub mode, answers name hidden atoms' owners and counts, never their
+//!    words.
+//!
+//! The corpora are served as a base and two deltas spread over shards at random (the
+//! stripped twin on another layout), with records in a memtable that replace older
+//! snapshot versions and delete a document, and an older snapshot pinned for citations.
+//! Searches run with the dense tier and a reranker; the reranker is never given a word
+//! of a hidden section.
 //!
 //! The corpus is the example corpus plus adversarial documents: a hidden document whose
 //! id and title equal visible keys, a hidden amendment of a visible ADR, a hidden
@@ -139,37 +147,74 @@ fn corpus() -> Repo {
     repo
 }
 
+/// The commit the fixtures are built as; their base is `{COMMIT}0`, the pinned snapshot.
+const COMMIT: &str = "abcdef1234";
+
+/// Records the memtable serves (their older versions in the snapshot), and the one it
+/// deletes.
+const RECORDS: [&str; 3] = ["product/checkout/notes.md", "vision.md", "finance/terms.md"];
+const DELETED: [&str; 1] = ["adr/adr-002-kafka.md"];
+
+fn layering<'a>(identity: Option<&'a Identity>, seed: u64) -> Layering<'a> {
+    Layering {
+        strip: identity,
+        records: &RECORDS,
+        deleted: &DELETED,
+        seed,
+    }
+}
+
 fn stripped(repo: &Repo, identity: &Identity) -> Served {
-    serve_stripped(repo, "c1", identity)
+    serve_layered(repo, COMMIT, &layering(Some(identity), 2))
 }
 
 fn full(repo: &Repo) -> Served {
-    serve(repo, "c1")
+    serve_layered(repo, COMMIT, &layering(None, 1))
 }
 
 /// Every answer of the battery, each followed by the answer of the call it says to
-/// make next (`more.next`, `next`).
-fn answers(served: &Served, view: &kiwi_engine::query::View, tools: &[Tool<'static>]) -> Vec<String> {
+/// make next (`more.next`, `next`), then the atom resource of each id at the current
+/// snapshot and at the pinned one.
+fn answers(
+    served: &Served,
+    view: &kiwi_engine::query::View,
+    pinned_view: Option<kiwi_engine::query::View>,
+    tools: &[Tool<'static>],
+    ids: &[String],
+    options: Options,
+    ports: Option<&Ports>,
+) -> Vec<String> {
+    let ask = |tool: &Tool<'_>| ask_opts(&[served], std::slice::from_ref(view), tool, options, ports);
     let mut out = Vec::new();
     for tool in tools {
-        let answer = ask(&[served], std::slice::from_ref(view), tool);
+        let answer = ask(tool);
         let value: serde_json::Value = serde_json::from_str(&answer).unwrap_or_default();
         out.push(answer);
         if let Some(next) = value.pointer("/more/next") {
             let next: ReadRequest = serde_json::from_value(next.clone()).unwrap();
-            out.push(ask(&[served], std::slice::from_ref(view), &Tool::Read(next)));
+            out.push(ask(&Tool::Read(next)));
         }
         if let Some(next) = value.get("next") {
             let next: SearchRequest = serde_json::from_value(next.clone()).unwrap();
-            out.push(ask(&[served], std::slice::from_ref(view), &Tool::Search(next)));
+            out.push(ask(&Tool::Search(next)));
         }
+    }
+    for id in ids {
+        out.push(ask(&resource(
+            served,
+            None,
+            &format!("kiwi://atom/{id}@{COMMIT}"),
+        )));
+        out.push(ask(&resource(
+            served,
+            pinned_view.clone(),
+            &format!("kiwi://atom/{id}@{COMMIT}0"),
+        )));
     }
     out
 }
 
-fn tools(principals: &Principals) -> Vec<Tool<'static>> {
-    let questions: Questions = serde_yaml_ng::from_str(&bench("questions.yaml")).unwrap();
-    let searches: Vec<Vec<String>> = questions.questions.into_iter().map(|q| q.queries).collect();
+fn ids(principals: &Principals) -> Vec<String> {
     let mut ids: BTreeSet<String> = principals
         .principals
         .iter()
@@ -180,16 +225,33 @@ fn tools(principals: &Principals) -> Vec<Tool<'static>> {
             "Saga",
             "ADR-005",
             "ADR-006",
+            "ADR-002",
             "ADR-090",
             "BOM-1",
             "CHK-NOTES",
             "product/checkout/notes#overview",
+            "product/checkout/notes#margin-notes",
             "finance/terms",
+            "finance/terms#payout-batch",
         ]
         .map(str::to_owned),
     );
-    let ids: Vec<String> = ids.into_iter().collect();
-    let mut literals: Vec<&str> = vec!["idempotency", "the", "## ", "ADR-005", "appears here"];
+    ids.into_iter().collect()
+}
+
+fn tools(principals: &Principals) -> Vec<Tool<'static>> {
+    let questions: Questions = serde_yaml_ng::from_str(&bench("questions.yaml")).unwrap();
+    let searches: Vec<Vec<String>> = questions.questions.into_iter().map(|q| q.queries).collect();
+    let ids = ids(principals);
+    let mut literals: Vec<&str> = vec![
+        "idempotency",
+        "the",
+        "## ",
+        "ADR-005",
+        "appears here",
+        "draft line",
+        "a",
+    ];
     literals.extend(ADVERSARIAL.iter().map(|(w, _)| *w));
     literals.extend(principals.canaries.iter().map(|c| c.word.as_str()));
     let mut tools = battery(&searches, &ids, &literals);
@@ -206,21 +268,59 @@ fn tools(principals: &Principals) -> Vec<Tool<'static>> {
     tools
 }
 
+/// The words of sections `case` may not read.
+fn unreadable_words(
+    case: &Case,
+    readable: impl Fn(&str) -> bool,
+    canaries: &[(String, String)],
+) -> Vec<String> {
+    let agent_reaches = |word: &str| match case.client.as_str() {
+        "claude-code" | "cursor" => true,
+        "summarizer" => word == "Larkspurrow",
+        _ => false,
+    };
+    let mut words: Vec<String> = ADVERSARIAL
+        .iter()
+        .filter(|(word, audience)| !(agent_reaches(word) && audience.contains(&case.principal.as_str())))
+        .map(|(word, _)| (*word).to_owned())
+        .collect();
+    words.extend(
+        canaries
+            .iter()
+            .filter(|(_, section)| !readable(section))
+            .map(|(word, _)| word.clone()),
+    );
+    words
+}
+
 #[test]
 fn hidden_content_changes_no_answer() {
     let principals: Principals = serde_yaml_ng::from_str(&bench("principals.yaml")).unwrap();
     let repo = corpus();
     let full = full(&repo);
+    assert!(full.shards.len() >= 2, "the fixture is served by several shards");
+    assert!(
+        full.snapshot.manifest.segments.len() >= 3,
+        "a base and two deltas"
+    );
     let tools = tools(&principals);
+    let ids = ids(&principals);
     let canaries: Vec<(String, String)> = principals
         .canaries
         .iter()
         .map(|c| (c.word.clone(), c.section.clone()))
         .collect();
+    let options = Options {
+        dense: true,
+        stub: false,
+        rerank: true,
+    };
     for case in &principals.principals {
         let identity = Identity::new(&case.principal, &case.client, &case.channel);
         let view = full.view(&case.principal, &case.client, &case.channel);
-        let got = answers(&full, &view, &tools);
+        let pinned_view = full.pinned_view(&case.principal, &case.client, &case.channel);
+        let ports = Ports::default();
+        let got = answers(&full, &view, pinned_view, &tools, &ids, options, Some(&ports));
         let said: Vec<String> = got.iter().map(|a| said(a)).collect();
         // Disclosure.
         let readable = |id: &str| {
@@ -248,29 +348,37 @@ fn hidden_content_changes_no_answer() {
                 );
             }
         }
-        let agent_reaches = |word: &str| match case.client.as_str() {
-            "claude-code" | "cursor" => true,
-            "summarizer" => word == "Larkspurrow",
-            _ => false,
-        };
-        for (word, audience) in ADVERSARIAL {
-            if !(agent_reaches(word) && audience.contains(&case.principal.as_str())) {
-                for answer in &said {
-                    assert!(!answer.contains(word), "{} read {word}: {answer}", case.principal);
-                }
+        let words = unreadable_words(case, readable, &canaries);
+        let reranked = ports.reranked.borrow();
+        assert!(!reranked.is_empty(), "the reranker ran");
+        for word in &words {
+            for answer in &said {
+                assert!(
+                    !answer.contains(word.as_str()),
+                    "{} read {word}: {answer}",
+                    case.principal
+                );
+            }
+            // The embedder is given only the caller's own queries; the reranker only
+            // passages of atoms the caller reads.
+            for passage in reranked.iter() {
+                assert!(
+                    !passage.contains(word.as_str()),
+                    "the reranker was given {word}: {passage}"
+                );
             }
         }
-        for (word, section) in &canaries {
-            if !readable(section) {
-                for answer in &said {
-                    assert!(!answer.contains(word.as_str()), "{} read {word}", case.principal);
-                }
-            }
+        // The draft lines the memtable replaced are gone for everyone, except from
+        // citations of the pinned snapshot, which still held them.
+        let pinned = format!("@{COMMIT}0\"");
+        for answer in said.iter().filter(|a| !a.contains(&pinned)) {
+            assert!(!answer.contains("This draft line"), "{answer}");
         }
-        // Non-interference.
+        // Non-interference, on another layout.
         let twin = stripped(&repo, &identity);
         let twin_view = twin.view(&case.principal, &case.client, &case.channel);
-        let expected = answers(&twin, &twin_view, &tools);
+        let twin_pinned = twin.pinned_view(&case.principal, &case.client, &case.channel);
+        let expected = answers(&twin, &twin_view, twin_pinned, &tools, &ids, options, None);
         assert_eq!(got.len(), expected.len());
         for (i, (a, b)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(
@@ -280,6 +388,54 @@ fn hidden_content_changes_no_answer() {
             );
         }
     }
+}
+
+#[test]
+fn stubs_name_owners_and_nothing_else() {
+    let principals: Principals = serde_yaml_ng::from_str(&bench("principals.yaml")).unwrap();
+    let repo = corpus();
+    let full = full(&repo);
+    let tools = tools(&principals);
+    let ids = ids(&principals);
+    let canaries: Vec<(String, String)> = principals
+        .canaries
+        .iter()
+        .map(|c| (c.word.clone(), c.section.clone()))
+        .collect();
+    let options = Options {
+        dense: true,
+        stub: true,
+        rerank: false,
+    };
+    let mut stubs = 0;
+    for case in &principals.principals {
+        let view = full.view(&case.principal, &case.client, &case.channel);
+        let pinned_view = full.pinned_view(&case.principal, &case.client, &case.channel);
+        let got = answers(&full, &view, pinned_view, &tools, &ids, options, None);
+        stubs += got.iter().filter(|a| a.contains("hidden by policy")).count();
+        let readable = |id: &str| {
+            !ask(
+                &[&full],
+                std::slice::from_ref(&view),
+                &Tool::Read(ReadRequest {
+                    ids: vec![id.to_owned()],
+                    level: Some(Level::L0),
+                    ..ReadRequest::default()
+                }),
+            )
+            .contains("not_found")
+        };
+        for word in unreadable_words(case, readable, &canaries) {
+            for answer in got.iter().map(|a| said(a)) {
+                assert!(
+                    !answer.contains(word.as_str()),
+                    "{} read {word}: {answer}",
+                    case.principal
+                );
+            }
+        }
+    }
+    assert!(stubs > 0, "stub mode showed stubs");
 }
 
 #[test]
@@ -299,14 +455,24 @@ fn a_never_readable_section_changes_no_byte() {
     );
     let (a, b) = (full(&repo), full(&canary));
     let tools = tools(&principals);
+    let ids = ids(&principals);
     for case in &principals.principals {
         let (va, vb) = (
             a.view(&case.principal, &case.client, &case.channel),
             b.view(&case.principal, &case.client, &case.channel),
         );
+        let (pa, pb) = (
+            a.pinned_view(&case.principal, &case.client, &case.channel),
+            b.pinned_view(&case.principal, &case.client, &case.channel),
+        );
+        let options = Options {
+            dense: true,
+            stub: false,
+            rerank: true,
+        };
         assert_eq!(
-            answers(&a, &va, &tools),
-            answers(&b, &vb, &tools),
+            answers(&a, &va, pa, &tools, &ids, options, None),
+            answers(&b, &vb, pb, &tools, &ids, options, None),
             "{}",
             case.principal
         );
