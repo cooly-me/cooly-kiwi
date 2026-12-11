@@ -1,0 +1,23 @@
+{
+  "name": "@kiwi/adapter-cloudflare",
+  "version": "0.3.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@kiwi/ports": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "0.12.21",
+    "@cloudflare/workers-types": "^4.20260310.0",
+    "vitest": "^3.2.4",
+    "wrangler": "4.72.0"
+  }
+}

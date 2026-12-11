@@ -1,0 +1,17 @@
+{
+  "name": "kiwi-adapter-test",
+  "main": "./worker.ts",
+  "compatibility_date": "2026-03-01",
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "KIWI_SHARD", "class_name": "ShardDO" },
+      { "name": "KIWI_CORPUS", "class_name": "CorpusDO" },
+    ],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ShardDO", "CorpusDO"] }],
+  "r2_buckets": [{ "binding": "KIWI_BLOBS", "bucket_name": "kiwi-test-blobs" }],
+  "kv_namespaces": [{ "binding": "KIWI_OAUTH_KV", "id": "kiwi-test-oauth" }],
+  "queues": { "producers": [{ "binding": "KIWI_EVENTS", "queue": "kiwi-test-events" }] },
+  "workflows": [{ "binding": "KIWI_JOBS", "name": "kiwi-test-jobs", "class_name": "KiwiJobs" }],
+}

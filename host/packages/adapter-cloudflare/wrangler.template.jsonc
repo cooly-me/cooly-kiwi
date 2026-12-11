@@ -1,0 +1,31 @@
+// The bindings of a Kiwi Worker on Cloudflare (KiwiEnv in src/env.ts). One Worker holds the
+// server and every class: the Worker entry exports `ShardDO` (createShardDO), `CorpusDO` and
+// `KiwiJobs` (createJobWorkflow), and handles `queue` with QueueEventBus.handleBatch and
+// `scheduled` with CronScheduler.scheduled. `triggers.crons` lists CronScheduler.triggers.
+{
+  "name": "kiwi",
+  "main": "./src/worker.ts",
+  "compatibility_date": "2026-03-01",
+  // CIMD fetches client metadata documents from the public internet only; calls to Kiwi's
+  // own objects and services go through bindings, which this flag does not affect.
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": true } },
+  "durable_objects": {
+    "bindings": [
+      { "name": "KIWI_SHARD", "class_name": "ShardDO" },
+      { "name": "KIWI_CORPUS", "class_name": "CorpusDO" },
+    ],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ShardDO", "CorpusDO"] }],
+  "r2_buckets": [{ "binding": "KIWI_BLOBS", "bucket_name": "kiwi-blobs" }],
+  "kv_namespaces": [{ "binding": "KIWI_OAUTH_KV" }],
+  "queues": {
+    "producers": [{ "binding": "KIWI_EVENTS", "queue": "kiwi-events" }],
+    // max_retries is above the bus's maxAttempts (8), so Kiwi dead-letters to R2 itself.
+    "consumers": [{ "queue": "kiwi-events", "max_batch_size": 100, "max_retries": 10 }],
+  },
+  "workflows": [{ "binding": "KIWI_JOBS", "name": "kiwi-jobs", "class_name": "KiwiJobs" }],
+  "ai": { "binding": "KIWI_AI" },
+  "analytics_engine_datasets": [{ "binding": "KIWI_METRICS", "dataset": "kiwi_metrics" }],
+  "triggers": { "crons": ["*/5 * * * *", "0 0 * * *"] },
+}
