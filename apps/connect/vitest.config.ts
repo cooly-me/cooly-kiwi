@@ -15,6 +15,9 @@ const signingKey = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey
 export default defineWorkersConfig({
   test: {
     include: ["test/**/*.test.ts"],
+    // Several tests send dozens of requests through workerd to exercise rate limits; on a
+    // shared CI runner that takes longer than vitest's default 5 s.
+    testTimeout: 30_000,
     poolOptions: {
       workers: {
         singleWorker: true,
