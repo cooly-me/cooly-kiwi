@@ -25,7 +25,9 @@ describe("wrangler template", () => {
       expect(text).toContain(`"${binding}"`);
     }
     expect(config.compatibility_flags).toContain("global_fetch_strictly_public");
-    expect(config.migrations).toEqual([{ tag: "v1", new_sqlite_classes: ["ShardDO", "CorpusDO"] }]);
+    expect(config.migrations).toEqual([
+      { tag: "v1", new_sqlite_classes: ["ShardDO", "CorpusDO", "JobIndexDO", "AiGateDO"] },
+    ]);
   });
 
   it("keeps the test Worker's bindings the same names", () => {

@@ -18,6 +18,7 @@ import {
   type JsonValue,
 } from "@kiwi/ports";
 import type { KiwiEnv } from "./env.js";
+import { JobIndex, statusOf } from "./job-index.js";
 
 /** Marks a step outcome that fails the job without retries. */
 const FATAL = "\u0000kiwi:fatal:";
@@ -62,6 +63,9 @@ export function createJobWorkflow(
         id,
         step: async (name, fn, options) => {
           assertStepName(name);
+          if (name.startsWith("kiwi:")) {
+            throw new NonRetryableError(`step names starting with "kiwi:" are reserved`);
+          }
           if (used.has(name)) {
             throw new NonRetryableError(`step ${name} ran twice in one run`);
           }
@@ -92,31 +96,46 @@ export function createJobWorkflow(
           return recorded;
         },
       };
+      const index = new JobIndex(this.env.KIWI_JOB_INDEX);
+      const record = (outcome: { output: string } | { error: string }): Promise<string> =>
+        step.do(RECORD_STEP, async () => {
+          await index.finish(id, outcome);
+          return "recorded";
+        });
+      let output: string;
       try {
-        const output = await definition.run(input, context);
+        output = await definition.run(input, context);
         assertStepOutput(output);
-        return output;
       } catch (error) {
-        // Steps have already retried; the job fails with the step's own message. Workflows
-        // reports an error named or worded as a NonRetryableError without its message.
-        throw new Error(
-          (error instanceof Error ? error.message : errorMessage(error)).replace(
-            /^(?:(?:NonRetryable)?Error: )+/,
-            "",
-          ),
+        const message = (error instanceof Error ? error.message : errorMessage(error)).replace(
+          /^(?:(?:NonRetryable)?Error: )+/,
+          "",
         );
+        await record({ error: message });
+        throw new Error(message);
       }
+      await record({ output });
+      return output;
     }
   };
 }
 
-/** The job runner over a Workflow binding. */
+/** The step that writes a job's outcome to its durable record. */
+const RECORD_STEP = "kiwi:record";
+
+/**
+ * The job runner over a Workflow binding and the durable job records. A job id is registered
+ * in its record before its instance is created, so a second start with the same id (at any
+ * time, also after Workflows dropped the instance) answers the first job.
+ */
 export class WorkflowJobRunner implements JobRunner {
   readonly #workflow: Workflow;
+  readonly #index: JobIndex;
   readonly #kinds: ReadonlySet<string>;
 
-  constructor(workflow: Workflow, definitions: readonly JobDefinition[]) {
+  constructor(workflow: Workflow, index: JobIndex, definitions: readonly JobDefinition[]) {
     this.#workflow = workflow;
+    this.#index = index;
     this.#kinds = new Set(definitionsByKind(definitions).keys());
   }
 
@@ -126,26 +145,42 @@ export class WorkflowJobRunner implements JobRunner {
     if (!this.#kinds.has(kind)) {
       throw new PortError("invalid_argument", `no job kind ${kind}`);
     }
-    const existing = await this.status(id);
-    if (existing !== null) {
-      return existing;
+    const { record } = await this.#index.register(id, kind, input);
+    if (record.state === "succeeded" || record.state === "failed") {
+      return statusOf(record);
     }
-    const params: JobParams = { id, kind, input };
+    const instance = await this.#instanceStatus(id);
+    if (instance !== null) {
+      return instance;
+    }
+    // Registered but no instance yet (this call, or an earlier one that stopped before
+    // creating it): create it from the record, so the first input wins.
+    const params: JobParams = { id, kind: record.kind, input: record.input };
     try {
       await this.#workflow.create({ id: instanceIdOf(id), params });
     } catch (error) {
-      // Another caller created it first (create refuses a used id); answer that instance.
-      const raced = await this.status(id);
+      const raced = await this.#instanceStatus(id);
       if (raced !== null) {
         return raced;
       }
       throw error;
     }
-    return (await this.status(id)) ?? { id, state: "queued", output: null, error: null };
+    return (await this.#instanceStatus(id)) ?? statusOf(record);
   }
 
   async status(id: string): Promise<JobStatus | null> {
     assertJobId(id);
+    const record = await this.#index.get(id);
+    if (record === null) {
+      return null;
+    }
+    if (record.state === "succeeded" || record.state === "failed") {
+      return statusOf(record);
+    }
+    return (await this.#instanceStatus(id)) ?? statusOf(record);
+  }
+
+  async #instanceStatus(id: string): Promise<JobStatus | null> {
     let instance: WorkflowInstance;
     try {
       instance = await this.#workflow.get(instanceIdOf(id));

@@ -10,6 +10,10 @@ export interface KiwiEnv {
   readonly KIWI_SHARD: DurableObjectNamespace;
   readonly KIWI_CORPUS: DurableObjectNamespace;
   readonly KIWI_JOBS: Workflow;
+  /** Durable job records (`JobIndexDO`), one object per job id. */
+  readonly KIWI_JOB_INDEX: DurableObjectNamespace;
+  /** The account-wide AI lane gate (`AiGateDO`), one object. */
+  readonly KIWI_AI_GATE: DurableObjectNamespace;
   readonly KIWI_EVENTS: Queue<KiwiQueueMessage>;
   /** The OAuth library's storage. */
   readonly KIWI_OAUTH_KV: KVNamespace;

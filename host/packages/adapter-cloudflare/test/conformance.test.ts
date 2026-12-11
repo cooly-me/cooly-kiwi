@@ -11,6 +11,7 @@ import {
   isDue,
   shardName,
   type AttributeValue,
+  type DeadLetter,
   type LogLevel,
 } from "@kiwi/ports";
 import {
@@ -43,6 +44,9 @@ import {
   WorkersAiRerankTransport,
   WorkersTelemetry,
   WorkflowJobRunner,
+  JobIndex,
+  DurableLaneGate,
+  instanceIdOf,
   type KiwiActorStub,
   type WorkersAi,
 } from "../src/index.js";
@@ -76,7 +80,11 @@ describeCorpusCoordinator("CorpusDO", () => ({
 }));
 
 describeJobRunner("Workflows", () => {
-  const runner = new WorkflowJobRunner(env.KIWI_JOBS, conformanceJobs());
+  const runner = new WorkflowJobRunner(
+    env.KIWI_JOBS,
+    new JobIndex(env.KIWI_JOB_INDEX),
+    conformanceJobs(),
+  );
   return {
     runner,
     async settle(id) {
@@ -92,10 +100,108 @@ describeJobRunner("Workflows", () => {
   };
 });
 
+describe("Workflows job records", () => {
+  it("keep the first input and the outcome after Workflows forgot the instance", async () => {
+    const forgotten = new Set<string>();
+    let created = 0;
+    const workflow: Workflow = {
+      get: async (instanceId: string) => {
+        if (forgotten.has(instanceId)) {
+          throw new Error("instance.not_found");
+        }
+        return env.KIWI_JOBS.get(instanceId);
+      },
+      create: async (options?: WorkflowInstanceCreateOptions) => {
+        created += 1;
+        return env.KIWI_JOBS.create(options);
+      },
+      createBatch: (batch: WorkflowInstanceCreateOptions[]) => env.KIWI_JOBS.createBatch(batch),
+    };
+    const runner = new WorkflowJobRunner(
+      workflow,
+      new JobIndex(env.KIWI_JOB_INDEX),
+      conformanceJobs(),
+    );
+    const id = `kept/${crypto.randomUUID().slice(0, 8)}`;
+    await runner.start("echo", id, { value: "first" });
+    for (let i = 0; i < 400; i++) {
+      const status = await runner.status(id);
+      if (status?.state === "succeeded") {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    // Past its retention, Workflows no longer knows the instance.
+    forgotten.add(instanceIdOf(id));
+    const again = await runner.start("echo", id, { value: "second" });
+    expect(again).toEqual({ id, state: "succeeded", output: `a:first|b|${id}`, error: null });
+    expect(await runner.status(id)).toEqual(again);
+    expect(created).toBe(1);
+  });
+});
+
+describe("AI lane gate across isolates", () => {
+  it("throttles backfill everywhere after one isolate's quota signal, and keeps queries going", async () => {
+    const name = `gate-${crypto.randomUUID().slice(0, 8)}`;
+    const clock = new SystemClock();
+    const isolateA = new DurableLaneGate(env.KIWI_AI_GATE, clock, name);
+    const isolateB = new DurableLaneGate(env.KIWI_AI_GATE, clock, name);
+    await isolateA.signal("quota", null);
+    expect(await isolateB.admit("backfill")).toMatchObject({
+      admitted: false,
+      degraded: { reason: "rate_limited" },
+    });
+    expect((await isolateB.admit("query")).admitted).toBe(true);
+  });
+
+  it("shares the backfill slots between isolates", async () => {
+    const name = `slots-${crypto.randomUUID().slice(0, 8)}`;
+    const clock = new SystemClock();
+    const isolateA = new DurableLaneGate(env.KIWI_AI_GATE, clock, name);
+    const isolateB = new DurableLaneGate(env.KIWI_AI_GATE, clock, name);
+    const first = await isolateA.admit("backfill");
+    const second = await isolateB.admit("backfill");
+    expect([first.admitted, second.admitted]).toEqual([true, true]);
+    expect((await isolateB.admit("backfill")).admitted).toBe(false);
+    if (first.admitted) {
+      await first.release();
+    }
+    const third = await isolateB.admit("backfill");
+    expect(third.admitted).toBe(true);
+  });
+});
+
 describeEventBus("Queues", (consumers, deadLetter, policy) => {
   const queue = new ManualQueue();
   const bus = new QueueEventBus(queue, consumers, deadLetter, new SystemClock(), policy);
   return { bus, settle: () => queue.drain((batch) => bus.handleBatch(batch)) };
+});
+
+describe("Queues fan-out", () => {
+  it("dead-letters an event to every destination when its fan-out keeps failing", async () => {
+    const queue = new ManualQueue({ maxRetries: 10, refuse: (body) => body.kind === "deliver" });
+    const letters: DeadLetter[] = [];
+    const sink = (destination: string) => ({
+      destination,
+      topics: ["kiwi.audit"],
+      deliver: async () => undefined,
+    });
+    const bus = new QueueEventBus(
+      queue,
+      [sink("one"), sink("two")],
+      async (letter) => void letters.push(letter),
+      new SystemClock(),
+      { maxAttempts: 3, backoffMs: () => 0, batchSize: 10 },
+    );
+    await bus.publish("kiwi.audit", [{ id: "stuck", data: { n: 1 } }]);
+    await queue.drain((batch) => bus.handleBatch(batch));
+    expect(
+      letters.map((letter) => [letter.destination, letter.event.id, letter.event.attempt]),
+    ).toEqual([
+      ["one", "stuck", 3],
+      ["two", "stuck", 3],
+    ]);
+  });
 });
 
 describe("Queues binding", () => {

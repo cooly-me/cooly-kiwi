@@ -4,7 +4,9 @@ import {
   assertDeliveryPolicy,
   assertEvents,
   assertTopic,
+  PortError,
   errorMessage,
+  utf8,
   type Clock,
   type DeadLetter,
   type DeliveryPolicy,
@@ -39,10 +41,26 @@ export type KiwiQueueMessage =
 
 /** The part of a Queue producer binding the bus uses. */
 export interface QueueProducer {
-  sendBatch(messages: Iterable<{ body: KiwiQueueMessage }>): Promise<unknown>;
+  sendBatch(messages: Iterable<{ body: KiwiQueueMessage; contentType: "json" }>): Promise<unknown>;
 }
 
-const SEND_BATCH = 100;
+/**
+ * Cloudflare Queues' limits (1 KB = 1000 bytes): 128 KB per message and 256 KB and 100
+ * messages per `sendBatch`, each message counting about 100 bytes of metadata. Messages are
+ * sent as JSON, so their size is their UTF-8 JSON; an event's data is at most
+ * `EVENT_DATA_MAX` (64 KiB), which leaves room for the envelope.
+ */
+export const QUEUE_LIMITS = Object.freeze({
+  messageBytes: 128_000,
+  batchBytes: 256_000,
+  batchMessages: 100,
+  metadataBytes: 100,
+});
+
+/** The bytes a message counts towards the Queues limits. */
+export function queueMessageBytes(body: KiwiQueueMessage): number {
+  return utf8(JSON.stringify(body)).byteLength + QUEUE_LIMITS.metadataBytes;
+}
 
 /**
  * The event bus on Cloudflare Queues. Configure the queue's `max_retries` at least
@@ -90,9 +108,28 @@ export class QueueEventBus implements EventBus {
     await this.#send(messages);
   }
 
+  /** Sends in batches that stay within the Queues limits by count and by bytes. */
   async #send(messages: readonly { body: KiwiQueueMessage }[]): Promise<void> {
-    for (let start = 0; start < messages.length; start += SEND_BATCH) {
-      await this.#queue.sendBatch(messages.slice(start, start + SEND_BATCH));
+    let batch: { body: KiwiQueueMessage; contentType: "json" }[] = [];
+    let bytes = 0;
+    for (const message of messages) {
+      const size = queueMessageBytes(message.body);
+      if (size > QUEUE_LIMITS.messageBytes) {
+        throw new PortError(
+          "invalid_argument",
+          `a queue message of ${size} bytes is over the limit`,
+        );
+      }
+      if (batch.length === QUEUE_LIMITS.batchMessages || bytes + size > QUEUE_LIMITS.batchBytes) {
+        await this.#queue.sendBatch(batch);
+        batch = [];
+        bytes = 0;
+      }
+      batch.push({ body: message.body, contentType: "json" });
+      bytes += size;
+    }
+    if (batch.length > 0) {
+      await this.#queue.sendBatch(batch);
     }
   }
 
@@ -126,8 +163,25 @@ export class QueueEventBus implements EventBus {
         })),
       );
       message.ack();
-    } catch {
-      message.retry({ delaySeconds: this.#delaySeconds(message.attempts) });
+    } catch (error) {
+      if (message.attempts < this.#policy.maxAttempts) {
+        message.retry({ delaySeconds: this.#delaySeconds(message.attempts) });
+        return;
+      }
+      // The fan-out itself keeps failing: every destination of the event loses it, so each
+      // gets a dead letter rather than the platform dropping the message silently.
+      const reason = errorMessage(error);
+      const event: EventEnvelope = {
+        id: body.id,
+        topic: body.topic,
+        time: body.time,
+        data: body.data,
+        attempt: message.attempts,
+      };
+      for (const consumer of destinations) {
+        await this.#deadLetter({ destination: consumer.destination, event, error: reason });
+      }
+      message.ack();
     }
   }
 

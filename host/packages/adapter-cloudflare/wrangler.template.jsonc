@@ -1,6 +1,6 @@
 // The bindings of a Kiwi Worker on Cloudflare (KiwiEnv in src/env.ts). One Worker holds the
-// server and every class: the Worker entry exports `ShardDO` (createShardDO), `CorpusDO` and
-// `KiwiJobs` (createJobWorkflow), and handles `queue` with QueueEventBus.handleBatch and
+// server and every class: the Worker entry exports `ShardDO` (createShardDO), `CorpusDO`,
+// `JobIndexDO`, `AiGateDO` and `KiwiJobs` (createJobWorkflow), and handles `queue` with QueueEventBus.handleBatch and
 // `scheduled` with CronScheduler.scheduled. `triggers.crons` lists CronScheduler.triggers.
 {
   "name": "kiwi",
@@ -14,9 +14,13 @@
     "bindings": [
       { "name": "KIWI_SHARD", "class_name": "ShardDO" },
       { "name": "KIWI_CORPUS", "class_name": "CorpusDO" },
+      { "name": "KIWI_JOB_INDEX", "class_name": "JobIndexDO" },
+      { "name": "KIWI_AI_GATE", "class_name": "AiGateDO" },
     ],
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ShardDO", "CorpusDO"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["ShardDO", "CorpusDO", "JobIndexDO", "AiGateDO"] },
+  ],
   "r2_buckets": [{ "binding": "KIWI_BLOBS", "bucket_name": "kiwi-blobs" }],
   "kv_namespaces": [{ "binding": "KIWI_OAUTH_KV" }],
   "queues": {

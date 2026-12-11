@@ -1,6 +1,5 @@
 import {
   CryptoRandom,
-  LaneGate,
   SystemClock,
   deadLettersToBlobStore,
   type BlobStore,
@@ -18,6 +17,8 @@ import {
   type Telemetry,
 } from "@kiwi/ports";
 import { workersAiEmbedder, workersAiReranker } from "./ai.js";
+import { DurableLaneGate } from "./ai-gate.js";
+import { JobIndex } from "./job-index.js";
 import { R2BlobStore } from "./blob-r2.js";
 import { DurableCorpusCoordinator, DurableShardHost } from "./durable.js";
 import type { KiwiEnv } from "./env.js";
@@ -27,6 +28,8 @@ import { WorkerSecrets } from "./secrets.js";
 import { WorkersTelemetry } from "./telemetry.js";
 
 export * from "./ai.js";
+export * from "./ai-gate.js";
+export * from "./job-index.js";
 export * from "./blob-r2.js";
 export * from "./durable.js";
 export * from "./env.js";
@@ -64,9 +67,9 @@ export interface WorkerPorts {
 }
 
 /**
- * Builds the ports for one invocation. Everything is per invocation (no module state), so
- * an isolate serving many requests never shares a lane gate, metric aggregate or cache
- * between them; flush the telemetry with `ctx.waitUntil(ports.telemetry.flush())`.
+ * Builds the ports for one invocation. Everything is per invocation (no module state);
+ * what must be shared lives in Durable Objects (the AI gate, job records). Flush the
+ * telemetry with `ctx.waitUntil(ports.telemetry.flush())`.
  */
 export function createWorkerPorts(env: KiwiEnv, options: WorkerPortsOptions): WorkerPorts {
   const clock = new SystemClock();
@@ -81,7 +84,7 @@ export function createWorkerPorts(env: KiwiEnv, options: WorkerPortsOptions): Wo
       ? {}
       : { otlp: { endpoint: options.otlpEndpoint, headers: options.otlpHeaders ?? {} } }),
   });
-  const gate = new LaneGate(clock);
+  const gate = new DurableLaneGate(env.KIWI_AI_GATE, clock);
   return {
     clock,
     random,
@@ -90,7 +93,7 @@ export function createWorkerPorts(env: KiwiEnv, options: WorkerPortsOptions): Wo
     blobs,
     shards: new DurableShardHost(env.KIWI_SHARD),
     coordinator: new DurableCorpusCoordinator(env.KIWI_CORPUS),
-    jobs: new WorkflowJobRunner(env.KIWI_JOBS, options.jobs),
+    jobs: new WorkflowJobRunner(env.KIWI_JOBS, new JobIndex(env.KIWI_JOB_INDEX), options.jobs),
     events: new QueueEventBus(
       env.KIWI_EVENTS,
       options.consumers,

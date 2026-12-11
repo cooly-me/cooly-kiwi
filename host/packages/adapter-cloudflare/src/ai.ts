@@ -4,7 +4,7 @@ import {
   GatedReranker,
   type EmbedKind,
   type EmbeddingTransport,
-  type LaneGate,
+  type LaneAdmission,
   type RerankTransport,
 } from "@kiwi/ports";
 
@@ -104,10 +104,10 @@ export class WorkersAiRerankTransport implements RerankTransport {
   }
 }
 
-export function workersAiEmbedder(ai: WorkersAi, gate: LaneGate): GatedEmbedder {
+export function workersAiEmbedder(ai: WorkersAi, gate: LaneAdmission): GatedEmbedder {
   return new GatedEmbedder(new WorkersAiEmbeddingTransport(ai), EMBEDDING_DIMENSIONS, gate);
 }
 
-export function workersAiReranker(ai: WorkersAi, gate: LaneGate): GatedReranker {
+export function workersAiReranker(ai: WorkersAi, gate: LaneAdmission): GatedReranker {
   return new GatedReranker(new WorkersAiRerankTransport(ai), gate);
 }
