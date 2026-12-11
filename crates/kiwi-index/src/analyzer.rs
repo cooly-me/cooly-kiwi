@@ -11,9 +11,9 @@ use frostem::{Algorithm, Stemmer};
 
 use crate::fold_table::FOLD;
 
-/// Bumped whenever the analysis changes, so a build re-analyses every atom instead of
-/// reusing token lists from an older analyzer.
-pub const ANALYZER_VERSION: u32 = 1;
+/// The analyzer's revision, part of the compile revision: a change of analysis changes
+/// every compile key, so every document is analysed again.
+pub const ANALYZER_REVISION: &str = "analyzer-1";
 
 /// Tokens of this many bytes or more are dropped (hashes, base64, long URLs).
 const MAX_TOKEN_BYTES: usize = 40;
@@ -65,7 +65,6 @@ impl Analyzer {
     }
 
     /// Every term of `text`, in order.
-    #[cfg(test)]
     pub fn collect(&mut self, text: &str) -> Vec<String> {
         let mut out = Vec::new();
         self.terms(text, |term| out.push(term.to_owned()));
