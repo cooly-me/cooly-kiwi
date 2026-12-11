@@ -324,6 +324,27 @@ pub fn claims(manifest: Option<&[u8]>, docs: &[Vec<u8>], blocks: &dyn BlockSourc
     serde_json::to_string(&claims).map_err(text)
 }
 
+/// The source line of each atom id a manifest holds, as JSON `{"<id>": line}`: what a
+/// lint finding (which names its atom) is annotated at.
+pub fn atom_lines(manifest: &[u8], ids: &str, blocks: &dyn BlockSource) -> ApiResult<String> {
+    let manifest = Manifest::decode(manifest).map_err(text)?;
+    let ids: Vec<String> = serde_json::from_str(ids).map_err(text)?;
+    let snapshot = kiwi_engine::SnapshotView::open(&manifest, blocks).map_err(text)?;
+    let mut out = serde_json::Map::new();
+    for id in ids {
+        for holder in snapshot.holders(&kiwi_core::text::key(&id)).map_err(text)? {
+            if holder.kinds & kiwi_core::model::key_kind::ATOM_ID == 0 {
+                continue;
+            }
+            // An alias (a section merged into its parent) is at its holder's line.
+            let row = snapshot.atom_row(holder.segment, holder.local).map_err(text)?;
+            out.insert(id.clone(), serde_json::Value::from(row.line));
+            break;
+        }
+    }
+    Ok(serde_json::Value::Object(out).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

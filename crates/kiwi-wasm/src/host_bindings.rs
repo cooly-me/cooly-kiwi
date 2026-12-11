@@ -67,3 +67,9 @@ pub fn claims(manifest: Option<Vec<u8>>, docs: Array, read_block: &Function) -> 
         .collect::<Result<_, _>>()?;
     host::claims(manifest.as_deref(), &docs, &JsBlocks(read_block)).map_err(error)
 }
+
+/// The source line of each atom id a manifest holds.
+#[wasm_bindgen]
+pub fn atom_lines(manifest: &[u8], ids: &str, read_block: &Function) -> Result<String, JsError> {
+    host::atom_lines(manifest, ids, &JsBlocks(read_block)).map_err(error)
+}

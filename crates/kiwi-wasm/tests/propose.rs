@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use kiwi_core::{ContentId, KiwiError};
 use kiwi_engine::BlockSource;
 use kiwi_wasm::api::host::{
-    claims, doc_facts, governance_info, governance_view, manifest_info, policy_tests, propose,
+    atom_lines, claims, doc_facts, governance_info, governance_view, manifest_info, policy_tests, propose,
     propose_targets,
 };
 use kiwi_wasm::api::{assemble, compile, plan};
@@ -346,4 +346,13 @@ fn claims_name_the_documents_that_would_share_an_id() {
     // the new b.md claims r/2's B-1.
     assert_eq!(docs_found, [2, 3], "{found}");
     assert!(claims(None, &docs[..1], &blobs).unwrap().contains("[]"));
+}
+
+#[test]
+fn atom_lines_locate_findings() {
+    let (manifest, blobs) = snapshot();
+    let lines: Value =
+        serde_json::from_str(&atom_lines(&manifest, r#"["a", "a#public-part", "nothing"]"#, &blobs).unwrap())
+            .unwrap();
+    assert_eq!(lines, json!({ "a": 5, "a#public-part": 5 }));
 }
