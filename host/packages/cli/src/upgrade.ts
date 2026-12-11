@@ -8,6 +8,12 @@ import type { Io, RunResult } from "./io.js";
 /** The Kiwi project's repository, where releases are tagged `v<version>`. */
 export const UPSTREAM = "cooly-me/cooly-kiwi";
 
+/**
+ * The operator CLI's package as the latest release attaches it: `npx <this URL> <command>`
+ * runs it. A pre-release is run from its own tag's asset (`releases/download/<tag>/…`).
+ */
+export const RELEASE_TARBALL = `https://github.com/${UPSTREAM}/releases/latest/download/cooly-kiwi.tgz`;
+
 export const UPGRADE_HELP = `kiwi upgrade: bring a newer Kiwi release into your copy of the repository
 
 Run it in your copy (the repository the Deploy to Cloudflare button made, or your clone).

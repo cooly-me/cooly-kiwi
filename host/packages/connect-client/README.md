@@ -1,6 +1,6 @@
 # @kiwi/connect-client
 
-`@kiwi/connect-client` gives a Kiwi deployment and the `npx @cooly/kiwi` CLI their side of GitHub. It
+`@kiwi/connect-client` gives a Kiwi deployment and the operator CLI (`cooly-kiwi`) their side of GitHub. It
 has two implementations of the `ForgeCredentials` port (see
 [docs/architecture.md](../../../docs/architecture.md)): installation tokens, verified forge
 signals and sign-in through GitHub. It runs on Workers and on Node 22, using WebCrypto only.

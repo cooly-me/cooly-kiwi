@@ -1,5 +1,6 @@
 {
   "name": "kiwi-workspace",
+  "version": "0.3.0",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -10,7 +11,7 @@
   "scripts": {
     "build": "pnpm --filter @kiwi/engine-wasm prebuilt",
     "deploy": "wrangler deploy",
-    "kiwi": "pnpm --silent --filter @cooly/kiwi build && node host/packages/cli/dist/kiwi.mjs",
+    "kiwi": "pnpm --silent --filter cooly-kiwi build && node host/packages/cli/dist/kiwi.mjs",
     "typecheck": "pnpm -r --parallel run typecheck",
     "test": "pnpm -r run test",
     "lint": "eslint . && prettier --check .",
@@ -28,13 +29,13 @@
   "cloudflare": {
     "bindings": {
       "KIWI_ORIGIN": {
-        "description": "Your deployment's https origin: its custom domain (`https://kiwi.example.org`) or its `workers.dev` URL. `npx @cooly/kiwi connect --origin <url>` can set it later."
+        "description": "Your deployment's https origin: its custom domain (`https://kiwi.example.org`) or its `workers.dev` URL. `npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin <url>` can set it later."
       },
       "KIWI_CORPUS_NAME": {
         "description": "The corpus's name; keep `default` unless you serve several."
       },
       "KIWI_FORGE": {
-        "description": "Keep `none`: `npx @cooly/kiwi connect` switches it to `connect` once you install the [Cooly Kiwi](https://github.com/apps/cooly-kiwi) GitHub App."
+        "description": "Keep `none`: the operator CLI's `connect` command (`npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect`) switches it to `connect` once you install the [Cooly Kiwi](https://github.com/apps/cooly-kiwi) GitHub App."
       },
       "KIWI_CONNECT_URL": {
         "description": "Kiwi Connect, the Kiwi project's relay to GitHub. Keep the default."

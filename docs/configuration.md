@@ -296,8 +296,16 @@ opens the cursors it sealed for a day).
 
 ## Operator CLI
 
-`npx @cooly/kiwi <command>` (the `kiwi` command of the `@cooly/kiwi` package; `pnpm kiwi
-<command>` in a clone) operates a deployment. Each command takes `--help`. A command acts on
+The `kiwi` command of the `cooly-kiwi` package operates a deployment. Each release attaches
+the package as `cooly-kiwi.tgz`, so
+
+```sh
+npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz <command>
+```
+
+runs it (`kiwi` below means that command; a pre-release runs from its own tag,
+`https://github.com/cooly-me/cooly-kiwi/releases/download/<tag>/cooly-kiwi.tgz`, and `pnpm kiwi
+<command>` runs it in a clone). Each command takes `--help`. A command acts on
 the deployment of `wrangler.jsonc` in the current directory (`--config <path>` names
 another), or with `--env-file <path>` on a Node deployment's environment file
 (`--platform cloudflare|node` decides when both could apply). Exit codes: 0 done, 1 failed,
@@ -321,8 +329,11 @@ OAuth client `https://kiwi.cooly.me/cli/client.json` (`--client-id` names anothe
 
 ## Authoring command line
 
-The `kiwi` CLI (`cargo install --path crates/kiwi-cli`) is for authors and CI. Each
-command takes the corpus directory (default `.`) and:
+The native `kiwi` CLI is for authors and CI. Each release attaches it for
+`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`
+(`kiwi-<version>-<target>.tar.gz`, listed in `SHA256SUMS`); `cargo install --path
+crates/kiwi-cli` builds it from a clone. `build`, `lint`, `check` and `policy test` take the
+corpus directory (default `.`) and:
 
 | Flag | Meaning |
 | --- | --- |
@@ -339,8 +350,8 @@ command takes the corpus directory (default `.`) and:
 | `kiwi lint` | prints the lint findings; exit code 1 on errors |
 | `kiwi check` | checks a snapshot as a pull-request check does: it compiles, its ids are unique, it has no lint errors and the policy passes its tests; exit code 1 otherwise |
 | `kiwi policy test` | runs `.kiwi/policy.tests.yaml` against the policy and `principals.yaml` |
-| `kiwi query --tool <map\|search\|read\|trace\|resource> --request <json> --principal <id> [--client cli] [--channel stdio] [--shards n]` | answers a tool call on the store's snapshot as that principal gets it, through the shards and coordinator a server runs |
-| `kiwi bench [corpus] [--questions] [--principals] [--embedder hash] [--synthetic n]… [--baseline file]` | Kiwi-Bench: quality per mode on a corpus and its questions, and latency, bytes read and shard memory per tool at synthetic scale points |
+| `kiwi query [corpus] [--store dir] --tool <map\|search\|read\|trace\|resource> --request <json> --principal <id> [--client cli] [--channel stdio] [--shards n]` | answers a tool call on the store's snapshot (the one `kiwi build` wrote) as that principal gets it, through the shards and coordinator a server runs |
+| `kiwi bench [corpus] [--questions file] [--principals file] [--embedder hash] [--shards n] [--synthetic n]… [--json] [--baseline file]` | Kiwi-Bench: quality per mode on a corpus and its questions, and latency, bytes read and shard memory per tool at synthetic scale points |
 
 ## Proposals
 

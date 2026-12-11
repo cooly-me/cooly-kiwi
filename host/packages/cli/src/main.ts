@@ -3,9 +3,12 @@ import type { Io } from "./io.js";
 import { SECRET_HELP, secret } from "./secret.js";
 import { SERVE_HELP, serve, type NodeRunner } from "./serve.js";
 import { TOKEN_HELP, token } from "./token.js";
-import { UPGRADE_HELP, upgrade } from "./upgrade.js";
+import { RELEASE_TARBALL, UPGRADE_HELP, upgrade } from "./upgrade.js";
 
 export const HELP = `kiwi: operate a Kiwi deployment
+
+Run it as npx ${RELEASE_TARBALL} <command>
+(pnpm kiwi <command> in a clone); kiwi below means that command.
 
   kiwi connect             register the deployment with Kiwi Connect (GitHub device flow)
   kiwi token create|list|revoke   agents' Kiwi tokens, as an admin
@@ -13,8 +16,8 @@ export const HELP = `kiwi: operate a Kiwi deployment
   kiwi serve               run the deployment on Node (HTTP, or --stdio)
   kiwi upgrade             merge a newer release into your copy of the repository
 
-kiwi <command> --help explains one. Authoring (check, lint, build) is the Rust kiwi CLI in
-crates/kiwi-cli.`;
+kiwi <command> --help explains one. Authoring (check, lint, build) is the native kiwi CLI
+each release also attaches (crates/kiwi-cli).`;
 
 const COMMANDS = Object.freeze({
   connect: CONNECT_HELP,

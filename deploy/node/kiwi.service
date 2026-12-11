@@ -4,8 +4,10 @@
 # @kiwi/adapter-node build, then copy host/packages/adapter-node/dist and wasm), and
 # /etc/kiwi/kiwi.env the variables (deploy/node/kiwi.env.example), mode 600. Secrets are
 # files under /var/lib/kiwi/secrets/, owned by kiwi: start the service once so systemd
-# creates /var/lib/kiwi, then `sudo npx @cooly/kiwi connect --env-file /etc/kiwi/kiwi.env`
-# and `sudo npx @cooly/kiwi secret set <NAME> --env-file /etc/kiwi/kiwi.env` write them.
+# creates /var/lib/kiwi, then the operator CLI writes them, run as root:
+#
+#   sudo npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --env-file /etc/kiwi/kiwi.env
+#   sudo npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz secret set <NAME> --env-file /etc/kiwi/kiwi.env
 #
 #   sudo useradd --system --no-create-home --shell /usr/sbin/nologin kiwi
 #   sudo systemctl daemon-reload && sudo systemctl enable --now kiwi
