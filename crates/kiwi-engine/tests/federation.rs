@@ -210,7 +210,7 @@ fn bare_ids_resolve_in_the_one_corpus_that_shows_them() {
     };
     assert!(read("ADR-005").starts_with("invalid: `ADR-005` exists in several namespaces (acme, beta)"));
     assert!(read("beta:ADR-005").contains("\"id\":\"beta:notes/ledger\""));
-    assert!(read("vision").contains("\"cite\":\"kiwi://atom/acme:vision@c1\""));
+    assert!(read("vision").contains("\"cite\":\"kiwi://atom/acme%3Avision@c1\""));
     let map = ask(&[&a, &b], &views, &Tool::Map(MapRequest::default()));
     assert!(
         map.contains("\"id\":\"acme:\"") && map.contains("\"id\":\"beta:\""),

@@ -332,11 +332,18 @@ function termsOf(args: Readonly<Record<string, JsonValue>>): string[] {
     .map((query) => query.toLowerCase());
 }
 
-/** The id a resource URI names (`kiwi://atom/{id}@{rev}`), and its rev. */
+/** The id a resource URI names (`kiwi://atom/{id}@{rev}`, the id percent-encoded), and its rev. */
 function resourceTarget(uri: string): { id: string; rev: string } | null {
   const rest = uri.startsWith("kiwi://atom/") ? uri.slice("kiwi://atom/".length) : null;
   const at = rest?.lastIndexOf("@") ?? -1;
-  return rest === null || at <= 0 ? null : { id: rest.slice(0, at), rev: rest.slice(at + 1) };
+  if (rest === null || at <= 0) {
+    return null;
+  }
+  try {
+    return { id: decodeURIComponent(rest.slice(0, at)), rev: rest.slice(at + 1) };
+  } catch {
+    return null;
+  }
 }
 
 /** Scores every atom of `atoms` a request names, ignoring access (the shard's half). */

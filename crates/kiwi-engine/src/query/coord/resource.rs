@@ -11,6 +11,8 @@
 
 use kiwi_index::paragraph_hashes;
 
+use crate::query::common::decode_atom_id;
+
 use super::*;
 
 /// Whether `rev` names a snapshot: a commit, or `dir:` and a hash, given in full or by
@@ -20,14 +22,18 @@ fn snapshot_ref(rev: &str) -> bool {
     hash.len() >= 7 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// The id and the snapshot a resource URI names.
-pub fn resource_target(uri: &str) -> std::result::Result<(&str, &str), String> {
+/// The id and the snapshot a resource URI names. The id is percent-encoded in the URI, as
+/// a read's `cite` writes it; an id written without escapes reads as itself.
+pub fn resource_target(uri: &str) -> std::result::Result<(String, &str), String> {
     let rest = uri
         .strip_prefix("kiwi://atom/")
         .ok_or_else(|| format!("unknown resource `{uri}`"))?;
-    rest.rsplit_once('@')
+    let (id, rev) = rest
+        .rsplit_once('@')
         .filter(|(id, rev)| !id.is_empty() && !rev.is_empty())
-        .ok_or_else(|| "expected kiwi://atom/{id}@{rev}".to_owned())
+        .ok_or_else(|| "expected kiwi://atom/{id}@{rev}".to_owned())?;
+    let id = decode_atom_id(id).ok_or_else(|| format!("`{id}` is not a percent-encoded id"))?;
+    Ok((id, rev))
 }
 
 pub(crate) fn resource(
@@ -37,7 +43,7 @@ pub(crate) fn resource(
 ) -> Flow<Answer> {
     let (id, rev) = resource_target(&req.uri).map_err(Stop::Invalid)?;
     let missing = || Stop::Invalid(format!("no atom `{id}` at {rev}"));
-    let (c, canonical) = match ctx.locate(&[id.to_owned()])?.pop() {
+    let (c, canonical) = match ctx.locate(std::slice::from_ref(&id))?.pop() {
         Some(Located::Found {
             corpus,
             resolved: Resolved::Visible(holder),
