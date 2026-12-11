@@ -1,4 +1,5 @@
-//! Civil dates from Unix time, without a calendar dependency.
+//! Civil dates from Unix time, without a calendar dependency or a clock: the caller
+//! passes the time it read.
 
 /// Formats Unix seconds as `YYYY-MM-DD` (UTC).
 pub fn from_unix(seconds: i64) -> String {
@@ -17,19 +18,6 @@ pub fn timestamp(seconds: i64) -> String {
         (secs % 3600) / 60,
         secs % 60
     )
-}
-
-/// Seconds since the Unix epoch.
-pub fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-/// Today's date (UTC).
-pub fn today() -> String {
-    from_unix(now_unix())
 }
 
 /// Whether a string is a valid `YYYY-MM-DD` date.

@@ -1,41 +1,57 @@
-# The principal directory: people, their groups, and the e-mail a local Git identity
-# maps to (a convenience for the local user over stdio, not an authentication).
-users:
+# The principal directory: people (who sign in with GitHub or a verified e-mail when
+# `sso` is set), autonomous agents with the person answerable for each, and the clients
+# allowed to act for them.
+principals:
   - id: alice
     name: Alice (engineering)
     groups: [eng, staff]
+    sso: true
     emails: [alice@acme.test]
   - id: priya
     name: Priya (product)
     groups: [product, staff]
+    sso: true
     emails: [priya@acme.test]
   - id: fiona
     name: Fiona (finance)
     groups: [finance, staff]
+    sso: true
     emails: [fiona@acme.test]
   - id: erin
     name: Erin (exec)
     groups: [exec, finance, legal, staff]
+    sso: true
     emails: [erin@acme.test]
   - id: paul
     name: Paul (platform)
     groups: [eng, platform, staff]
+    sso: true
     emails: [paul@acme.test]
   - id: carl
     name: Carl (contractor)
     groups: []
+    sso: true
     emails: [carl@contractor.test]
+  - id: release-bot
+    kind: agent
+    owner: paul
+    groups: [eng, staff]
 
-# Agents, an allow-list: each with the most its grant covers, whoever it acts for.
-agents:
+# Clients, an allow-list: each with the most its grant covers, whoever it acts for.
+clients:
   - id: claude-code
   - id: cursor
-  - id: cli                 # the kiwi command line (kiwi query, export, gaps)
+  - id: cli                 # the kiwi command line
   - id: summarizer
     labels: [public, internal]
   - id: untrusted-bot
     labels: [public]
 
-# Any other agent, and an HTTP token that names no client, reads nothing.
-default_agent:
+# Any other client, and a credential that names no client, reads nothing; so do
+# dynamically registered clients.
+default_client:
   labels: []
+dynamic:
+  labels: []
+
+admins: [paul]

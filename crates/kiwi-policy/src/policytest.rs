@@ -4,7 +4,7 @@
 //! tests:
 //!   - name: contractors only read public content
 //!     principal: carl
-//!     agent: claude-code      # optional: without it, the policy alone is tested
+//!     client: claude-code     # optional: without it, the policy alone is tested
 //!     channel: http           # stdio | http (default stdio)
 //!     action: read            # read | propose | merge (default read)
 //!     label: internal
@@ -24,11 +24,11 @@ use crate::gate::{Action, PolicyError, PolicyGate};
 pub struct PolicyCase {
     /// Name shown in the report.
     pub name: String,
-    /// The user id.
+    /// The principal id.
     pub principal: String,
-    /// The agent id; with one, its grant in the directory applies too.
+    /// The client id; with one, its grant in the directory applies too.
     #[serde(default)]
-    pub agent: Option<String>,
+    pub client: Option<String>,
     /// `stdio` or `http`.
     #[serde(default = "default_channel")]
     pub channel: String,
@@ -48,11 +48,16 @@ fn default_channel() -> String {
     "stdio".into()
 }
 
-/// The agent Cedar sees in a case that names none.
-const NO_AGENT: &str = "test";
+/// The client Cedar sees in a case that names none.
+const NO_CLIENT: &str = "test";
 
 fn default_action() -> String {
     "read".into()
+}
+
+/// Parses `policy.tests.yaml`.
+pub fn parse(source: &str) -> Result<PolicyTests, serde_yaml_ng::Error> {
+    serde_yaml_ng::from_str(source)
 }
 
 /// The test file.
@@ -76,7 +81,7 @@ pub struct CaseResult {
     pub expected: String,
 }
 
-/// Runs every case against the gate (agent grants included).
+/// Runs every case against the gate (client grants included).
 pub fn run(gate: &PolicyGate, tests: &PolicyTests) -> Result<Vec<CaseResult>, PolicyError> {
     let mut results = Vec::with_capacity(tests.tests.len());
     for case in &tests.tests {
@@ -86,11 +91,11 @@ pub fn run(gate: &PolicyGate, tests: &PolicyTests) -> Result<Vec<CaseResult>, Po
             "merge" => Action::Merge,
             other => return Err(PolicyError::Request(format!("unknown action `{other}`"))),
         };
-        let agent = case.agent.as_deref().unwrap_or(NO_AGENT);
-        let identity = Identity::new(case.principal.clone(), agent, case.channel.clone());
+        let client = case.client.as_deref().unwrap_or(NO_CLIENT);
+        let identity = Identity::new(case.principal.clone(), client, case.channel.clone());
         let decl = AccessDecl::new(case.label.clone(), case.groups.clone());
         let chain = std::slice::from_ref(&decl);
-        let allowed = match (action, &case.agent) {
+        let allowed = match (action, &case.client) {
             (_, None) => gate.user_allows(&identity, action, chain)?,
             (Action::Read, Some(_)) => gate.allows_chain(&identity, chain)?,
             (other, Some(_)) => gate.allows_write(&identity, other, chain)?,

@@ -35,7 +35,7 @@ when { resource.label == "public" || resource.label == "internal" };
 // Plugins on this machine may index everything; plugins that reach the network only
 // public content.
 permit (principal, action == Kiwi::Action::"read", resource)
-when { context.agent == "plugin" && context.channel == "local" };
+when { context.client == "plugin" && context.channel == "local" };
 
-// Agents are an allow-list in principals.yaml: one not listed there reads nothing, and
-// each listed agent's grant caps what it reads for anyone (untrusted-bot: public only).
+// Clients are an allow-list in principals.yaml: one not listed there reads nothing, and
+// each listed client's grant caps what it reads for anyone (untrusted-bot: public only).
