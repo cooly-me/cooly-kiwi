@@ -125,11 +125,28 @@ The wasm API is small and sans-IO:
 | `shard_search(view, query, stats)` | the same, plus global statistics | scored candidates (phase 2) |
 | `read`, `map`, `trace`, `literal` | view, ids or scopes, budget, over a `BlockSource` | the tool answer parts |
 | `fuse`, `cut` | per-shard candidates, budget | the final, budget-cut answer |
+| `governance_info(files)`, `governance_view(files, identity)` | governance files, an identity | the directory, labels and namespace the server reads; the labels an identity reads without group limits |
+| `manifest_info(manifest)`, `doc_facts(doc)` | a manifest, a `CompiledDoc` | what the orchestration needs: id, lineage, segments, documents and their compile keys, governance files, lint; a document's path, id and whether it declares `access:` |
+| `policy_tests(files)` | governance files | `kiwi policy test`'s cases, run |
+| `propose_targets(manifest, request)`, `propose(manifest, request)` | the served manifest, the caller's identity and changes (and, for `propose`, the targets' text at the base), over a `BlockSource` | the files to read; then the whole-file changes with hidden sections put back, `direct` or `review`, lint on the caller's view, and the conflicts for an owner's review |
 
 Key checks and lint read other documents' keys and edges, so `assemble` reads the
 previous segments by range through the same `BlockSource` queries use. `kiwi-wasm` builds
-two modules: the build module (everything above `view`) and the query module, which has
-no compiler and no tokenizer data; a shard loads only the query module.
+two modules: the build module (everything above `view`, and the calls below the table) and
+the query module, which has no compiler and no tokenizer data; a shard loads only the query
+module.
+
+Outside a shard (builds, merges, backfills, PR checks, proposals) the segments are in the
+blob store, which answers asynchronously, while the engine reads synchronously. The host
+runs the call against the 64 KiB blocks it has fetched, records every block a run missed,
+fetches them and runs the call again; calls are pure, so a run that missed changes nothing,
+and a run that went on past a miss is never trusted. Incremental calls read a few small
+ranges and settle in a few rounds; a merge fetches its segments whole first.
+
+`host/packages/engine-wasm` builds the build module (`pnpm --filter @kiwi/engine-wasm
+build`: cargo, wasm-bindgen's `no-modules` glue wrapped in a factory, `wasm-opt -Oz`) and
+binds it: Workers import it as a precompiled module, Node compiles it from the package. The
+factory gives every engine its own instance and memory, so no module state holds one.
 
 `BlockSource` is a synchronous `read(segment, offset, len) -> bytes`, backed by SQLite in
 both hosts (a Durable Object's storage on Cloudflare, a file on Node). Shards hydrate
@@ -139,9 +156,11 @@ the network once its shard is warm.
 ## Snapshots: manifest and segments
 
 A snapshot is a **manifest** plus immutable **segments**, all content-addressed in the blob
-store, under `manifests/<id>` and `segments/<id>` (`BLOB_LAYOUT` in the server, which also
+store, under `manifests/<id>` and `segments/<id>.seg` (`BLOB_LAYOUT` in the server, which also
 keeps each manifest's governance files beside it, so a request never reads a manifest to
-learn who may call).
+learn who may call). Engine ids are BLAKE3; a key ending in a bare hex digest is one the
+blob store and the shard check as SHA-256, so segment keys carry a suffix and the engine
+checks a segment's structure as it reads it.
 
 - **Segments** hold a group of whole documents, sorted by path: the document and atom
   tables (L0, L1, token counts, chain hash), L2 bodies compressed per block
@@ -192,15 +211,22 @@ learn who may call).
 ## Incremental builds
 
 One writer per corpus at a time, held by a lease in the corpus coordinator. A build is a
-durable job with id `<corpus>/<commit>`.
+durable job with id `<corpus>/<commit>` (`<corpus>/<commit>/g<generation>` when it lost a
+race and builds again on the newer head, `<corpus>/<commit>/<hour>` when the reconcile tick
+retries a failed one), in steps whose outputs are keys: `plan` (the tree, the governance
+and the engine's plan, kept in the job's scratch in the blob store), `compile-<n>` (64
+documents a step), `embed`, `assemble`, `hydrate`, `publish`, `activate` and `follow`.
 
 1. **Diff**: read the commit's tree (with the forge credentials); compare blob shas with the
    served manifest. A truncated tree is walked subtree by subtree.
 2. **Compile**: each changed document's compile key (its path, blob id, `KIWIOWNERS`
    defaults and the compile configuration) is looked up in the compile cache (blob
-   store, per deployment); only misses compile. Proposals, PR checks and merges share the
-   cache, so a document compiles once. With the same `KIWIOWNERS` and configuration, a
-   document whose blob is unchanged keeps its place without computing its key.
+   store, per deployment, `compile/<key>`); only misses are fetched and compile.
+   Proposals, PR checks, record ingest and merges share the cache, so a document compiles
+   once. With the same `KIWIOWNERS` and configuration, a document whose blob is unchanged
+   keeps its place without computing its key. The passages of compiled documents whose
+   classes the embedder may read are embedded on the backfill lane; when the embedder is
+   unavailable they stay missing and a backfill writes them.
 3. **Assemble**: the changed documents become a delta segment; their old versions become
    tombstones. Merges always start from the newest manifest under the lease.
 4. **Key checks**: only new keys are looked up across segments. A duplicate id fails the
@@ -212,34 +238,64 @@ durable job with id `<corpus>/<commit>`.
    tables and the findings' keys, from the keys a changed or removed document had or
    has, its outgoing edges and its glossary terms; `review-overdue` rescans the
    manifest's `review_by` dates each snapshot. Lint never blocks publishing.
-6. **Publish**: write the manifest, move the pointer forward only to a descendant of the
-   served commit. A force-push re-roots explicitly.
-7. **Reconcile**: a scheduled tick compares the forge head with the served commit; a lost
-   signal is rebuilt.
-8. **GC**: mark-and-sweep over manifests within retention (default one year, so `@rev`
-   citations resolve), running builds and open PR checks.
+6. **Publish**: write the manifest, hydrate the shards, move the pointer forward only to a
+   descendant of the served commit (its lineage from the forge's comparison), then activate
+   the shards at the pointer's generation. A force-push re-roots explicitly, and only to the
+   commit the branch points at; a build of a commit the branch has moved past publishes
+   nothing. A merge is started when due, a backfill when vectors are missing, and every open
+   pull request is checked again on the new base.
+7. **Reconcile**: a scheduled tick (every five minutes) compares the forge head with the
+   served commit and rebuilds a lost signal; it starts a backfill of a snapshot missing
+   vectors (so vectors return once the AI gate lets backfills through), flushes record
+   memtables, and runs the deployment's reconcile hooks.
+8. **GC**: mark-and-sweep (daily) over manifests within retention (default one year, so
+   `@rev` citations resolve), the served one, and the base of every open pull request's
+   check; live are their governance files, segments and documents' compiled forms. A key
+   is deleted only when it is still unreferenced at a collection at least a day after the
+   first that found it, so what a running build, check, proposal or reconcile session
+   wrote before publishing is never taken from it.
 9. **Governance**: a policy or principals change is a new manifest only; a KIWIOWNERS
    change recompiles documents whose defaults changed; a config change rebuilds fully,
    fanned out in batches, while the old snapshot serves.
 
 **PR checks** are keyed by `(head tree, base manifest)`: full-corpus lint, key checks and
-`kiwi policy test` on the head merged with the current base, posted as a check run.
-**Proposals** (`kiwi_propose`) compile into the shared cache, lint on the caller's view,
-and write through the forge's API (blobs, tree, commit, ref, pull request), keeping
-today's behaviour: a draft with `kiwi:owner-review` when hidden content conflicts,
-reviewers requested one by one, look-up before retry, fail-closed diffs.
+`kiwi policy test` on the head merged with the current base (GitHub's test merge commit),
+posted as the `kiwi` check run on the head. A check fails on invalid governance, documents
+that do not compile, duplicate ids, failing policy tests and new lint errors; existing
+findings are annotated, never held against the pull request. Each open pull request keeps
+a record of its latest check's base, which GC keeps; a closed one drops it.
+**Proposals** (`kiwi_propose`) are planned by the engine on the caller's view: every touched
+file is cut to the sections the caller reads, the changes apply there, permissions are
+decided per access chain (`propose` before and after; `direct` only with `merge` on every
+touched chain, no new file and no access change; an access change needs `merge` on the new
+chain and review), lint runs on the snapshot as the caller sees it, and only then are the
+real files made, every hidden section put back after the visible one it followed. The
+change is written through the forge's API (blobs, a tree on the base's, a commit with a
+`Proposed-by:` trailer, a branch, a pull request), keeping today's behaviour: a draft with
+`kiwi:owner-review` when hidden content conflicts (and the owners of the files in conflict
+requested one by one), look-up before retry, and fail-closed diffs (the commit must change
+the planned files and nothing else before the branch exists).
 
 ## Record corpora
 
-A corpus with `source = "records"` takes upserts and deletes by path with a monotonic
-`version`, through the HTTP ingest API (Kiwi token with `kiwi:ingest:<corpus>`) or an RPC
-binding on the same platform account.
+A record corpus is declared in the knowledge repository's `kiwi.toml`
+(`[records.<corpus>] prefixes = [...]`, `max_rows`) and takes upserts and deletes by path with
+a monotonic `version`, through the HTTP ingest API (`POST /ingest/<corpus>`, Kiwi token with
+`kiwi:ingest:<corpus>`) or an RPC binding on the same platform account (the `KiwiIngest`
+entrypoint on Cloudflare: the binding is the credential, the caller names a principal of the
+directory). A body is one call: `write` (upserts and deletes), `begin`, `put`, `commit`,
+`abort`.
 
-- Records land in the shard's **memtable** (SQLite) and are searchable as soon as they are
-  embedded; a background flush turns them into a segment.
-- A **reconcile session** (`begin`, `put`…, `commit(count)`) deletes absent records only
-  when complete and counted; an empty set or more than `max_rows` is refused.
+- Records compile through the shared compile cache into the memtable of the corpus's
+  shard 0 (SQLite) and are searchable as soon as they are embedded, which the ingest call
+  does at once; a background flush (batched by minute and keyed by the corpus's pointer
+  generation, chained while records keep arriving) turns them into a segment, publishes it
+  and drops the rows it holds.
+- A **reconcile session** (`begin`, `put`…, `commit(count, version)`) deletes absent records
+  only when complete and counted; an empty set or more than `max_rows` is refused.
 - Paths must fall under the corpus's declared prefixes; frontmatter `access:` is refused.
+  Every refused record emits `kiwi.ingest.rejected`; a committed session emits
+  `kiwi.reconcile.done`.
 - The corpus's governance is files in the knowledge repository; its manifest pins the
   governance hash.
 
@@ -564,8 +620,10 @@ Three streams, three open standards, never mixed:
   on an attribute that does not exist can never fail open.
 - **Deployment configuration**: hostname (`KIWI_ORIGIN`), the corpus (`KIWI_CORPUS_NAME`;
   `KIWI_CORPUS` is the coordinator's binding), the forge (`KIWI_FORGE`, `KIWI_CONNECT_URL`,
-  `KIWI_INSTALLATION_ID`, or an own App's ids), jurisdiction, platform secrets. On Cloudflare
-  this is the Worker's configuration; on Node, environment variables.
+  `KIWI_INSTALLATION_ID`, or an own App's ids), the knowledge repository (`KIWI_REPOSITORY`,
+  `owner/name`) and the branch served (`KIWI_BRANCH`, default `main`), jurisdiction, platform
+  secrets. On Cloudflare this is the Worker's configuration; on Node, environment variables.
+  The embedder is the policy's principal `plugin:embedder`.
 
 ## What 0.3 removes
 

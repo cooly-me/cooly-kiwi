@@ -60,9 +60,15 @@ importers:
 
   host/packages/adapter-cloudflare:
     dependencies:
+      '@kiwi/connect-client':
+        specifier: workspace:*
+        version: link:../connect-client
       '@kiwi/engine':
         specifier: workspace:*
         version: link:../engine
+      '@kiwi/engine-wasm':
+        specifier: workspace:*
+        version: link:../engine-wasm
       '@kiwi/ports':
         specifier: workspace:*
         version: link:../ports
@@ -187,8 +193,11 @@ importers:
       '@kiwi/engine':
         specifier: workspace:*
         version: link:../engine
+      '@kiwi/ports':
+        specifier: workspace:*
+        version: link:../ports
       zod:
-        specifier: ^4.1.12
+        specifier: 4.3.5
         version: 4.3.5
     devDependencies:
       '@types/node':

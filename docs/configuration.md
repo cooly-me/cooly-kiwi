@@ -38,6 +38,14 @@ tables name (`client_secret`, `headers_secret`, a webhook's `secret`) starts wit
 A change to `[atoms]` changes every compile key, so it rebuilds every document; a change
 to the server's tables compiles nothing.
 
+`[records.<corpus>]` declares a record corpus fed through the ingest API, governed by the
+same files:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `prefixes` | (required) | Path prefixes, each ending in `/`; every record path is a `.md` path under one of them. |
+| `max_rows` | `100000` | The most records a reconcile session may count. |
+
 ## `.kiwi/principals.yaml`
 
 ```yaml
