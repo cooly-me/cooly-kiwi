@@ -50,6 +50,8 @@ export interface RawBuildModule {
   policy_tests(files: string): string;
   propose_targets(manifest: Uint8Array, request: string, readBlock: RawBlockReader): string;
   propose(manifest: Uint8Array, request: string, readBlock: RawBlockReader): string;
+  claims(manifest: Uint8Array | null, docs: Uint8Array[], readBlock: RawBlockReader): string;
+  atom_lines(manifest: Uint8Array, ids: string, readBlock: RawBlockReader): string;
 }
 
 const CALLS = Object.freeze([
@@ -71,6 +73,8 @@ const CALLS = Object.freeze([
   "policy_tests",
   "propose_targets",
   "propose",
+  "claims",
+  "atom_lines",
 ] as const satisfies readonly (keyof RawBuildModule)[]);
 
 /** The module's calls were not what this binding expects (a stale build of the module). */

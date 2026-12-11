@@ -11,6 +11,7 @@ import {
   type EngineIdentity,
   type EngineQuery,
   type Governance,
+  type IdClaim,
   type KiwiEngine,
   type KiwiOwnersDefaults,
   type LintFinding,
@@ -183,6 +184,12 @@ const proposeSchema = z.discriminatedUnion("status", [
 ]);
 
 const labelsSchema = z.object({ labels: z.array(z.string()) });
+
+const claimsSchema = z.array(
+  z.object({ doc: z.number().int().min(0), key: z.string(), holder: z.string() }),
+);
+
+const linesSchema = z.record(z.string(), z.number().int().min(0));
 
 function parse<T>(schema: z.ZodType<T>, json: string, what: string): T {
   let value: unknown;
@@ -475,6 +482,24 @@ export class WasmBuild implements EngineBuild {
       notes: outcome.notes,
       compiled: outcome.compiled,
     };
+  }
+
+  claims(
+    manifest: Uint8Array | null,
+    docs: readonly Uint8Array[],
+    blocks: BlockReader,
+  ): readonly IdClaim[] {
+    const json = call(() => this.#raw().claims(manifest, [...docs], blocks));
+    return parse(claimsSchema, json, "claims");
+  }
+
+  atomLines(
+    manifest: Uint8Array,
+    ids: readonly string[],
+    blocks: BlockReader,
+  ): Readonly<Record<string, number>> {
+    const json = call(() => this.#raw().atom_lines(manifest, JSON.stringify(ids), blocks));
+    return parse(linesSchema, json, "atom lines");
   }
 
   /** The governance files' facts, parsed and checked. */

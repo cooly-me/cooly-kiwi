@@ -1,4 +1,5 @@
 import {
+  blake3Hex,
   fromUtf8,
   sha256Hex,
   utf8,
@@ -23,6 +24,7 @@ import {
   type EngineBuild,
   type EngineIdentity,
   type EngineQuery,
+  type IdClaim,
   type FusedAnswer,
   type Governance,
   type KiwiEngine,
@@ -122,9 +124,9 @@ export function decodeFakeManifest(bytes: Uint8Array): FakeManifest {
   return decodeJson<FakeManifest>(bytes, "kiwi-fake-manifest");
 }
 
-/** A manifest's content id, as the fake computes it. */
+/** A manifest's or segment's content id: BLAKE3, as the engine's. */
 export function fakeContentId(bytes: Uint8Array): string {
-  return sha256Hex(bytes);
+  return blake3Hex(bytes);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -573,6 +575,38 @@ class FakeBuild implements EngineBuild {
       const blob = change.path === undefined ? undefined : files.get(change.path);
       return change.path === undefined || blob === undefined ? [] : [{ file: change.path, blob }];
     });
+  }
+
+  /** Ids are the documents' atom ids; an earlier claim, or a live atom elsewhere, wins. */
+  claims(manifest: Uint8Array | null, docs: readonly Uint8Array[]): readonly IdClaim[] {
+    const decoded = docs.map((doc) => decodeJson<FakeDoc>(doc, "kiwi-fake-doc"));
+    const replaced = new Set(decoded.map((doc) => doc.path));
+    const taken = new Map<string, string>(
+      (manifest === null ? [] : decodeFakeManifest(manifest).atoms)
+        .filter((atom) => !replaced.has(atom.path))
+        .map((atom) => [atom.id.toLowerCase(), atom.id]),
+    );
+    const out: IdClaim[] = [];
+    decoded.forEach((doc, index) => {
+      const clash = doc.atoms.find((atom) => taken.has(atom.id.toLowerCase()));
+      if (clash !== undefined) {
+        out.push({
+          doc: index,
+          key: clash.id.toLowerCase(),
+          holder: taken.get(clash.id.toLowerCase()) ?? "",
+        });
+        return;
+      }
+      for (const atom of doc.atoms) {
+        taken.set(atom.id.toLowerCase(), atom.id);
+      }
+    });
+    return out;
+  }
+
+  atomLines(manifest: Uint8Array, ids: readonly string[]): Readonly<Record<string, number>> {
+    const known = new Set(decodeFakeManifest(manifest).atoms.map((atom) => atom.id));
+    return Object.fromEntries(ids.filter((id) => known.has(id)).map((id) => [id, 1]));
   }
 
   /** The fake plans whole-file writes and deletes only, always for review. */

@@ -425,6 +425,31 @@ export interface EngineBuild {
     blocks: BlockReader,
   ): readonly ProposeTarget[];
   propose(manifest: Uint8Array, request: ProposeRequest, blocks: BlockReader): ProposeOutcome;
+  /**
+   * The ids documents written over a snapshot (`manifest`, or none) would share with
+   * another live document or an earlier document of the batch: the claiming documents, by
+   * index, which a record corpus refuses.
+   */
+  claims(
+    manifest: Uint8Array | null,
+    docs: readonly Uint8Array[],
+    blocks: BlockReader,
+  ): readonly IdClaim[];
+  /** The source line of each atom id a manifest holds (absent ids are left out). */
+  atomLines(
+    manifest: Uint8Array,
+    ids: readonly string[],
+    blocks: BlockReader,
+  ): Readonly<Record<string, number>>;
+}
+
+/** An id a document of a batch would share with another. */
+export interface IdClaim {
+  /** The claiming document's index in the batch. */
+  readonly doc: number;
+  readonly key: string;
+  /** The atom that holds the id. */
+  readonly holder: string;
 }
 
 /**

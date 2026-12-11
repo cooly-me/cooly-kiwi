@@ -1,4 +1,5 @@
 import { EngineError, encodeVectors } from "@kiwi/engine";
+import { blake3Hex } from "@kiwi/ports";
 import { describe, expect, it } from "vitest";
 import { WasmEngine } from "../src/index.js";
 import { loadBuildModule } from "../src/node.js";
@@ -109,6 +110,57 @@ describe("the wasm engine", async () => {
     const facts = engine.build.docFacts(docs[0] ?? new Uint8Array());
     expect(facts).toMatchObject({ path: "a", docId: "A-1", declaresAccess: false });
     expect(engine.build.policyTests(GOVERNANCE)).toEqual([]);
+  });
+
+  it("addresses segments and manifests by the BLAKE3 the host checks", () => {
+    const engine = new WasmEngine(module);
+    const words = Array.from({ length: 6000 }, (_, i) => `w${(i * 7919) % 100_003}q${i}`);
+    const big = `# Big\n\n${words.join(" ")}\n`;
+    const tree: [string, string][] = [["big.md", "blob-big"]];
+    const plan = engine.build.plan(null, { tree, governance: GOVERNANCE });
+    const entry = plan.compile[0];
+    if (entry === undefined) {
+      throw new Error("nothing planned");
+    }
+    const doc = engine.build.compile(
+      entry.path,
+      new TextEncoder().encode(big),
+      entry.defaults,
+      null,
+    );
+    const out = engine.build.assemble(
+      {
+        source: "git",
+        commit: "b".repeat(40),
+        asOf: "2026-12-12",
+        full: true,
+        governance: GOVERNANCE,
+        files: plan.files,
+        docs: [{ blob: entry.blob, key: entry.key }],
+        removed: [],
+        recordPrefixes: null,
+      },
+      null,
+      [doc],
+      new Uint8Array(),
+      () => new Uint8Array(),
+    );
+    expect(out.segment?.byteLength ?? 0).toBeGreaterThan(16 * 1024);
+    expect(blake3Hex(out.segment ?? new Uint8Array())).toBe(out.segmentId);
+    expect(blake3Hex(out.manifest ?? new Uint8Array())).toBe(out.manifestId);
+    // A document claiming the path of a live one as its id is named.
+    const segment = out.segment ?? new Uint8Array();
+    const twin = engine.build.compile(
+      "twin.md",
+      new TextEncoder().encode("---\nid: big\n---\n# Twin\n"),
+      entry.defaults,
+      null,
+    );
+    expect(
+      engine.build.claims(out.manifest, [twin], (_id, offset, length) =>
+        segment.subarray(offset, offset + length),
+      ),
+    ).toEqual([{ doc: 0, key: "big", holder: "big" }]);
   });
 
   it("gives every engine its own instance", () => {
