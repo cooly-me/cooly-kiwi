@@ -302,8 +302,10 @@ fn read_top(served: &Served, view: &kiwi_engine::query::View, ids: &[String]) ->
 }
 
 const STOPWORDS: &[&str] = &[
-    "the", "and", "for", "with", "that", "this", "what", "how", "why", "when", "who", "does", "are", "was",
-    "our", "from", "can", "you", "there", "after", "before", "about", "into", "not", "than", "rather",
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "is", "are", "do", "does", "we", "our",
+    "what", "how", "why", "which", "who", "when", "it", "be", "by", "with", "at", "as", "that", "this",
+    "from", "can", "i", "you", "there", "after", "before", "about", "into", "not", "no", "if", "than",
+    "rather",
 ];
 
 fn content_words(text_in: &str) -> BTreeSet<String> {
@@ -410,7 +412,7 @@ fn run_search_mode(
                     .collect()
             })
             .unwrap_or_default();
-        let truth = served.view(&Identity::new("erin", "claude-code", "http"))?;
+        let truth = served.view_all();
         let mut answers = BTreeSet::new();
         for id in &question.answers {
             answers.insert(
@@ -459,7 +461,7 @@ fn run_navigation(served: &Served, questions: &[Question], repeat: usize) -> Res
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         let picks: Vec<String> = scored.into_iter().take(5).map(|(_, _, id)| id).collect();
-        let truth = served.view(&Identity::new("erin", "claude-code", "http"))?;
+        let truth = served.view_all();
         let mut answers = BTreeSet::new();
         for id in &question.answers {
             answers.extend(resolve(served, &truth, id)?);

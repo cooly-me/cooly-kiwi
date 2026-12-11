@@ -16,7 +16,7 @@ use crate::query::common::{
 };
 use crate::query::config::{MAX_QUERIES, MAX_QUERY_CHARS, QUERY_FLOOR};
 use crate::query::shard::DENSE_CANDIDATES;
-use kiwi_index::Analyzer;
+use kiwi_index::{Analyzer, TermKind};
 
 const EXACT_WEIGHT: f64 = 2.0;
 const ID_WEIGHT: f64 = 1.5;
@@ -150,11 +150,21 @@ fn windows(folded: &str) -> Vec<(usize, String, Vec<String>)> {
     out
 }
 
-fn query_terms(analyzer: &mut Analyzer, text: &str) -> Vec<WeightedTerm> {
+/// The weighted terms of a query text under a corpus's settings; terms of no weight are
+/// left out.
+fn query_terms(analyzer: &mut Analyzer, text: &str, config: &QueryConfig) -> Vec<WeightedTerm> {
     analyzer
         .query_terms(text)
         .into_iter()
-        .map(|t| (t.term, t.weight))
+        .map(|t| {
+            let weight = match t.kind {
+                TermKind::Main => 1.0,
+                TermKind::Exact => config.exact_weight,
+                TermKind::Bigram => config.bigram_weight,
+            };
+            (t.term, weight)
+        })
+        .filter(|(_, weight)| *weight > 0.0)
         .collect()
 }
 
@@ -273,7 +283,7 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
         let mut terms: BTreeSet<String> = BTreeSet::new();
         if rank.retrievers {
             for text in &rank.lexical {
-                let query = query_terms(&mut analyzer, text);
+                let query = query_terms(&mut analyzer, text, &corpus.config);
                 terms.extend(query.iter().map(|(t, _)| t.clone()));
                 lexical.push(LexicalQuery {
                     terms: query,
@@ -282,7 +292,7 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
                 });
             }
             for (docs, rest, _) in &rank.scoped {
-                let query = query_terms(&mut analyzer, rest);
+                let query = query_terms(&mut analyzer, rest, &corpus.config);
                 terms.extend(query.iter().map(|(t, _)| t.clone()));
                 lexical.push(LexicalQuery {
                     terms: query,

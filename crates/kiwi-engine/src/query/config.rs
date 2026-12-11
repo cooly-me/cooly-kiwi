@@ -72,6 +72,13 @@ pub struct QueryConfig {
     /// The rerank is skipped when the first result's fused score is at least this many
     /// times the second's: the order is already clear.
     pub rerank_margin: f64,
+    /// The weight of a query word's exact form (with its diacritics), added to its
+    /// folded form's (1): it tells `toán` from `toàn`.
+    pub exact_weight: f64,
+    /// The weight of a query's syllable bigrams, added to their syllables'. Off by
+    /// default: on Kiwi-Bench's catalogue of near-duplicate records they cost recall
+    /// at every weight tried; a deployment whose own labels favour them turns them on.
+    pub bigram_weight: f64,
 }
 
 impl Default for QueryConfig {
@@ -87,6 +94,8 @@ impl Default for QueryConfig {
             lexical_weight: None,
             rerank_top_k: 0,
             rerank_margin: 1.5,
+            exact_weight: 0.25,
+            bigram_weight: 0.0,
         }
     }
 }

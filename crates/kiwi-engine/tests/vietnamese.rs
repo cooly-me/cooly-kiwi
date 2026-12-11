@@ -1,10 +1,10 @@
 //! Vietnamese analysis earns its place: on a small Vietnamese and English corpus whose
 //! Vietnamese words collide once their diacritics are folded away (`toán` and `toàn`,
-//! `bán`, `bàn` and `bạn`, `tiền` and `tiên`), the analyzer that keeps diacritics in its
-//! main terms, adds the folded term at a lower weight and indexes syllable bigrams ranks
-//! better than analysis that folds everything (the analysis before it, reproduced by
-//! folding the corpus and the queries first). Queries typed without diacritics still
-//! find their answer, and English ranks as before. The lexical tiers alone are compared.
+//! `bán`, `bàn` and `bạn`, `tiền` and `tiên`), the analysis that adds each word's exact
+//! form (with its diacritics) to its folded form ranks better than folding alone (the
+//! analysis before it, reproduced by folding the corpus and the queries first).
+//! Queries typed without diacritics still find their answer, and English ranks as
+//! before. The lexical tiers alone are compared.
 
 #![allow(clippy::unwrap_used)]
 
@@ -142,7 +142,7 @@ fn ranks(served: &Served, folded: bool) -> Vec<f64> {
 }
 
 #[test]
-fn diacritics_and_bigrams_rank_vietnamese_better() {
+fn exact_diacritics_rank_vietnamese_better() {
     let new = ranks(&corpus(false), false);
     let old = ranks(&corpus(true), true);
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;

@@ -4,22 +4,21 @@
 //! Tokens of 40 bytes or more are dropped, the rest are lowercased (and composed, NFC).
 //! Each token gives:
 //!
-//! - its **main term**: an ASCII token stemmed with the Snowball English stemmer
-//!   (`payments` → `payment`); any other token as written, lowercased, so Vietnamese
-//!   `toán` and `toàn` stay two words;
-//! - its **folded term**, `~` and the token folded to ASCII and stemmed (`~toan`), when
-//!   folding changes it: one field holds both, and a query matches the folded term at a
-//!   lower weight, so `thanh toan` typed without diacritics still finds `thanh toán`;
+//! - its **main term**: the token folded to ASCII where a folding exists and stemmed
+//!   with the Snowball English stemmer (`payments` → `payment`, `toán` → `toan`), so a
+//!   query typed without diacritics finds the same words;
+//! - when folding changed it, its **exact term**, `^` and the token as written,
+//!   lowercased (`^toán`): Vietnamese `toán` and `toàn` fold alike, and a query that
+//!   keeps its diacritics scores the exact word higher;
 //! - in a Vietnamese atom (one whose text holds a letter only Vietnamese writes, such
 //!   as `ư`, `đ` or `ế`), the **syllable bigram** of each token with the one before it,
-//!   folded (`thanh toan`): Vietnamese words are mostly two syllables, and a bigram
-//!   scores the word, not two unrelated syllables.
+//!   folded (`thanh toan`): Vietnamese words are mostly two syllables.
 //!
 //! A field's length counts main terms only. A query gives every token's main term, its
-//! folded term, the folded form as a main term (an ASCII document has only main terms)
-//! and the bigram of each pair of consecutive tokens, each with its weight
-//! ([`QueryTerm`]); an English query's bigrams and folded terms find nothing in English
-//! atoms, so English ranking is the stemmed unigrams alone.
+//! exact term when it has diacritics and the bigram of each pair of consecutive tokens,
+//! each with its kind ([`QueryTerm`]); the query side weighs them: exact terms and
+//! bigrams add to the main terms' score, so English, and Vietnamese typed without
+//! diacritics, rank on the folded unigrams alone.
 
 use std::borrow::Cow;
 
@@ -32,17 +31,9 @@ use crate::fold_table::FOLD;
 /// every compile key, so every document is analysed again.
 pub const ANALYZER_REVISION: &str = "analyzer-2";
 
-/// The first character of a folded term. Tokens are alphanumeric, so no main term
+/// The first character of an exact term. Tokens are alphanumeric, so no main term
 /// starts with it; a bigram holds a space, which no unigram does.
-pub const FOLDED_PREFIX: char = '~';
-
-/// The weight of a query's main terms.
-pub const MAIN_WEIGHT: f64 = 1.0;
-/// The weight of a query's folded terms (and of the folded form looked up as a main
-/// term): a match that ignores diacritics counts less than one that keeps them.
-pub const FOLDED_WEIGHT: f64 = 0.5;
-/// The weight of a query's syllable bigrams.
-pub const BIGRAM_WEIGHT: f64 = 0.5;
+pub const EXACT_PREFIX: char = '^';
 
 /// Tokens of this many bytes or more are dropped (hashes, base64, long URLs).
 const MAX_TOKEN_BYTES: usize = 40;
@@ -50,20 +41,33 @@ const MAX_TOKEN_BYTES: usize = 40;
 /// The most tokens of one query that are looked up; the rest are ignored.
 pub const MAX_QUERY_TOKENS: usize = 32;
 
-/// One term of a query and its weight.
-#[derive(Debug, Clone, PartialEq)]
+/// What a query term is, which decides its weight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TermKind {
+    /// A main term: folded and stemmed.
+    Main,
+    /// A token as written, with its diacritics.
+    Exact,
+    /// A syllable bigram.
+    Bigram,
+}
+
+/// One term of a query and what it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryTerm {
     /// The term as indexed.
     pub term: String,
-    /// Its weight in the score.
-    pub weight: f64,
+    /// What it is.
+    pub kind: TermKind,
 }
 
 /// The analysed forms of one token.
 struct Forms {
-    /// The main term.
+    /// The main term: folded and stemmed.
     main: String,
-    /// The token folded to ASCII and stemmed.
+    /// The token as written, lowercased, when folding changed it.
+    exact: Option<String>,
+    /// The token folded, unstemmed, for bigrams.
     folded: String,
 }
 
@@ -148,8 +152,9 @@ impl Analyzer {
             self.lower.make_ascii_lowercase();
             let main = self.stem(&self.lower);
             return Some(Forms {
-                folded: main.clone(),
                 main,
+                exact: None,
+                folded: self.lower.clone(),
             });
         }
         for ch in raw.nfc() {
@@ -168,17 +173,18 @@ impl Analyzer {
         // Some lowercase letters fold to capitals (small capitals such as `ᴀ`, and
         // `ǥ`), so the folded form is lowercased again.
         self.folded.make_ascii_lowercase();
-        let folded = self.stem(&self.folded);
+        let main = self.stem(&self.folded);
         Some(Forms {
-            main: self.lower.clone(),
-            folded,
+            main,
+            exact: (self.lower != self.folded).then(|| self.lower.clone()),
+            folded: self.folded.clone(),
         })
     }
 
     /// Calls `emit(term, counted)` with every index term of one field's `text`, in
     /// order (repeated terms repeat). `counted` is true for main terms, the ones a
-    /// field's length counts; folded terms follow their main term, and with `bigrams`
-    /// (a Vietnamese atom) each token after the first is followed by its bigram.
+    /// field's length counts; exact terms follow their main term, and with `bigrams` (a
+    /// Vietnamese atom) each token after the first is followed by its bigram.
     pub fn index_terms(&mut self, text: &str, bigrams: bool, mut emit: impl FnMut(&str, bool)) {
         let mut previous: Option<String> = None;
         tokens(text, |raw| {
@@ -187,8 +193,8 @@ impl Analyzer {
                 return;
             };
             emit(&forms.main, true);
-            if forms.folded != forms.main {
-                emit(&format!("{FOLDED_PREFIX}{}", forms.folded), false);
+            if let Some(exact) = &forms.exact {
+                emit(&format!("{EXACT_PREFIX}{exact}"), false);
             }
             if bigrams {
                 if let Some(before) = &previous {
@@ -199,10 +205,9 @@ impl Analyzer {
         });
     }
 
-    /// The terms of a query, each once with its highest weight, in order of first
-    /// appearance: for each of its first [`MAX_QUERY_TOKENS`] tokens the main term, the
-    /// folded term and the folded form as a main term, and the bigram of each pair of
-    /// consecutive tokens.
+    /// The terms of a query, each once, in order of first appearance: for each of its
+    /// first [`MAX_QUERY_TOKENS`] tokens the main term and its exact term, and the
+    /// bigram of each pair of consecutive tokens.
     pub fn query_terms(&mut self, text: &str) -> Vec<QueryTerm> {
         let mut forms: Vec<Option<Forms>> = Vec::new();
         tokens(text, |raw| {
@@ -211,9 +216,10 @@ impl Analyzer {
             }
         });
         let mut out: Vec<QueryTerm> = Vec::new();
-        let mut add = |term: String, weight: f64| match out.iter_mut().find(|t| t.term == term) {
-            Some(existing) => existing.weight = existing.weight.max(weight),
-            None => out.push(QueryTerm { term, weight }),
+        let mut add = |term: String, kind: TermKind| {
+            if !out.iter().any(|t| t.term == term) {
+                out.push(QueryTerm { term, kind });
+            }
         };
         let mut previous: Option<&str> = None;
         for token in &forms {
@@ -221,13 +227,12 @@ impl Analyzer {
                 previous = None;
                 continue;
             };
-            add(token.main.clone(), MAIN_WEIGHT);
-            add(format!("{FOLDED_PREFIX}{}", token.folded), FOLDED_WEIGHT);
-            if token.folded != token.main {
-                add(token.folded.clone(), FOLDED_WEIGHT);
+            add(token.main.clone(), TermKind::Main);
+            if let Some(exact) = &token.exact {
+                add(format!("{EXACT_PREFIX}{exact}"), TermKind::Exact);
             }
             if let Some(before) = previous {
-                add(format!("{before} {}", token.folded), BIGRAM_WEIGHT);
+                add(format!("{before} {}", token.folded), TermKind::Bigram);
             }
             previous = Some(&token.folded);
         }
@@ -257,16 +262,18 @@ mod tests {
     }
 
     #[test]
-    fn ascii_tokens_are_stemmed_and_others_keep_their_diacritics() {
+    fn main_terms_fold_and_stem() {
         let mut analyzer = Analyzer::new();
         assert_eq!(
             analyzer.collect("Thanh toán trả góp, ĐƯỜNG payments!"),
-            vec!["thanh", "toán", "trả", "góp", "đường", "payment"]
+            vec!["thanh", "toan", "tra", "gop", "duong", "payment"]
         );
         assert_eq!(
             analyzer.collect("Idempotency-Keys ADR-005"),
             vec!["idempot", "key", "adr", "005"]
         );
+        assert_eq!(analyzer.collect("Straße Æsir"), vec!["strass", "aesir"]);
+        assert_eq!(analyzer.collect("ǥrid ᴀlpha"), analyzer.collect("grid alpha"));
         assert_eq!(analyzer.collect("決済 платеж"), vec!["決済", "платеж"]);
         let long = "a".repeat(40);
         assert_eq!(
@@ -276,16 +283,11 @@ mod tests {
     }
 
     #[test]
-    fn folded_terms_follow_their_main_term() {
+    fn exact_terms_follow_their_main_term() {
         let mut analyzer = Analyzer::new();
         assert_eq!(
-            index(&mut analyzer, "toán payments Straße", false),
-            vec!["toán", "~toan", "payment", "straße", "~strass"]
-        );
-        assert_eq!(
-            index(&mut analyzer, "ǥrid", false),
-            vec!["ǥrid", "~grid"],
-            "a letter folding to a capital is lowercased again"
+            index(&mut analyzer, "toán payments", false),
+            vec!["toan", "^toán", "payment"]
         );
     }
 
@@ -295,7 +297,10 @@ mod tests {
         let composed = "Thanh toán đơn hàng";
         let decomposed: String = composed.nfd().collect();
         assert_ne!(composed, decomposed);
-        assert_eq!(analyzer.collect(&decomposed), analyzer.collect(composed));
+        assert_eq!(
+            index(&mut analyzer, &decomposed, true),
+            index(&mut analyzer, composed, true)
+        );
     }
 
     #[test]
@@ -305,7 +310,7 @@ mod tests {
         assert!(!is_vietnamese("Café au lait, naïve"));
         assert_eq!(
             index(&mut analyzer, "kinh doanh toán", true),
-            vec!["kinh", "doanh", "kinh doanh", "toán", "~toan", "doanh toan"]
+            vec!["kinh", "doanh", "kinh doanh", "toan", "^toán", "doanh toan"]
         );
     }
 
@@ -313,22 +318,21 @@ mod tests {
     fn a_query_looks_up_every_form_with_its_weight() {
         let mut analyzer = Analyzer::new();
         let terms = analyzer.query_terms("thanh toán");
-        let names: Vec<(&str, f64)> = terms.iter().map(|t| (t.term.as_str(), t.weight)).collect();
+        let names: Vec<(&str, TermKind)> = terms.iter().map(|t| (t.term.as_str(), t.kind)).collect();
         assert_eq!(
             names,
             vec![
-                ("thanh", MAIN_WEIGHT),
-                ("~thanh", FOLDED_WEIGHT),
-                ("toán", MAIN_WEIGHT),
-                ("~toan", FOLDED_WEIGHT),
-                ("toan", FOLDED_WEIGHT),
-                ("thanh toan", BIGRAM_WEIGHT),
+                ("thanh", TermKind::Main),
+                ("toan", TermKind::Main),
+                ("^toán", TermKind::Exact),
+                ("thanh toan", TermKind::Bigram),
             ]
         );
-        // A repeated term keeps its highest weight.
-        let terms = analyzer.query_terms("toan toán");
-        assert_eq!(terms[0].term, "toan");
-        assert_eq!(terms[0].weight, MAIN_WEIGHT);
+        // Typed without diacritics, the same main terms.
+        let plain = analyzer.query_terms("thanh toan");
+        assert_eq!(plain[0].term, "thanh");
+        assert_eq!(plain[1].term, "toan");
+        assert_eq!(plain.len(), 3);
     }
 
     #[test]

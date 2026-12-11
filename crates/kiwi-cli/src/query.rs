@@ -79,6 +79,11 @@ impl Served {
         Ok(view_of(manifest, manifest, identity)?)
     }
 
+    /// A view of every class: what the bench resolves its answers with.
+    pub fn view_all(&self) -> View {
+        View::new(self.snapshot.manifest.classes.iter().map(|(id, _)| *id))
+    }
+
     /// Answers `tool` for `view`: the answer's JSON, or the refusal's message as an error.
     /// Queries are embedded when the snapshot has vectors.
     pub fn answer(&self, view: &View, tool: &Tool<'_>) -> Result<String> {
