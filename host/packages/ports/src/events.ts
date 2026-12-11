@@ -142,7 +142,7 @@ export interface OutboxReport {
 export class SqlOutbox implements EventBus {
   readonly #sql: SqlStore;
   readonly #clock: Clock;
-  readonly #consumers: readonly EventConsumer[];
+  #consumers: readonly EventConsumer[];
   readonly #policy: DeliveryPolicy;
   readonly #deadLetter: (letter: DeadLetter) => Promise<void>;
 
@@ -195,6 +195,29 @@ export class SqlOutbox implements EventBus {
           );
         }
       }
+    });
+  }
+
+  /**
+   * Replaces the consumers (destinations configured in governance change with a snapshot).
+   * Pending deliveries to a destination that is gone are dropped, as a queue consumer drops
+   * messages for a destination removed from the configuration; the rest carry on.
+   */
+  reconfigure(consumers: readonly EventConsumer[]): void {
+    assertConsumers(consumers);
+    this.#consumers = consumers;
+    const kept = consumers.map((consumer) => consumer.destination);
+    this.#sql.transaction(() => {
+      const placeholders = kept.map(() => "?").join(", ");
+      this.#sql.exec(
+        kept.length === 0
+          ? "DELETE FROM outbox_deliveries"
+          : `DELETE FROM outbox_deliveries WHERE destination NOT IN (${placeholders})`,
+        ...kept,
+      );
+      this.#sql.exec(
+        "DELETE FROM outbox_events WHERE NOT EXISTS (SELECT 1 FROM outbox_deliveries d WHERE d.seq = outbox_events.seq)",
+      );
     });
   }
 
