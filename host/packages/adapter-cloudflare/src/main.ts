@@ -1,6 +1,6 @@
 /**
- * The deployment's module (`main` in wrangler.template.jsonc): the Worker entry and every
- * class over the engine's wasm modules. Everything is built per invocation from the
+ * The deployment's module (`main` in the repository root's wrangler.jsonc): the Worker entry
+ * and every class over the engine's wasm modules. Everything is built per invocation from the
  * bindings, so nothing here holds state.
  */
 import buildModule from "@kiwi/engine-wasm/kiwi_build.wasm";

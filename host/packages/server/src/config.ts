@@ -19,7 +19,8 @@ import { z } from "zod";
  * | `KIWI_BRANCH` | the branch served (default `main`) |
  * | `KIWI_SHARDS` | shards each corpus spreads its segments over (1 to 64, default 1) |
  *
- * Secrets: `KIWI_CONNECT_KEY` (the deployment's ES256 private JWK, with `connect`);
+ * Secrets: `KIWI_CONNECT_KEY` (the deployment's ES256 private JWK, with `connect`) and
+ * `KIWI_CONNECT_KEY_NEXT` (the key being registered, which `/connect/verify` proves);
  * `KIWI_GITHUB_APP_KEY`, `KIWI_GITHUB_CLIENT_SECRET`, `KIWI_GITHUB_WEBHOOK_SECRET` (with
  * `github-app`); and the secrets `kiwi.toml` names (sign-in, telemetry destinations).
  */
@@ -53,6 +54,11 @@ export type ForgeConfig =
 /** The connect secret's name and the own App's secrets' names. */
 export const FORGE_SECRETS = Object.freeze({
   connectKey: "KIWI_CONNECT_KEY",
+  /**
+   * The key `kiwi connect` is registering: `/connect/verify` signs with it while it is set,
+   * and requests to Connect keep the registered `connectKey` until it replaces it.
+   */
+  connectKeyNext: "KIWI_CONNECT_KEY_NEXT",
   appKey: "KIWI_GITHUB_APP_KEY",
   clientSecret: "KIWI_GITHUB_CLIENT_SECRET",
   webhookSecret: "KIWI_GITHUB_WEBHOOK_SECRET",

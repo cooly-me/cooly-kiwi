@@ -4,3 +4,5 @@ dist
 .wrangler
 host/packages/engine-wasm/wasm
 host/packages/adapter-cloudflare/test/.generated
+host/packages/adapter-node/wasm
+host/packages/cli/wasm

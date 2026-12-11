@@ -14,8 +14,8 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 describe("the bundled Node entry", () => {
   it("runs as `node` with a data directory and serves HTTP", async () => {
-    const entry = join(root, "kiwi-node.mjs");
-    const components = join(root, "components.mjs");
+    const entry = join(root, "dist", "kiwi-node.mjs");
+    const components = join(root, "dist", "components.mjs");
     await (bundle as (entry: string, outfile: string) => Promise<unknown>)(
       here("../src/bin.ts"),
       entry,

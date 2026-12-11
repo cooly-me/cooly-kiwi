@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { IntervalScheduler, type NodeHost, type NodeHostConfig, createNodeHost } from "./index.js";
@@ -22,6 +23,9 @@ import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/s
 import { assertPublicEndpoint, publicHttpAgents } from "./public-fetch.js";
 import { OtelTelemetry, otlpExporters } from "./telemetry.js";
 
+/** The directory under the data directory that holds secrets, one file per name. */
+export const SECRETS_DIR = "secrets";
+
 /**
  * The components of a deployment on Node, with the engine its shards open. `attach` hands
  * them the deployment once its ports exist (the job runner registers their job kinds first).
@@ -37,9 +41,15 @@ export interface KiwiNodeOptions {
   readonly dataDir: string;
   /** The filesystem under `dataDir` (default) or an S3-compatible bucket. */
   readonly blobs?: NodeHostConfig["blobs"];
+  /** An OpenAI-compatible embedding endpoint; none answers lexically. */
+  readonly embedder?: NodeHostConfig["embedder"];
+  /** An OpenAI-compatible rerank endpoint. */
+  readonly reranker?: NodeHostConfig["reranker"];
   readonly components: NodeComponents;
   /** Prefix of the environment variables that hold secrets. */
   readonly secretPrefix?: string;
+  /** Where secrets the environment lacks are read from (default `<dataDir>/secrets`). */
+  readonly secretsDir?: string;
   /** The deployment's own telemetry (OTLP from `OTEL_EXPORTER_OTLP_ENDPOINT` by default). */
   readonly telemetry?: Telemetry;
   readonly clock?: Clock;
@@ -48,12 +58,28 @@ export interface KiwiNodeOptions {
   readonly fetch?: typeof globalThis.fetch;
 }
 
-/** The deployment's telemetry from the standard OpenTelemetry variable, or none. */
+/** `OTEL_EXPORTER_OTLP_HEADERS`: `name=value` pairs, comma-separated, values URL-encoded. */
+export function otlpHeaders(value: string | undefined): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const pair of (value ?? "").split(",")) {
+    const equals = pair.indexOf("=");
+    if (equals <= 0) continue;
+    headers[decodeURIComponent(pair.slice(0, equals).trim())] = decodeURIComponent(
+      pair.slice(equals + 1).trim(),
+    );
+  }
+  return headers;
+}
+
+/** The deployment's telemetry from the standard OpenTelemetry variables, or none. */
 function defaultTelemetry(env: KiwiNodeOptions["env"]): Telemetry {
   const endpoint = env.OTEL_EXPORTER_OTLP_ENDPOINT;
   return endpoint === undefined || endpoint === ""
     ? new NoopTelemetry()
-    : new OtelTelemetry({ serviceName: "kiwi", ...otlpExporters({ endpoint }) });
+    : new OtelTelemetry({
+        serviceName: "kiwi",
+        ...otlpExporters({ endpoint, headers: otlpHeaders(env.OTEL_EXPORTER_OTLP_HEADERS) }),
+      });
 }
 
 /**
@@ -75,6 +101,8 @@ export class KiwiNode {
     this.host = createNodeHost({
       dataDir: options.dataDir,
       blobs: options.blobs ?? { kind: "fs" },
+      ...(options.embedder === undefined ? {} : { embedder: options.embedder }),
+      ...(options.reranker === undefined ? {} : { reranker: options.reranker }),
       engines: options.components.shardEngines,
       jobs: options.components.jobs.definitions,
       consumers: [],
@@ -83,6 +111,7 @@ export class KiwiNode {
       env: options.env,
       telemetry,
       ...(options.secretPrefix === undefined ? {} : { secretPrefix: options.secretPrefix }),
+      secretsDir: options.secretsDir ?? join(options.dataDir, SECRETS_DIR),
       ...(options.clock === undefined ? {} : { clock: options.clock }),
       ...(options.random === undefined ? {} : { random: options.random }),
     });

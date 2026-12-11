@@ -4,6 +4,8 @@ import { ManualClock } from "@kiwi/ports/testing";
 import { FakeEngine } from "@kiwi/engine/testing";
 import {
   ConfigError,
+  adminRedirectRefused,
+  isLoopbackRedirect,
   OidcSignIn,
   SettingsError,
   SignInFailed,
@@ -150,6 +152,33 @@ describe("principals and clients", () => {
     });
     expect(stdioCaller(directory, "alice", "https://client.example/kiwi.json").admin).toBe(true);
     expect(() => stdioCaller(directory, "nobody", "cli")).toThrow(/unknown_principal/);
+  });
+});
+
+describe("admin redirects", () => {
+  it("send kiwi:admin to loopback redirects only", () => {
+    for (const uri of [
+      "http://127.0.0.1:5555/callback",
+      "http://localhost/callback",
+      "http://[::1]:80/cb",
+    ]) {
+      expect(isLoopbackRedirect(uri), uri).toBe(true);
+    }
+    for (const uri of [
+      "https://127.0.0.1/callback",
+      "http://127.0.0.1.evil.example/cb",
+      "https://claude.ai/callback",
+      "not a url",
+    ]) {
+      expect(isLoopbackRedirect(uri), uri).toBe(false);
+    }
+    const admin = { id: "https://kiwi.cooly.me/cli/client.json", admin: true, labels: null };
+    expect(adminRedirectRefused(admin, ["kiwi:admin"], "https://evil.example/cb")).toBe(true);
+    expect(adminRedirectRefused(admin, ["kiwi:read"], "https://evil.example/cb")).toBe(false);
+    expect(adminRedirectRefused(admin, ["kiwi:admin"], "http://127.0.0.1:1/cb")).toBe(false);
+    expect(
+      adminRedirectRefused({ ...admin, admin: false }, ["kiwi:admin"], "https://e.example/cb"),
+    ).toBe(false);
   });
 });
 

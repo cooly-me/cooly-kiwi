@@ -33,6 +33,7 @@ import type { JWK } from "jose";
 import { FORGE_SECRETS, resourceOf } from "./config.js";
 import {
   CallerRefused,
+  adminRedirectRefused,
   grantSubjects,
   listedClient,
   mayAdminister,
@@ -417,7 +418,8 @@ export class KiwiServer {
     snapshot: ServedSnapshot | null,
   ): Promise<Response> {
     const clientId = new URL(request.url).searchParams.get("client_id") ?? "";
-    if (snapshot === null || listedClient(snapshot.governance.directory, clientId) === null) {
+    const listed = snapshot === null ? null : listedClient(snapshot.governance.directory, clientId);
+    if (listed === null) {
       return localError("this client is not one this knowledge base lets sign in");
     }
     let authRequest;
@@ -430,6 +432,12 @@ export class KiwiServer {
           : Response.redirect(error.redirectTo, 302);
       }
       throw error;
+    }
+    // Answered here, never redirected: the redirect is the very thing not trusted.
+    if (adminRedirectRefused(listed, authRequest.scope, authRequest.redirectUri)) {
+      return localError(
+        "kiwi:admin is granted only to a client on this machine (a loopback redirect)",
+      );
     }
     const signIn = snapshot === null ? null : await this.runtime.signIn(snapshot.settings);
     if (signIn === null) {
@@ -605,13 +613,19 @@ export class KiwiServer {
     );
   }
 
-  /** `/connect/verify`: proves to Kiwi Connect that this origin holds the registered key. */
+  /**
+   * `/connect/verify`: proves to Kiwi Connect that this origin holds the key being registered:
+   * `KIWI_CONNECT_KEY_NEXT` while a registration is under way, else the registered key.
+   */
   async #verify(request: Request): Promise<Response> {
     const forge = this.runtime.config.forge;
     if (forge.kind !== "connect") {
       return json({ error: "not_found" }, 404);
     }
-    const key = JSON.parse(await this.#deps.secrets.require(FORGE_SECRETS.connectKey)) as JWK;
+    const next = await this.#deps.secrets.get(FORGE_SECRETS.connectKeyNext);
+    const key = JSON.parse(
+      next ?? (await this.#deps.secrets.require(FORGE_SECRETS.connectKey)),
+    ) as JWK;
     return answerVerification(request, {
       connectUrl: forge.connectUrl,
       deploymentUrl: this.runtime.config.origin,

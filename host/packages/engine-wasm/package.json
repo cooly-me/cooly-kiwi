@@ -12,6 +12,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "prebuilt": "node scripts/fetch.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "bench:memory": "vitest run --config vitest.bench.config.ts"

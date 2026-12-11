@@ -1,11 +1,16 @@
 // A Kiwi deployment on Cloudflare: one Worker holds the server and every class, so a
-// deployment is one `wrangler deploy`, and the Deploy to Cloudflare button provisions every
-// resource below (R2, KV, Queues, Workflows, Durable Objects, Workers AI, Analytics Engine).
+// deployment is one `wrangler deploy`. The Deploy to Cloudflare button reads this file from the
+// repository root, creates the R2 bucket, the KV namespace, the queue and the Durable Objects,
+// binds Workers AI, and deploys; the Workflow, the cron triggers, the rate limiter and the
+// Analytics Engine dataset come with the deploy itself. docs/deploy.md lists what stays manual
+// (a custom domain, a jurisdiction's bucket).
 //
-// `main` is the deployment's module: the handlers and classes of src/worker.ts over the
-// engine binding (KiwiEnv in src/env.ts lists the bindings).
+// `main` is the deployment's module: the handlers and classes of the Cloudflare adapter over
+// the engine's wasm modules. `pnpm build` downloads those a release built from these sources,
+// checked against host/packages/engine-wasm/wasm.lock, so a build needs Node and pnpm only.
+// KiwiEnv in host/packages/adapter-cloudflare/src/env.ts lists the bindings.
 //
-// Variables (`vars`, set by `npx kiwi connect`):
+// Variables (`npx @cooly/kiwi connect` sets the forge's):
 //   KIWI_ORIGIN           the deployment's https origin (its custom domain or workers.dev URL)
 //   KIWI_CORPUS_NAME      the knowledge repository's corpus (default "default")
 //   KIWI_FORGE            "connect" (Kiwi Connect), "github-app" (an App of your own) or "none"
@@ -14,24 +19,35 @@
 //   KIWI_GITHUB_APP_ID, KIWI_GITHUB_CLIENT_ID   your own App (with "github-app")
 //   KIWI_REPOSITORY       the knowledge repository, owner/name (builds, PR checks, proposals)
 //   KIWI_BRANCH           the branch served (default "main")
+//   KIWI_JURISDICTION     "eu", "us" or "fedramp": every Durable Object runs and stores there,
+//                         and Workers AI is off unless KIWI_WORKERS_AI is "on". Set it before
+//                         the first deploy, with the same "jurisdiction" on the KIWI_BLOBS
+//                         bucket (created in it beforehand; R2 has eu and fedramp) and on the
+//                         KIWI_JOBS Workflow. Every coordinator records it and refuses to serve
+//                         if it changes later (docs/deploy.md, "Choose where data lives").
 //
-// Secrets (`npx kiwi secret set NAME`, or `wrangler secret put NAME`):
-//   KIWI_CONNECT_KEY      the deployment's ES256 private JWK (with "connect")
+// Secrets (`npx @cooly/kiwi secret set NAME`, or `wrangler secret put NAME`):
+//   KIWI_CONNECT_KEY      the deployment's ES256 private JWK (with "connect"; `kiwi connect`
+//                         generates it, sets it as KIWI_CONNECT_KEY_NEXT, and makes it
+//                         KIWI_CONNECT_KEY once Connect has registered it)
 //   KIWI_GITHUB_APP_KEY, KIWI_GITHUB_CLIENT_SECRET, KIWI_GITHUB_WEBHOOK_SECRET  (with "github-app")
 //   and every secret .kiwi/kiwi.toml names: [signin.oidc] client_secret, [telemetry.otlp]
 //   headers_secret, [telemetry.webhooks.<name>] secret.
 {
   "name": "kiwi",
-  "main": "./src/main.ts",
+  "main": "./host/packages/adapter-cloudflare/src/main.ts",
   "compatibility_date": "2026-03-01",
   // CIMD fetches client metadata documents from the public internet only; calls to Kiwi's
   // own objects and services go through bindings, which this flag does not affect.
   "compatibility_flags": ["global_fetch_strictly_public"],
   "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": true } },
+  // A fresh deployment serves with no forge; `kiwi connect` names the installation and turns
+  // Kiwi Connect on.
   "vars": {
     "KIWI_ORIGIN": "https://kiwi.example.com",
     "KIWI_CORPUS_NAME": "default",
-    "KIWI_FORGE": "connect",
+    "KIWI_FORGE": "none",
+    "KIWI_CONNECT_URL": "https://connect.kiwi.cooly.me",
     "KIWI_REPOSITORY": "acme/knowledge",
     "KIWI_BRANCH": "main",
   },
@@ -46,6 +62,9 @@
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["ShardDO", "CorpusDO", "JobIndexDO", "AiGateDO"] },
   ],
+  // For a jurisdiction, create the bucket in it first and name it here:
+  // { "binding": "KIWI_BLOBS", "bucket_name": "kiwi-blobs-eu", "jurisdiction": "eu" }
+  // and give the Workflow below the same "jurisdiction" (set when the Workflow is created).
   "r2_buckets": [{ "binding": "KIWI_BLOBS", "bucket_name": "kiwi-blobs" }],
   "kv_namespaces": [{ "binding": "KIWI_OAUTH_KV" }],
   "queues": {

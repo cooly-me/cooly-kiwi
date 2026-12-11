@@ -1,7 +1,7 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { FORGE_SECRETS, TELEMETRY_DELIVERY } from "@kiwi/server";
-import template from "../wrangler.template.jsonc?raw";
+import { FORGE_SECRETS, TELEMETRY_DELIVERY, readConfig } from "@kiwi/server";
+import template from "../../../../wrangler.jsonc?raw";
 import testConfig from "./wrangler.jsonc?raw";
 import { kiwiCrons, type KiwiEnv } from "../src/index.js";
 import { components } from "./worker.js";
@@ -21,7 +21,7 @@ const BINDINGS = [
   "KIWI_OAUTH_KV",
 ];
 
-describe("wrangler template", () => {
+describe("the deployment's Worker configuration (wrangler.jsonc at the repository root)", () => {
   const config = parseJsonc(template);
 
   it("declares every binding KiwiEnv names, with SQLite-backed objects", () => {
@@ -58,9 +58,21 @@ describe("wrangler template", () => {
       "KIWI_ORIGIN",
       "KIWI_CORPUS_NAME",
       "KIWI_FORGE",
+      "KIWI_CONNECT_URL",
       "KIWI_REPOSITORY",
       "KIWI_BRANCH",
     ]);
+  });
+
+  it("deploys the adapter's module, and serves before `kiwi connect` names a forge", () => {
+    expect(config.main).toBe("./host/packages/adapter-cloudflare/src/main.ts");
+    const vars = config.vars as Record<string, string>;
+    expect(vars.KIWI_FORGE).toBe("none");
+    // No jurisdiction on the button's form: it is chosen with the bucket, before the first deploy.
+    expect(vars.KIWI_JURISDICTION).toBeUndefined();
+    expect(() => readConfig(vars)).not.toThrow();
+    // Every binding names a resource or nothing, so the button provisions it.
+    expect(config.kv_namespaces).toEqual([{ binding: "KIWI_OAUTH_KV" }]);
   });
 
   it("keeps the test Worker's bindings the same names", () => {

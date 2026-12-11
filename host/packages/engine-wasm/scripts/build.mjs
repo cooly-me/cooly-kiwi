@@ -5,16 +5,33 @@
 //   wasm/kiwi_build.d.ts   the factory's declaration
 //   wasm/kiwi_query.*      the same for the query module (no compiler, no tokenizer data),
 //                          the one a shard loads: `kiwiQueryBindings(module)`
+//   wasm/manifest.json     the sources' fingerprint (`sourceFingerprint`), the toolchain, and
+//                          each file's SHA-256
+//
+// A deployment needs no Rust toolchain: each release commit records these files' hashes in
+// `wasm.lock` and the release carries them as assets, which `scripts/fetch.mjs` downloads and
+// checks against the checkout's lock (Workers Builds behind the Deploy to Cloudflare button,
+// the Node image). Paths are remapped out of the modules, so CI's fresh build of a released
+// tree reproduces the lock (`fetch.mjs --check`). Needs cargo with the wasm32-unknown-unknown target and
+// wasm-bindgen-cli at the crate's locked version (`WASM_BINDGEN` names another binary);
+// `wasm-opt` is the binaryen package's (`WASM_OPT` names another binary).
 //
 // The glue is generated for wasm-bindgen's `no-modules` target and wrapped in a function, so
 // every call instantiates its own module with its own memory and nothing lives at module
-// scope. Needs cargo with the wasm32-unknown-unknown target and wasm-bindgen-cli at the
-// crate's wasm-bindgen version (`WASM_BINDGEN` names another binary); `wasm-opt` comes from
-// `WASM_OPT`, the PATH, or the binaryen package.
+// scope.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
@@ -26,15 +43,6 @@ function run(command, args, options = {}) {
   execFileSync(command, args, { stdio: "inherit", ...options });
 }
 
-function onPath(command) {
-  try {
-    execFileSync(command, ["--version"], { stdio: "ignore" });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function lockedVersion(name) {
   const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
   const match = new RegExp(`name = "${name}"\\nversion = "([^"]+)"`).exec(lock);
@@ -42,6 +50,66 @@ function lockedVersion(name) {
     throw new Error(`Cargo.lock has no ${name}`);
   }
   return match[1];
+}
+
+/** The workspace crates `kiwi-wasm` is built from: it and its `kiwi-*` dependencies. */
+function crateClosure(workspace) {
+  const seen = new Set();
+  const pending = ["kiwi-wasm"];
+  while (pending.length > 0) {
+    const name = pending.pop();
+    if (seen.has(name)) {
+      continue;
+    }
+    seen.add(name);
+    const manifest = readFileSync(join(workspace, "crates", name, "Cargo.toml"), "utf8");
+    for (const match of manifest.matchAll(/^(kiwi-[a-z]+)[ .]/gm)) {
+      pending.push(match[1]);
+    }
+  }
+  return [...seen].sort();
+}
+
+/** Directories of a crate that never reach its library. */
+const SKIPPED = new Set(["tests", "benches", "examples", "target"]);
+
+function filesUnder(directory) {
+  const files = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      if (!SKIPPED.has(entry.name)) {
+        files.push(...filesUnder(path));
+      }
+    } else if (entry.isFile()) {
+      files.push(path);
+    }
+  }
+  return files;
+}
+
+/** The shape of the generated glue; raised when `wrapGlue` or `declaration` change. */
+export const GLUE_FORMAT = 1;
+
+/**
+ * A SHA-256 over every input of the modules: the glue's format, the workspace manifest and
+ * lock, and the files of each crate `kiwi-wasm` is built from (tests, benches and examples
+ * aside), each named by its path from the workspace root. Release assets are named by it.
+ */
+export function sourceFingerprint(workspace = root) {
+  const files = [
+    join(workspace, "Cargo.toml"),
+    join(workspace, "Cargo.lock"),
+    ...crateClosure(workspace).flatMap((name) => filesUnder(join(workspace, "crates", name))),
+  ];
+  const hash = createHash("sha256");
+  hash.update(`glue ${GLUE_FORMAT}\0`);
+  for (const path of files.map((file) => relative(workspace, file).split(sep).join("/")).sort()) {
+    const bytes = readFileSync(join(workspace, path));
+    hash.update(`${path}\0${bytes.length}\0`);
+    hash.update(bytes);
+  }
+  return hash.digest("hex");
 }
 
 const HEAD = "let wasm_bindgen = (function(exports) {";
@@ -73,6 +141,31 @@ function declaration(factory) {
   ].join("\n");
 }
 
+/** The files a build writes besides the manifest, which `fetch.mjs` downloads. */
+export const OUTPUTS = Object.freeze([
+  "kiwi_build.wasm",
+  "kiwi_build.js",
+  "kiwi_build.d.ts",
+  "kiwi_query.wasm",
+  "kiwi_query.js",
+  "kiwi_query.d.ts",
+]);
+
+/** Writes `manifest.json`: what the files were built from, and each file's SHA-256. */
+export function writeManifest(directory, fields) {
+  const files = Object.fromEntries(
+    OUTPUTS.map((name) => [
+      name,
+      createHash("sha256")
+        .update(readFileSync(join(directory, name)))
+        .digest("hex"),
+    ]),
+  );
+  const manifest = { ...fields, files };
+  writeFileSync(join(directory, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+  return manifest;
+}
+
 /** The modules: their file name, factory and cargo features. */
 const MODULES = [
   { name: "kiwi_build", factory: "kiwiBuildBindings", features: [] },
@@ -88,21 +181,36 @@ const FEATURES = [
   "--enable-reference-types",
 ];
 
+function binaryenVersion() {
+  const manifest = join(here, "..", "node_modules", "binaryen", "package.json");
+  return JSON.parse(readFileSync(manifest, "utf8")).version;
+}
+
 function optimise(input, output) {
   const args = ["-Oz", ...FEATURES, input, "-o", output];
   if (process.env.WASM_OPT !== undefined) {
     run(process.env.WASM_OPT, args);
     return;
   }
-  if (onPath("wasm-opt")) {
-    run("wasm-opt", args);
-    return;
-  }
   const binaryen = join(here, "..", "node_modules", "binaryen", "bin", "wasm-opt");
   if (!existsSync(binaryen)) {
-    throw new Error("no wasm-opt: install binaryen or run pnpm install");
+    throw new Error("no wasm-opt: run pnpm install (the binaryen package)");
   }
   run(process.execPath, [binaryen, ...args]);
+}
+
+/**
+ * Paths that would otherwise reach panic messages: the target directory (generated sources),
+ * the workspace and cargo's registry.
+ */
+function remappedRustflags(target) {
+  const cargoHome = process.env.CARGO_HOME ?? join(homedir(), ".cargo");
+  const flags = [
+    `--remap-path-prefix=${target}=/target`,
+    `--remap-path-prefix=${root}=/kiwi`,
+    `--remap-path-prefix=${cargoHome}=/cargo`,
+  ];
+  return [process.env.RUSTFLAGS ?? "", ...flags].join(" ").trim();
 }
 
 function main() {
@@ -112,12 +220,14 @@ function main() {
   if (!reported.endsWith(` ${version}`)) {
     throw new Error(`${bindgen} is "${reported}"; the crate needs wasm-bindgen ${version}`);
   }
+  const rustc = execFileSync("rustc", ["--version"], { cwd: root, encoding: "utf8" }).trim();
   const target = process.env.CARGO_TARGET_DIR ?? join(root, "target");
+  const env = { ...process.env, RUSTFLAGS: remappedRustflags(target) };
   for (const { name, factory, features } of MODULES) {
     run(
       "cargo",
       ["build", "--release", "--target", "wasm32-unknown-unknown", "-p", "kiwi-wasm", ...features],
-      { cwd: root },
+      { cwd: root, env },
     );
     const raw = join(target, "wasm32-unknown-unknown", "release", "kiwi_wasm.wasm");
     const scratch = mkdtempSync(join(tmpdir(), "kiwi-wasm-"));
@@ -141,6 +251,12 @@ function main() {
       rmSync(scratch, { recursive: true, force: true });
     }
   }
+  writeManifest(out, {
+    sources: sourceFingerprint(),
+    rustc,
+    wasm_bindgen: version,
+    wasm_opt: process.env.WASM_OPT === undefined ? `binaryen ${binaryenVersion()}` : "WASM_OPT",
+  });
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

@@ -61,6 +61,8 @@ export interface NodeHostConfig {
   readonly env: Readonly<Record<string, string | undefined>>;
   /** Prefix of the environment variables that hold secrets. */
   readonly secretPrefix?: string;
+  /** Where secrets the environment lacks are read from, one file per name. */
+  readonly secretsDir?: string;
   readonly telemetry?: Telemetry;
   readonly clock?: Clock;
   readonly random?: Random;
@@ -139,7 +141,7 @@ export function createNodeHost(config: NodeHostConfig): NodeHost {
     clock,
     random,
     telemetry,
-    secrets: new EnvSecrets(config.env, config.secretPrefix ?? ""),
+    secrets: new EnvSecrets(config.env, config.secretPrefix ?? "", config.secretsDir ?? null),
     blobs,
     shards,
     coordinator,
