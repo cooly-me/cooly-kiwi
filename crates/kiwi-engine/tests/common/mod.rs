@@ -177,3 +177,85 @@ pub const LONG: &str = "This sentence is long enough to keep the section as its 
 pub fn body() -> String {
     LONG.repeat(6)
 }
+
+/// A snapshot served by shards in this process.
+pub struct Served {
+    pub snapshot: std::rc::Rc<kiwi_engine::query::Snapshot>,
+    pub layout: kiwi_engine::query::Layout,
+    pub shards: Vec<kiwi_engine::query::ShardEngine>,
+}
+
+impl Served {
+    /// `manifest` served by shards holding `groups` of its segments (by index); one
+    /// shard holding every segment when `groups` is empty.
+    pub fn new(manifest: &Manifest, blocks: &MemoryBlocks, groups: &[Vec<usize>]) -> Self {
+        let snapshot = std::rc::Rc::new(kiwi_engine::query::Snapshot::new(manifest.clone()).unwrap());
+        let all: Vec<usize> = (0..manifest.segments.len()).collect();
+        let groups: Vec<Vec<usize>> = if groups.is_empty() {
+            vec![all]
+        } else {
+            groups.to_vec()
+        };
+        let ids: Vec<Vec<kiwi_core::ContentId>> = groups
+            .iter()
+            .map(|g| g.iter().map(|i| manifest.segments[*i].id).collect())
+            .collect();
+        let layout = kiwi_engine::query::Layout::new(manifest, &ids).unwrap();
+        let shared = std::rc::Rc::new(blocks.clone());
+        let shards = ids
+            .iter()
+            .map(|held| {
+                kiwi_engine::query::ShardEngine::open(
+                    std::rc::Rc::clone(&snapshot),
+                    held,
+                    Box::new(std::rc::Rc::clone(&shared)),
+                )
+                .unwrap()
+            })
+            .collect();
+        Self {
+            snapshot,
+            layout,
+            shards,
+        }
+    }
+
+    /// The view of `principal` through `client` on `channel`.
+    pub fn view(&self, principal: &str, client: &str, channel: &str) -> kiwi_engine::query::View {
+        let manifest = &self.snapshot.manifest;
+        kiwi_engine::query::view_of(
+            manifest,
+            manifest,
+            &kiwi_policy::Identity::new(principal, client, channel),
+        )
+        .unwrap()
+    }
+}
+
+/// Answers `tool` over `served` for a view per corpus: the answer's JSON, or the
+/// refusal's message prefixed with `invalid: `.
+pub fn ask(
+    served: &[&Served],
+    views: &[kiwi_engine::query::View],
+    tool: &kiwi_engine::query::Tool<'_>,
+) -> String {
+    let corpora: Vec<kiwi_engine::query::Corpus<'_>> = served
+        .iter()
+        .zip(views)
+        .map(|(s, view)| kiwi_engine::query::Corpus {
+            snapshot: &s.snapshot,
+            layout: &s.layout,
+            view: view.clone(),
+            config: kiwi_engine::query::QueryConfig::default(),
+            embedder: None,
+            reranker: None,
+        })
+        .collect();
+    let mut cluster =
+        kiwi_engine::query::LocalCluster::new(served.iter().map(|s| s.shards.iter().collect()).collect());
+    match kiwi_engine::query::run(&corpora, tool, &mut cluster) {
+        Ok(answer) => answer.json,
+        Err(kiwi_engine::query::Stop::Invalid(message)) => format!("invalid: {message}"),
+        Err(other) => panic!("{other:?}"),
+    }
+}

@@ -15,6 +15,12 @@ pub trait BlockSource {
     fn read(&self, segment: &ContentId, offset: u64, len: u64) -> Result<Cow<'_, [u8]>>;
 }
 
+impl<T: BlockSource + ?Sized> BlockSource for std::rc::Rc<T> {
+    fn read(&self, segment: &ContentId, offset: u64, len: u64) -> Result<Cow<'_, [u8]>> {
+        (**self).read(segment, offset, len)
+    }
+}
+
 /// Segments held in memory, by id.
 #[derive(Debug, Default, Clone)]
 pub struct MemoryBlocks {

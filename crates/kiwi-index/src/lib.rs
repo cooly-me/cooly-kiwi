@@ -21,7 +21,8 @@ pub mod segment;
 pub mod vectors;
 
 pub use analyzer::{
-    ANALYZER_REVISION, Analyzer, BIGRAM_WEIGHT, FOLDED_PREFIX, FOLDED_WEIGHT, MAIN_WEIGHT, QueryTerm, is_vietnamese,
+    ANALYZER_REVISION, Analyzer, BIGRAM_WEIGHT, FOLDED_PREFIX, FOLDED_WEIGHT, MAIN_WEIGHT, QueryTerm,
+    is_vietnamese,
 };
 pub use indexed::{
     AtomBase, INDEX_REVISION, IndexedAtom, IndexedDoc, analyze_fields, derive_atom, doc_keys,

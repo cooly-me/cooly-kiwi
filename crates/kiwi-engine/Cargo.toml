@@ -1,6 +1,6 @@
 [package]
 name = "kiwi-engine"
-description = "Kiwi engine, build side: the planner, delta segments, tombstones, merges and key checks"
+description = "Kiwi engine: the build planner, delta segments, merges and key checks, and the sharded query executor"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,6 +24,7 @@ kiwi-lint.workspace = true
 blake3.workspace = true
 roaring.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
