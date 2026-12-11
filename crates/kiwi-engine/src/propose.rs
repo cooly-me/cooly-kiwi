@@ -1137,54 +1137,6 @@ fn realize(
     Ok((out, problems))
 }
 
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-    use super::*;
-
-    #[test]
-    fn change_paths_are_checked() {
-        for bad in [
-            "",
-            "/a.md",
-            "a/../b.md",
-            ".kiwi/x.md",
-            "a.txt",
-            "README.md",
-            "KIWIOWNERS/x.md",
-            ".md",
-        ] {
-            assert!(check_path(bad).is_err(), "{bad}");
-        }
-        assert!(check_path("docs/a.md").is_ok());
-        assert!(check_path(&format!("{}.md", "a".repeat(200))).is_err());
-    }
-
-    #[test]
-    fn frontmatter_keys_are_set_and_removed() {
-        let keys = BTreeMap::from([
-            ("status".to_owned(), serde_json::json!("approved")),
-            ("summary".to_owned(), serde_json::Value::Null),
-        ]);
-        let out = set_keys("a.md", "---\nid: A\nsummary: S.\n---\n# A\n", &keys).unwrap();
-        assert_eq!(out, "---\nid: A\nstatus: approved\n---\n# A\n");
-        let out = set_keys(
-            "a.md",
-            "# A\n",
-            &BTreeMap::from([("id".to_owned(), serde_json::json!("A"))]),
-        )
-        .unwrap();
-        assert_eq!(out, "---\nid: A\n---\n# A\n");
-        let out = set_keys(
-            "a.md",
-            "---\nid: A\n---\n# A\n",
-            &BTreeMap::from([("id".to_owned(), serde_json::Value::Null)]),
-        )
-        .unwrap();
-        assert_eq!(out, "# A\n");
-    }
-}
-
 /// An id a document of a batch claims that another live document, or an earlier document
 /// of the batch, already holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1250,4 +1202,52 @@ pub fn claims(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn change_paths_are_checked() {
+        for bad in [
+            "",
+            "/a.md",
+            "a/../b.md",
+            ".kiwi/x.md",
+            "a.txt",
+            "README.md",
+            "KIWIOWNERS/x.md",
+            ".md",
+        ] {
+            assert!(check_path(bad).is_err(), "{bad}");
+        }
+        assert!(check_path("docs/a.md").is_ok());
+        assert!(check_path(&format!("{}.md", "a".repeat(200))).is_err());
+    }
+
+    #[test]
+    fn frontmatter_keys_are_set_and_removed() {
+        let keys = BTreeMap::from([
+            ("status".to_owned(), serde_json::json!("approved")),
+            ("summary".to_owned(), serde_json::Value::Null),
+        ]);
+        let out = set_keys("a.md", "---\nid: A\nsummary: S.\n---\n# A\n", &keys).unwrap();
+        assert_eq!(out, "---\nid: A\nstatus: approved\n---\n# A\n");
+        let out = set_keys(
+            "a.md",
+            "# A\n",
+            &BTreeMap::from([("id".to_owned(), serde_json::json!("A"))]),
+        )
+        .unwrap();
+        assert_eq!(out, "---\nid: A\n---\n# A\n");
+        let out = set_keys(
+            "a.md",
+            "---\nid: A\n---\n# A\n",
+            &BTreeMap::from([("id".to_owned(), serde_json::Value::Null)]),
+        )
+        .unwrap();
+        assert_eq!(out, "# A\n");
+    }
 }
