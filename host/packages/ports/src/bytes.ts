@@ -88,8 +88,23 @@ export function u64(value: number): Uint8Array {
   return out;
 }
 
-/** The SHA-256 hex digest a content-addressed key ends with, or `null`. */
-export function contentHashOf(key: string): string | null {
-  const match = /(?:^|\/)([0-9a-f]{64})$/.exec(key);
-  return match?.[1] ?? null;
+/** How a content-addressed key names its bytes. */
+export type ContentAlgorithm = "sha256" | "blake3";
+
+/**
+ * The algorithm and digest a content-addressed key names, by key family, or `null` for a
+ * key that is not content-addressed:
+ *
+ * - `<…>/<64 hex>.seg`: an engine segment, BLAKE3 (the engine's content ids);
+ * - `<…>/<64 hex>`: SHA-256 ({@link putContentAddressed}).
+ */
+export function contentAddressOf(
+  key: string,
+): { readonly algorithm: ContentAlgorithm; readonly digest: string } | null {
+  const segment = /(?:^|\/)([0-9a-f]{64})\.seg$/.exec(key);
+  if (segment?.[1] !== undefined) {
+    return { algorithm: "blake3", digest: segment[1] };
+  }
+  const plain = /(?:^|\/)([0-9a-f]{64})$/.exec(key);
+  return plain?.[1] === undefined ? null : { algorithm: "sha256", digest: plain[1] };
 }

@@ -16,6 +16,7 @@ import { assertCorpusName } from "./shard.js";
 import {
   asNumber,
   asOptionalNumber,
+  asOptionalString,
   asString,
   migrate,
   type Migration,
@@ -64,6 +65,16 @@ export interface CorpusClient {
   manifestOf(commit: string): Promise<string | null>;
   /** Published pointers, newest first, with generation below `before` (for GC). */
   history(before: number | null, limit: number): Promise<readonly Pointer[]>;
+
+  // --- Audit notes: what an audit record may not carry. ---
+
+  /**
+   * Keeps a note (a conflict with content its caller cannot see) under `key`, a call id,
+   * beside the nonce its record's `note_mac` was computed with. The note never leaves the
+   * coordinator but through {@link note}. Resolves `false` when the key has a note.
+   */
+  putNote(key: string, note: string, nonce: string): Promise<boolean>;
+  note(key: string): Promise<AuditNote | null>;
 
   // --- Lint state per manifest. ---
 
@@ -132,6 +143,11 @@ export interface Pointer {
   readonly manifest: string;
   readonly generation: number;
   readonly publishedAt: number;
+  /**
+   * The SHA-256 of the served governance files' JSON, the key it is kept under in the blob
+   * store; a reader checks the files against it. `null` when the publisher named none.
+   */
+  readonly governance: string | null;
 }
 
 export interface PublishRequest {
@@ -140,6 +156,8 @@ export interface PublishRequest {
   readonly commit: string;
   readonly manifest: string;
   readonly lineage: readonly string[];
+  /** See {@link Pointer.governance}. */
+  readonly governance?: string | null;
 }
 
 export interface RerootRequest {
@@ -148,6 +166,13 @@ export interface RerootRequest {
   readonly commit: string;
   readonly manifest: string;
   readonly reason: string;
+  readonly governance?: string | null;
+}
+
+export interface AuditNote {
+  readonly note: string;
+  readonly nonce: string;
+  readonly at: number;
 }
 
 export type PublishResult =
@@ -215,6 +240,8 @@ export interface CoordinatorOps {
   reroot: { args: { request: RerootRequest }; result: PublishResult };
   manifestOf: { args: { commit: string }; result: string | null };
   history: { args: { before: number | null; limit: number }; result: readonly Pointer[] };
+  putNote: { args: { key: string; note: string; nonce: string }; result: boolean };
+  note: { args: { key: string }; result: AuditNote | null };
   putLintState: { args: { manifest: string; stateKey: string }; result: null };
   lintState: { args: { manifest: string }; result: string | null };
   addFeedback: { args: { entry: FeedbackInput }; result: boolean };
@@ -284,6 +311,12 @@ export class RpcCorpusClient implements CorpusClient {
   }
   history(before: number | null, limit: number): Promise<readonly Pointer[]> {
     return this.#call("history", { before, limit });
+  }
+  putNote(key: string, note: string, nonce: string): Promise<boolean> {
+    return this.#call("putNote", { key, note, nonce });
+  }
+  note(key: string): Promise<AuditNote | null> {
+    return this.#call("note", { key });
   }
   async putLintState(manifest: string, stateKey: string): Promise<void> {
     await this.#call("putLintState", { manifest, stateKey });
@@ -357,6 +390,13 @@ const COORDINATOR_SCHEMA: readonly Migration[] = Object.freeze([
       "CREATE INDEX claims_until ON claims (until)",
     ]),
   }),
+  Object.freeze({
+    version: 3,
+    statements: Object.freeze([
+      "ALTER TABLE pointers ADD COLUMN governance TEXT",
+      "CREATE TABLE notes (key TEXT PRIMARY KEY, note TEXT NOT NULL, nonce TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID",
+    ]),
+  }),
 ]);
 
 const LEASE_MIN_MS = 100;
@@ -403,6 +443,10 @@ export class CoordinatorCore {
           return this.manifestOf(request.commit);
         case "history":
           return this.history(request.before, request.limit);
+        case "putNote":
+          return this.putNote(request.key, request.note, request.nonce);
+        case "note":
+          return this.note(request.key);
         case "putLintState":
           this.putLintState(request.manifest, request.stateKey);
           return null;
@@ -534,7 +578,7 @@ export class CoordinatorCore {
 
   head(): Pointer | null {
     const row = this.#sql.exec(
-      "SELECT generation, commit_id, manifest, published_at FROM pointers ORDER BY generation DESC LIMIT 1",
+      "SELECT generation, commit_id, manifest, published_at, governance FROM pointers ORDER BY generation DESC LIMIT 1",
     )[0];
     return row === undefined ? null : pointer(row);
   }
@@ -542,6 +586,7 @@ export class CoordinatorCore {
   publish(request: PublishRequest): PublishResult {
     checkCommit(request.commit);
     assertBlobKey(request.manifest);
+    checkGovernance(request.governance);
     if (request.from !== null) {
       checkCommit(request.from);
     }
@@ -563,13 +608,17 @@ export class CoordinatorCore {
       if (request.commit !== head?.commit && this.manifestOf(request.commit) !== null) {
         return { ok: false, reason: "not_descendant", head };
       }
-      return { ok: true, pointer: this.#advance(request.commit, request.manifest, null) };
+      return {
+        ok: true,
+        pointer: this.#advance(request.commit, request.manifest, null, request.governance ?? null),
+      };
     });
   }
 
   reroot(request: RerootRequest): PublishResult {
     checkCommit(request.commit);
     assertBlobKey(request.manifest);
+    checkGovernance(request.governance);
     check(request.reason.length > 0 && request.reason.length <= 1000, "a reroot states a reason");
     return this.#sql.transaction(() => {
       const head = this.head();
@@ -579,19 +628,33 @@ export class CoordinatorCore {
       if ((head?.commit ?? null) !== request.from) {
         return { ok: false, reason: "conflict", head };
       }
-      return { ok: true, pointer: this.#advance(request.commit, request.manifest, request.reason) };
+      return {
+        ok: true,
+        pointer: this.#advance(
+          request.commit,
+          request.manifest,
+          request.reason,
+          request.governance ?? null,
+        ),
+      };
     });
   }
 
-  #advance(commit: string, manifest: string, rerootReason: string | null): Pointer {
+  #advance(
+    commit: string,
+    manifest: string,
+    rerootReason: string | null,
+    governance: string | null,
+  ): Pointer {
     const row = this.#sql.exec(
-      "INSERT INTO pointers (generation, commit_id, manifest, published_at, reroot_reason) " +
-        "VALUES ((SELECT coalesce(max(generation), 0) + 1 FROM pointers), ?, ?, ?, ?) " +
-        "RETURNING generation, commit_id, manifest, published_at",
+      "INSERT INTO pointers (generation, commit_id, manifest, published_at, reroot_reason, governance) " +
+        "VALUES ((SELECT coalesce(max(generation), 0) + 1 FROM pointers), ?, ?, ?, ?, ?) " +
+        "RETURNING generation, commit_id, manifest, published_at, governance",
       commit,
       manifest,
       this.#clock.now(),
       rerootReason,
+      governance,
     )[0];
     if (row === undefined) {
       throw new Error("pointer insert returned nothing");
@@ -612,7 +675,7 @@ export class CoordinatorCore {
     checkLimit(limit, 1000);
     return this.#sql
       .exec(
-        "SELECT generation, commit_id, manifest, published_at FROM pointers " +
+        "SELECT generation, commit_id, manifest, published_at, governance FROM pointers " +
           "WHERE generation < ? ORDER BY generation DESC LIMIT ?",
         before ?? Number.MAX_SAFE_INTEGER,
         limit,
@@ -621,6 +684,30 @@ export class CoordinatorCore {
   }
 
   // --- Lint state. ---
+
+  // --- Audit notes. ---
+
+  putNote(key: string, note: string, nonce: string): boolean {
+    check(key.length >= 1 && key.length <= 256, "a note key is 1 to 256 characters");
+    check(note.length <= 64 * 1024, "a note is at most 64 KiB");
+    check(/^[0-9a-f]{16,128}$/.test(nonce), "a note's nonce is 16 to 128 hex digits");
+    return (
+      this.#sql.exec(
+        "INSERT INTO notes (key, note, nonce, at) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO NOTHING RETURNING key",
+        key,
+        note,
+        nonce,
+        this.#clock.now(),
+      ).length === 1
+    );
+  }
+
+  note(key: string): AuditNote | null {
+    const row = this.#sql.exec("SELECT note, nonce, at FROM notes WHERE key = ?", key)[0];
+    return row === undefined
+      ? null
+      : { note: asString(row.note), nonce: asString(row.nonce), at: asNumber(row.at) };
+  }
 
   putLintState(manifest: string, stateKey: string): void {
     assertBlobKey(manifest);
@@ -900,6 +987,7 @@ function pointer(row: SqlRow): Pointer {
     manifest: asString(row.manifest),
     generation: asNumber(row.generation),
     publishedAt: asNumber(row.published_at),
+    governance: asOptionalString(row.governance),
   };
 }
 
@@ -914,6 +1002,13 @@ function tokenRecord(row: SqlRow): TokenRecord {
     lastUsedAt: asOptionalNumber(row.last_used_at),
     revokedAt: asOptionalNumber(row.revoked_at),
   };
+}
+
+function checkGovernance(governance: string | null | undefined): void {
+  check(
+    governance === undefined || governance === null || HEX64.test(governance),
+    "a governance hash is 64 hex digits",
+  );
 }
 
 function checkCommit(commit: string): void {

@@ -1,4 +1,5 @@
-import { contentHashOf, sha256Hex } from "./bytes.js";
+import { blake3Hex } from "./blake3.js";
+import { contentAddressOf, sha256Hex } from "./bytes.js";
 import { PortError, check } from "./errors.js";
 
 /**
@@ -129,17 +130,21 @@ export async function putContentAddressed(
 }
 
 /**
- * Reads a whole object and, when its key ends with a SHA-256 hex digest, checks the bytes
- * against it. Fails with `not_found` or `integrity`.
+ * Reads a whole object and, when its key is content-addressed ({@link contentAddressOf}),
+ * checks the bytes against the digest with the key family's algorithm. Fails with
+ * `not_found` or `integrity`.
  */
 export async function getVerified(store: BlobStore, key: string): Promise<Uint8Array> {
   const bytes = await store.get(key);
   if (bytes === null) {
     throw new PortError("not_found", `no blob ${key}`);
   }
-  const expected = contentHashOf(key);
-  if (expected !== null && sha256Hex(bytes) !== expected) {
-    throw new PortError("integrity", `blob ${key} does not match its hash`);
+  const expected = contentAddressOf(key);
+  if (expected !== null) {
+    const actual = expected.algorithm === "blake3" ? blake3Hex(bytes) : sha256Hex(bytes);
+    if (actual !== expected.digest) {
+      throw new PortError("integrity", `blob ${key} does not match its hash`);
+    }
   }
   return bytes;
 }

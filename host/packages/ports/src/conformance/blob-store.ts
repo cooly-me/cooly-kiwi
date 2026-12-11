@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { blake3Hex } from "../blake3.js";
 import {
   getVerified,
   putContentAddressed,
@@ -166,6 +167,13 @@ export function describeBlobStore(name: string, make: () => Promise<BlobStore> |
       await expect(getVerified(store, `${prefix}${"0".repeat(64)}`)).rejects.toSatisfy((e) =>
         isPortError(e, "not_found"),
       );
+      // A segment key (`<id>.seg`) is checked as BLAKE3, not SHA-256.
+      const segment = `${prefix}${blake3Hex(bytes)}.seg`;
+      await store.put(segment, bytes);
+      expect(await getVerified(store, segment)).toEqual(bytes);
+      const sha = `${prefix}${sha256Hex(bytes)}.seg`;
+      await store.put(sha, bytes);
+      await expect(getVerified(store, sha)).rejects.toSatisfy((e) => isPortError(e, "integrity"));
     });
 
     it("does not alias the caller's buffers", async () => {

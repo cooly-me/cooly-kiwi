@@ -1,6 +1,7 @@
 import { GENESIS_CHAIN, sealBatch, type AuditBatch, type AuditReceipt } from "./audit.js";
 import { assertBlobKey, type BlobStore } from "./blob-store.js";
-import { contentHashOf, toHex } from "./bytes.js";
+import { Blake3 } from "./blake3.js";
+import { contentAddressOf, toHex } from "./bytes.js";
 import { PortError, check } from "./errors.js";
 import {
   RPC_VERSION,
@@ -115,7 +116,8 @@ export interface ShardHost {
 export interface ShardClient {
   /**
    * Copies segments from the blob store into the shard's SQLite. Segments already present
-   * are skipped. A key ending in a SHA-256 hex digest is checked against it (`integrity`).
+   * are skipped. A content-addressed key is checked against its digest with its family's
+   * algorithm (`integrity`): `<id>.seg` BLAKE3, a bare hex digest SHA-256.
    */
   hydrate(segments: readonly string[]): Promise<HydrateReport>;
   /**
@@ -433,8 +435,8 @@ export class ShardCore {
         head.size,
       );
     });
-    const expected = contentHashOf(key);
-    const hasher = new Sha256();
+    const expected = contentAddressOf(key);
+    const hasher = expected?.algorithm === "blake3" ? new Blake3() : new Sha256();
     let offset = 0;
     let index = 0;
     while (offset < head.size) {
@@ -456,7 +458,7 @@ export class ShardCore {
       });
       offset += length;
     }
-    if (expected !== null && toHex(hasher.digest()) !== expected) {
+    if (expected !== null && toHex(hasher.digest()) !== expected.digest) {
       this.#sql.exec("DELETE FROM blocks WHERE segment = ?", key);
       this.#sql.exec("DELETE FROM segments WHERE key = ?", key);
       throw new PortError("integrity", `blob ${key} does not match its hash`);

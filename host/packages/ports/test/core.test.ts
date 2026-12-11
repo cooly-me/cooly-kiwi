@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   AiFailure,
+  Blake3,
+  blake3Hex,
+  contentAddressOf,
   GENESIS_CHAIN,
   GatedEmbedder,
   LaneGate,
@@ -11,6 +14,7 @@ import {
   assertBlobPrefix,
   RPC_VERSION,
   Sha256,
+  hmacSha256,
   TickDispatcher,
   assertBlobKey,
   assertRpcVersion,
@@ -264,5 +268,55 @@ describe("ai", () => {
       retryAfterMs: null,
     });
     expect(new AiFailure("quota", "x").reason).toBe("quota");
+  });
+});
+
+describe("BLAKE3", () => {
+  it("matches the reference test vectors, across chunk and tree boundaries", () => {
+    const input = (n: number) => Uint8Array.from({ length: n }, (_, i) => i % 251);
+    expect(blake3Hex(new Uint8Array())).toBe(
+      "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+    );
+    expect(blake3Hex(input(1))).toBe(
+      "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+    );
+    expect(blake3Hex(input(1024))).toBe(
+      "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+    );
+    expect(blake3Hex(input(1025))).toBe(
+      "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+    );
+    expect(blake3Hex(input(3072))).toBe(
+      "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2",
+    );
+    // Fed in uneven pieces, the same digest.
+    const hasher = new Blake3();
+    const whole = input(31744);
+    for (let at = 0; at < whole.length; at += 777) {
+      hasher.update(whole.subarray(at, at + 777));
+    }
+    expect(toHex(hasher.digest())).toBe(blake3Hex(whole));
+    expect(contentAddressOf(`segments/${"a".repeat(64)}.seg`)).toEqual({
+      algorithm: "blake3",
+      digest: "a".repeat(64),
+    });
+    expect(contentAddressOf(`objects/${"b".repeat(64)}`)?.algorithm).toBe("sha256");
+    expect(contentAddressOf("manifests/x")).toBeNull();
+  });
+});
+
+describe("HMAC-SHA-256", () => {
+  it("matches RFC 4231", () => {
+    expect(toHex(hmacSha256(new Uint8Array(20).fill(0x0b), utf8("Hi There")))).toBe(
+      "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+    );
+    expect(
+      toHex(
+        hmacSha256(
+          new Uint8Array(131).fill(0xaa),
+          utf8("Test Using Larger Than Block-Size Key - Hash Key First"),
+        ),
+      ),
+    ).toBe("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
   });
 });
