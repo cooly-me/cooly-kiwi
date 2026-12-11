@@ -1,0 +1,17 @@
+// The Kiwi project's landing page at kiwi.cooly.me. Deploy with
+// `wrangler deploy --config wrangler.production.jsonc`; wrangler.jsonc is the template for forks.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "kiwi-site",
+  "compatibility_date": "2026-03-01",
+  "workers_dev": false,
+  "routes": [{ "pattern": "kiwi.cooly.me", "custom_domain": true }],
+  "assets": {
+    "directory": "./public",
+    // /privacy serves privacy.html; /privacy.html redirects to /privacy.
+    "html_handling": "drop-trailing-slash",
+    "not_found_handling": "404-page",
+  },
+  // Static pages log nothing.
+  "observability": { "enabled": false },
+}
