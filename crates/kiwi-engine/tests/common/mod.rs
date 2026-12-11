@@ -233,7 +233,8 @@ impl Served {
 }
 
 /// Answers `tool` over `served` for a view per corpus: the answer's JSON, or the
-/// refusal's message prefixed with `invalid: `.
+/// refusal's message prefixed with `invalid: `. Queries are embedded with the hash
+/// embedder, and each corpus's vectors are scanned in the classes its embedder reads.
 pub fn ask(
     served: &[&Served],
     views: &[kiwi_engine::query::View],
@@ -247,15 +248,268 @@ pub fn ask(
             layout: &s.layout,
             view: view.clone(),
             config: kiwi_engine::query::QueryConfig::default(),
-            embedder: None,
+            embedder: Some(kiwi_engine::query::embedder_view(&s.snapshot.manifest, &embedder("m1")).unwrap()),
             reranker: None,
         })
         .collect();
+    let embed = |texts: &[String]| -> Result<Vec<Vec<f32>>, String> {
+        Ok(texts
+            .iter()
+            .map(|t| kiwi_engine::query::embed::hash_embed(t))
+            .collect())
+    };
     let mut cluster =
         kiwi_engine::query::LocalCluster::new(served.iter().map(|s| s.shards.iter().collect()).collect());
+    cluster.embed = Some(&embed);
     match kiwi_engine::query::run(&corpora, tool, &mut cluster) {
         Ok(answer) => answer.json,
         Err(kiwi_engine::query::Stop::Invalid(message)) => format!("invalid: {message}"),
         Err(other) => panic!("{other:?}"),
     }
+}
+
+/// The tool calls the leak, federation and equivalence suites ask: searches (with the
+/// bench's questions), literals, maps, reads (cut short and read on) and traces.
+pub fn battery(
+    searches: &[Vec<String>],
+    ids: &[String],
+    literals: &[&str],
+) -> Vec<kiwi_engine::query::Tool<'static>> {
+    use kiwi_engine::query::Tool;
+    use kiwi_engine::query::api::*;
+    let mut out = Vec::new();
+    for queries in searches {
+        out.push(Tool::Search(SearchRequest {
+            queries: queries.clone(),
+            ..SearchRequest::default()
+        }));
+    }
+    out.push(Tool::Search(SearchRequest {
+        filters: Filters {
+            status: vec!["approved".into()],
+            ..Filters::default()
+        },
+        limit: Some(20),
+        ..SearchRequest::default()
+    }));
+    for literal in literals {
+        for ignore_case in [false, true] {
+            out.push(Tool::Search(SearchRequest {
+                literal: Some((*literal).to_owned()),
+                ignore_case,
+                budget: Some(120),
+                ..SearchRequest::default()
+            }));
+        }
+    }
+    for (scope, depth, budget) in [
+        (None, None, None),
+        (None, Some(3), Some(300)),
+        (Some("product/"), Some(2), None),
+        (Some("finance"), Some(1), None),
+        (Some("vision"), Some(3), None),
+    ] {
+        out.push(Tool::Map(MapRequest {
+            scope: scope.map(str::to_owned),
+            depth,
+            budget,
+        }));
+    }
+    for id in ids {
+        out.push(Tool::Read(ReadRequest {
+            ids: vec![id.clone()],
+            ..ReadRequest::default()
+        }));
+        out.push(Tool::Read(ReadRequest {
+            ids: vec![id.clone(), "glossary".into()],
+            budget: Some(60),
+            context: Some(ReadContext::Siblings),
+            ..ReadRequest::default()
+        }));
+        out.push(Tool::Trace(TraceRequest {
+            id: id.clone(),
+            relation: Some("any".into()),
+            ..TraceRequest::default()
+        }));
+    }
+    out
+}
+
+/// The governance and compiled documents of `repo`, as a fresh build compiles them.
+pub fn compiled(
+    repo: &Repo,
+) -> (
+    kiwi_engine::Governance,
+    Vec<kiwi_engine::CompiledInput>,
+    Vec<(String, String)>,
+) {
+    let tree = repo.tree();
+    let governance = kiwi_engine::Governance::parse(
+        repo.files
+            .iter()
+            .filter(|(p, _)| kiwi_engine::governance::is_governance(p))
+            .map(|(p, t)| (p.clone(), t.as_bytes().to_vec()))
+            .collect(),
+    )
+    .unwrap();
+    let plan = kiwi_engine::plan(None, &tree, &governance, None).unwrap();
+    let fetch = |path: &str| -> Result<Vec<u8>, EngineError> {
+        Ok(repo
+            .files
+            .get(path)
+            .map(|t| t.as_bytes().to_vec())
+            .unwrap_or_default())
+    };
+    let cache = MemoryCache::new();
+    let docs = plan
+        .compile
+        .iter()
+        .map(|planned| {
+            let (doc, _) = kiwi_engine::compile_cached(
+                &planned.file,
+                &planned.key,
+                &planned.defaults,
+                &governance,
+                &cache,
+                &fetch,
+            )
+            .unwrap();
+            kiwi_engine::CompiledInput {
+                doc,
+                blob: planned.blob.clone(),
+                key: planned.key.clone(),
+            }
+        })
+        .collect();
+    (governance, docs, plan.files)
+}
+
+/// A fresh snapshot of compiled documents, with the test embedder's vectors.
+pub fn assemble_compiled(
+    governance: &kiwi_engine::Governance,
+    docs: Vec<kiwi_engine::CompiledInput>,
+    files: Vec<(String, String)>,
+    commit: &str,
+    as_of: &str,
+) -> (Manifest, MemoryBlocks) {
+    let blocks = MemoryBlocks::new();
+    let assembled = kiwi_engine::assemble(kiwi_engine::AssembleInput {
+        previous: None,
+        blocks: &blocks,
+        full: false,
+        source: SourceKind::Git,
+        commit: commit.to_owned(),
+        as_of: as_of.to_owned(),
+        governance,
+        files,
+        docs,
+        removed: Vec::new(),
+        embedder: Some(embedder("m1")),
+        vectors: &HashVectors,
+        records: None,
+        merge: MergePolicy::default(),
+    })
+    .unwrap();
+    let mut blocks = MemoryBlocks::new();
+    if let Some((_, bytes)) = assembled.segment {
+        blocks.insert(bytes);
+    }
+    (assembled.manifest, blocks)
+}
+
+/// A compiled document without the atoms `readable` refuses (and everything under
+/// them); `None` when its root is refused.
+pub fn strip(
+    mut doc: kiwi_compile::CompiledDoc,
+    readable: impl Fn(&[kiwi_core::model::AccessDecl]) -> bool,
+) -> Option<kiwi_compile::CompiledDoc> {
+    let keep: Vec<bool> = doc.atoms.iter().map(|a| readable(&a.chain)).collect();
+    if !keep.first().copied().unwrap_or(false) {
+        return None;
+    }
+    let mut index = vec![None; doc.atoms.len()];
+    let mut next = 0u32;
+    for (i, kept) in keep.iter().enumerate() {
+        if *kept {
+            index[i] = Some(next);
+            next += 1;
+        }
+    }
+    let atoms = std::mem::take(&mut doc.atoms);
+    doc.atoms = atoms
+        .into_iter()
+        .zip(&keep)
+        .filter(|(_, kept)| **kept)
+        .map(|(mut atom, _)| {
+            atom.parent = atom
+                .parent
+                .map(|p| index[p as usize].expect("a visible atom under a hidden parent"));
+            atom
+        })
+        .collect();
+    doc.edges = std::mem::take(&mut doc.edges)
+        .into_iter()
+        .filter_map(|mut e| {
+            e.from = index[e.from as usize]?;
+            Some(e)
+        })
+        .collect();
+    doc.glossary = std::mem::take(&mut doc.glossary)
+        .into_iter()
+        .filter_map(|mut g| {
+            g.atom = index[g.atom as usize]?;
+            Some(g)
+        })
+        .collect();
+    Some(doc)
+}
+
+/// Two shards when a snapshot has two segments or more, else one.
+pub fn halves(manifest: &Manifest) -> Vec<Vec<usize>> {
+    let n = manifest.segments.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    vec![(0..n / 2).collect(), (n / 2..n).collect()]
+}
+
+/// A fresh snapshot of `repo` as commit `commit`, served by two shards when it can be.
+pub fn serve(repo: &Repo, commit: &str) -> Served {
+    let (governance, docs, files) = compiled(repo);
+    let (manifest, blocks) = assemble_compiled(&governance, docs, files, commit, "2026-11-23");
+    Served::new(&manifest, &blocks, &halves(&manifest))
+}
+
+/// A fresh snapshot of `repo` without every atom `identity` may not read.
+pub fn serve_stripped(repo: &Repo, commit: &str, identity: &kiwi_policy::Identity) -> Served {
+    let (governance, docs, files) = compiled(repo);
+    let gate = governance.gate.as_ref().unwrap();
+    let docs = docs
+        .into_iter()
+        .filter_map(|input| {
+            let doc = strip(input.doc, |chain| gate.allows_chain(identity, chain).unwrap())?;
+            Some(kiwi_engine::CompiledInput { doc, ..input })
+        })
+        .collect();
+    let (manifest, blocks) = assemble_compiled(&governance, docs, files, commit, "2026-11-23");
+    Served::new(&manifest, &blocks, &halves(&manifest))
+}
+
+/// What an answer says on its own, without the ids the caller asked for echoed back
+/// (`not_found`, a map's `scope`, the next call's arguments).
+pub fn said(answer: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(answer) else {
+        return answer.to_owned();
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.remove("not_found");
+        object.remove("next");
+        if object.contains_key("nodes") {
+            object.remove("scope");
+        }
+        if let Some(more) = object.get_mut("more").and_then(|m| m.as_object_mut()) {
+            more.remove("next");
+        }
+    }
+    value.to_string()
 }

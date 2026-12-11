@@ -29,6 +29,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+serde_yaml_ng.workspace = true
 
 [[bench]]
 name = "build"
