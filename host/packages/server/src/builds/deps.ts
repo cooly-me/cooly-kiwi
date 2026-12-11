@@ -17,6 +17,7 @@ import {
   type Telemetry,
 } from "@kiwi/ports";
 import type { DeploymentConfig } from "../config.js";
+import { shardLayout } from "../layout.js";
 import { BLOB_LAYOUT } from "../snapshots.js";
 import { AuditLog, type EventRecord } from "../telemetry/audit.js";
 import { ForgeClient, parseRepository } from "./forge.js";
@@ -29,6 +30,7 @@ export const JOB_KINDS = Object.freeze({
   check: "check",
   flush: "flush",
   gc: "gc",
+  rewrite: "rewrite",
 });
 
 /** The embedder builds embed passages with, and the plugin name the policy governs it by. */
@@ -58,14 +60,14 @@ export interface BuildDeps {
   readonly embedder: BuildEmbedder | null;
   /** GitHub's REST base (tests point it at a fake). */
   readonly githubApi?: string;
-  /** Shards a corpus spreads its segments over (default 1). */
-  readonly shardCount?: number;
   /** How long a writer holds the corpus lease without renewing it (default 15 minutes). */
   readonly leaseTtlMs?: number;
   /** Waits (GitHub's rate limits); real time by default. */
   readonly sleep?: (ms: number) => Promise<void>;
   /** Documents a build compiles before it reads the commit's archive instead of each blob. */
   readonly archiveThreshold?: number;
+  /** Records one step of a record corpus's rewrite compiles (tests make it small). */
+  readonly rewriteBatch?: number;
 }
 
 /** How long a writer holds the corpus lease between steps. */
@@ -277,9 +279,6 @@ export class BuildContext {
 
   /** The segments each shard serves: the manifest's order, dealt round-robin. */
   layout(segments: readonly string[]): readonly (readonly string[])[] {
-    const count = Math.max(1, this.deps.shardCount ?? 1);
-    const out: string[][] = Array.from({ length: count }, () => []);
-    segments.forEach((segment, index) => out[index % count]?.push(segment));
-    return out;
+    return shardLayout(segments, this.deps.config.shards);
   }
 }

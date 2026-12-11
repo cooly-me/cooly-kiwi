@@ -140,6 +140,8 @@ pub struct ShardEngine {
     blocks: Rc<CachedBlocks>,
     segments: BTreeMap<u32, Held>,
     memtable: Option<Memtable>,
+    /// The memtable's rows as last applied, each record indexed once, by path.
+    mem_rows: BTreeMap<String, memtable::HeldRow>,
     rows: RefCell<RowCache>,
     /// The manifest documents the current request leaves out.
     excluded: RefCell<BTreeSet<usize>>,
@@ -233,6 +235,7 @@ impl ShardEngine {
             blocks,
             segments,
             memtable: None,
+            mem_rows: BTreeMap::new(),
             dense_cap: DENSE_SCAN_CAP,
             rows: RefCell::default(),
             excluded: RefCell::default(),

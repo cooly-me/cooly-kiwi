@@ -37,6 +37,9 @@ export const BLOB_LAYOUT = Object.freeze({
   openChecks: (corpus: string): string => `checks/${corpus}/open/`,
   /** A check's result, keyed by the hash of (head tree, base manifest). */
   checkResult: (corpus: string, key: string): string => `checks/${corpus}/results/${key}`,
+  /** A flushed record's source (gzipped), kept so it can be compiled again. */
+  recordSource: (corpus: string, path: string): string =>
+    `records/${corpus}/sources/${sha256Hex(path)}`,
   /** A reconcile session of a record corpus: its state and the paths each put sent. */
   ingestSession: (corpus: string, session: string): string => `ingest/${corpus}/${session}/`,
   /** A running job's pin: the keys garbage collection keeps for it. */
@@ -106,6 +109,8 @@ export async function readManifest(blobs: BlobStore, id: string): Promise<Uint8A
 /** A corpus's served snapshot with the server's settings from its governance. */
 export interface ServedSnapshot extends CorpusSnapshot {
   readonly settings: ServerSettings;
+  /** The governance files' text by path. */
+  readonly governanceFiles: Readonly<Record<string, string>>;
 }
 
 /**
@@ -119,7 +124,14 @@ export class Snapshots {
   readonly #coordinator: CorpusCoordinator;
   readonly #blobs: BlobStore;
   readonly #engine: KiwiEngine;
-  readonly #parsed = new Map<string, { governance: Governance; settings: ServerSettings }>();
+  readonly #parsed = new Map<
+    string,
+    {
+      governance: Governance;
+      settings: ServerSettings;
+      files: Readonly<Record<string, string>>;
+    }
+  >();
 
   constructor(coordinator: CorpusCoordinator, blobs: BlobStore, engine: KiwiEngine) {
     this.#coordinator = coordinator;
@@ -142,6 +154,7 @@ export class Snapshots {
       pointer,
       governance: parsed.governance,
       settings: parsed.settings,
+      governanceFiles: parsed.files,
       async manifest(): Promise<Uint8Array> {
         manifest ??= await readManifest(blobs, pointer.manifest);
         return manifest;
@@ -149,16 +162,18 @@ export class Snapshots {
     };
   }
 
-  async #governanceOf(
-    pointer: Pointer,
-  ): Promise<{ governance: Governance; settings: ServerSettings }> {
+  async #governanceOf(pointer: Pointer): Promise<{
+    governance: Governance;
+    settings: ServerSettings;
+    files: Readonly<Record<string, string>>;
+  }> {
     const known = this.#parsed.get(pointer.manifest);
     if (known !== undefined) {
       return known;
     }
     const files = await governanceFiles(this.#blobs, this.#engine, pointer);
     const governance = this.#engine.governance(files);
-    const parsed = { governance, settings: readSettings(governance.kiwiToml) };
+    const parsed = { governance, settings: readSettings(governance.kiwiToml), files };
     this.#parsed.set(pointer.manifest, parsed);
     return parsed;
   }

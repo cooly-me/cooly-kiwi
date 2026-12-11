@@ -74,14 +74,14 @@ describe("shard block reads", () => {
     const key = await putContentAddressed(blobs, "segments/", bytes);
     await core.hydrate([key]);
     core.activate("manifests/m", 1, [key]);
-    const read = (offset: number, length: number): Uint8Array =>
+    const read = (offset: number, length: number): Promise<Uint8Array> =>
       core.query("manifests/m", "read", utf8(JSON.stringify({ segment: key, offset, length })));
-    expect(read(BLOCK_SIZE - 1, 2)).toEqual(bytes.subarray(BLOCK_SIZE - 1, BLOCK_SIZE + 1));
+    expect(await read(BLOCK_SIZE - 1, 2)).toEqual(bytes.subarray(BLOCK_SIZE - 1, BLOCK_SIZE + 1));
     sql.exec("DELETE FROM blocks WHERE segment = ? AND idx = 1", key);
-    expect(() => read(BLOCK_SIZE - 1, 2)).toThrow(PortError);
-    expect(read(0, 10)).toEqual(bytes.subarray(0, 10));
+    await expect(read(BLOCK_SIZE - 1, 2)).rejects.toThrow(PortError);
+    expect(await read(0, 10)).toEqual(bytes.subarray(0, 10));
     sql.exec("UPDATE blocks SET data = ? WHERE segment = ? AND idx = 2", new Uint8Array(10), key);
-    expect(() => read(BLOCK_SIZE * 2, 5)).toThrow(PortError);
+    await expect(read(BLOCK_SIZE * 2, 5)).rejects.toThrow(PortError);
   });
 });
 

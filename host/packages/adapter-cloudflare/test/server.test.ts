@@ -17,6 +17,7 @@ import {
 } from "@kiwi/server/testing";
 import {
   DurableCorpusCoordinator,
+  DurableShardHost,
   R2BlobStore,
   handleQueue,
   workerServer,
@@ -91,7 +92,14 @@ describeKiwiServer("Cloudflare", async (): Promise<ServerHarness> => {
     fetch: (request) => serve(origin, request),
     peer: (other) => (request) => serve(other, request),
     async publish(commit, files) {
-      await publishFakeSnapshot({ coordinator, blobs, corpus, commit, files });
+      await publishFakeSnapshot({
+        coordinator,
+        blobs,
+        shards: new DurableShardHost(env.KIWI_SHARD),
+        corpus,
+        commit,
+        files,
+      });
     },
     async serveCimd(url, document) {
       const parsed = new URL(url);

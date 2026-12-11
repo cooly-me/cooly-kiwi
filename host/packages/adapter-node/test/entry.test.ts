@@ -54,6 +54,7 @@ async function deployment(): Promise<KiwiNode> {
   await publishFakeSnapshot({
     coordinator: node.host.coordinator,
     blobs: node.host.blobs,
+    shards: node.host.shards,
     corpus,
     commit: fakeCommit("c1"),
     files: SUITE_FILES,

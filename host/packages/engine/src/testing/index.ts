@@ -1,4 +1,5 @@
 import {
+  PortError,
   blake3Hex,
   fromUtf8,
   sha256Hex,
@@ -11,7 +12,6 @@ import {
 import { parse as parseYaml } from "yaml";
 import {
   EngineError,
-  type AnswerFacts,
   type AssembleOutput,
   type AssembleRequest,
   type BuildPlan,
@@ -25,7 +25,6 @@ import {
   type EngineIdentity,
   type EngineQuery,
   type IdClaim,
-  type FusedAnswer,
   type Governance,
   type KiwiEngine,
   type KiwiOwnersDefaults,
@@ -37,7 +36,13 @@ import {
   type ProposeOutcome,
   type ProposeRequest,
   type ProposeTarget,
-  type QueryOp,
+  type QueryAudit,
+  type QueryCall,
+  type QueryInput,
+  type QueryReply,
+  type QueryRun,
+  type QuerySnapshot,
+  type QueryStep,
   type SnapshotSource,
   type View,
 } from "../index.js";
@@ -51,7 +56,11 @@ import {
  *   named like one of its groups; anyone else reads nothing;
  * - a client's grant (`clients`, or `default_client` for one not listed) and the label
  *   scopes narrow that;
- * - a document's label is its `KIWIOWNERS` default, or its frontmatter `label:`.
+ * - a document's label is its `KIWIOWNERS` default, or its frontmatter `label:`; a view's
+ *   classes are the labels it may read.
+ *
+ * Its queries take one round: every shard of every corpus answers with the atoms it holds
+ * that match (ignoring access), and the run keeps the visible ones, by score then id.
  *
  * The fake is never used by a deployment: production composes the wasm binding.
  */
@@ -269,43 +278,40 @@ export class FakeEngine implements KiwiEngine {
     };
   }
 
-  view(governance: Governance, identity: EngineIdentity): View {
+  view(manifest: Uint8Array, identity: EngineIdentity, judge?: Uint8Array | null): View {
+    const governance = this.governance(
+      decodeFakeManifest(judge === null || judge === undefined ? manifest : judge).governance,
+    );
     const { directory } = governance;
     const principal = directory.principals.find((entry) => entry.id === identity.principal);
     const known = principal === undefined ? [] : ["public", "internal", ...principal.groups];
     const listed = directory.clients.find((client) => client.id === identity.client);
     const clientLabels = listed !== undefined ? listed.labels : directory.defaultClient.labels;
-    const labels = [...new Set(known)]
+    const classes = [...new Set(known)]
       .filter((label) => clientLabels === null || clientLabels.includes(label))
       .filter((label) => identity.labels === null || identity.labels.includes(label))
       .sort();
-    return {
-      bytes: encodeJson({ kind: "kiwi-fake-view", labels }),
-      governance: governance.id,
-      principal: identity.principal,
-      client: identity.client,
-      labels,
-    };
+    return { classes, principal: identity.principal, client: identity.client };
   }
 }
 
-/** The labels a fake view's bytes allow. */
-export function fakeViewLabels(bytes: Uint8Array): readonly string[] {
-  return decodeJson<{ labels: string[] }>(bytes, "kiwi-fake-view").labels;
-}
-
 // ---------------------------------------------------------------------------------------
-// Queries: a substring match over atoms, scored by occurrences, fused by score then id.
+// Queries: a substring match over atoms, scored by occurrences, kept by score then id.
 // ---------------------------------------------------------------------------------------
 
+/** What a fake shard is asked (inside the envelope every shard request is). */
 interface FakeRequest {
   readonly kind: "kiwi-fake-request";
-  readonly op: QueryOp;
-  readonly labels: readonly string[];
+  readonly tool: QueryInput["tool"];
   readonly args: JsonValue;
 }
 
-interface FakeCandidate {
+interface FakeEnvelope {
+  readonly manifest: string;
+  readonly request: FakeRequest;
+}
+
+export interface FakeCandidate {
   readonly atom: FakeAtom;
   readonly score: number;
 }
@@ -316,41 +322,48 @@ function argsRecord(args: JsonValue): Readonly<Record<string, JsonValue>> {
     : {};
 }
 
-function termsOf(op: QueryOp, args: JsonValue): string[] {
-  const record = argsRecord(args);
-  if (op === "literal" && typeof record.literal === "string") {
-    return [record.literal.toLowerCase()];
+function termsOf(args: Readonly<Record<string, JsonValue>>): string[] {
+  if (typeof args.literal === "string") {
+    return [args.literal.toLowerCase()];
   }
-  const queries = Array.isArray(record.queries) ? record.queries : [];
+  const queries = Array.isArray(args.queries) ? args.queries : [];
   return queries
     .filter((query): query is string => typeof query === "string")
     .map((query) => query.toLowerCase());
 }
 
-/** Scores every atom of `atoms` the request names, ignoring access (the shard's half). */
+/** The id a resource URI names (`kiwi://atom/{id}@{rev}`), and its rev. */
+function resourceTarget(uri: string): { id: string; rev: string } | null {
+  const rest = uri.startsWith("kiwi://atom/") ? uri.slice("kiwi://atom/".length) : null;
+  const at = rest?.lastIndexOf("@") ?? -1;
+  return rest === null || at <= 0 ? null : { id: rest.slice(0, at), rev: rest.slice(at + 1) };
+}
+
+/** Scores every atom of `atoms` a request names, ignoring access (the shard's half). */
 export function fakeCandidates(request: FakeRequest, atoms: readonly FakeAtom[]): FakeCandidate[] {
   const args = argsRecord(request.args);
-  switch (request.op) {
-    case "search":
-    case "literal": {
-      const terms = termsOf(request.op, request.args);
+  switch (request.tool) {
+    case "kiwi_search": {
+      const terms = termsOf(args);
       return atoms.flatMap((atom) => {
         const haystack = `${atom.title}\n${atom.text}`.toLowerCase();
         const score = terms.reduce((sum, term) => sum + haystack.split(term).length - 1, 0);
         return score > 0 ? [{ atom, score }] : [];
       });
     }
-    case "read":
-    case "trace":
+    case "kiwi_read":
+    case "kiwi_trace":
     case "resource": {
       const ids = Array.isArray(args.ids)
         ? args.ids.filter((id): id is string => typeof id === "string")
         : typeof args.id === "string"
           ? [args.id]
-          : [];
+          : typeof args.uri === "string"
+            ? [resourceTarget(args.uri)?.id ?? ""]
+            : [];
       return atoms.filter((atom) => ids.includes(atom.id)).map((atom) => ({ atom, score: 1 }));
     }
-    case "map": {
+    case "kiwi_map": {
       const scope = typeof args.scope === "string" ? args.scope : "";
       return atoms
         .filter((atom) => atom.path.startsWith(scope) || atom.id === scope)
@@ -359,87 +372,244 @@ export function fakeCandidates(request: FakeRequest, atoms: readonly FakeAtom[])
   }
 }
 
+/** A decoded fake manifest. */
+class FakeSnapshot implements QuerySnapshot {
+  readonly id: string;
+  readonly commit: string;
+  readonly embedder = null;
+  readonly segments: readonly string[];
+  readonly manifest: FakeManifest;
+
+  constructor(bytes: Uint8Array) {
+    this.manifest = decodeFakeManifest(bytes);
+    this.segments = this.manifest.segments;
+    this.id = fakeContentId(bytes);
+    this.commit = this.manifest.commit;
+  }
+
+  close(): void {}
+}
+
 class FakeQuery implements EngineQuery {
-  statsRequest(view: View, op: QueryOp, args: JsonValue): Uint8Array {
-    return this.shardRequest(view, op, args);
+  snapshot(manifest: Uint8Array): QuerySnapshot {
+    return new FakeSnapshot(manifest);
   }
 
-  mergeStats(parts: readonly Uint8Array[]): Uint8Array {
-    const total = parts.reduce(
-      (sum, part) => sum + decodeJson<{ count: number }>(part, "kiwi-fake-stats").count,
-      0,
-    );
-    return encodeJson({ kind: "kiwi-fake-stats", count: total });
+  pluginClasses(): readonly string[] {
+    return [];
   }
 
-  shardRequest(view: View, op: QueryOp, args: JsonValue): Uint8Array {
-    const request: FakeRequest = {
-      kind: "kiwi-fake-request",
-      op,
-      labels: fakeViewLabels(view.bytes),
-      args,
-    };
-    return encodeJson(request);
+  run(input: QueryInput): QueryRun {
+    return new FakeQueryRun(input);
   }
 
-  fuse(view: View, op: QueryOp, args: JsonValue, parts: readonly Uint8Array[]): FusedAnswer {
-    const labels = fakeViewLabels(view.bytes);
-    const all = parts.flatMap(
-      (part) => decodeJson<{ candidates: FakeCandidate[] }>(part, "kiwi-fake-answer").candidates,
-    );
-    return fuseCandidates(labels, op, args, all);
+  openShard(): never {
+    throw new EngineError("the fake engine opens no shard outside a shard actor");
   }
 }
 
-/** The fake's fusion: visible candidates by score then id, cut to `limit` (default 10). */
-export function fuseCandidates(
-  labels: readonly string[],
-  op: QueryOp,
-  args: JsonValue,
-  candidates: readonly FakeCandidate[],
-): FusedAnswer {
-  const visible = candidates.filter((candidate) => labels.includes(candidate.atom.label));
-  const ranked = [...visible].sort(
-    (a, b) => b.score - a.score || (a.atom.id < b.atom.id ? -1 : a.atom.id > b.atom.id ? 1 : 0),
-  );
-  const limitArg = argsRecord(args).limit;
-  const limit = typeof limitArg === "number" ? limitArg : 10;
-  const kept = ranked.slice(0, limit);
-  const items = kept.map((candidate) =>
-    op === "read" || op === "resource"
-      ? { id: candidate.atom.id, title: candidate.atom.title, text: candidate.atom.text }
-      : { id: candidate.atom.id, title: candidate.atom.title, score: candidate.score },
-  );
-  const tokens = items.reduce((sum, item) => sum + Math.ceil(JSON.stringify(item).length / 4), 0);
-  const facts: AnswerFacts = {
-    ids: kept.map((candidate) => candidate.atom.id),
-    docs: [...new Set(kept.map((candidate) => candidate.atom.path.replace(/\.md$/, "")))],
-    results: kept.length,
-    blocked: candidates.length - visible.length,
-    degraded: false,
-    budget: null,
-    tokens,
-  };
-  const key =
-    op === "read" || op === "resource" ? "atoms" : op === "literal" ? "matches" : "results";
-  return { answer: { [key]: items, omitted: ranked.length - kept.length }, facts };
+/** A fake run: one round to every shard, then the answer. */
+class FakeQueryRun implements QueryRun {
+  readonly #input: QueryInput;
+  readonly #snapshots: (FakeSnapshot | null)[];
+  #calls: QueryCall[] | null = null;
+  #replies: readonly QueryReply[] | null = null;
+
+  constructor(input: QueryInput) {
+    if (!["kiwi_map", "kiwi_search", "kiwi_read", "kiwi_trace", "resource"].includes(input.tool)) {
+      throw new EngineError(`unknown tool \`${input.tool}\``);
+    }
+    this.#input = input;
+    this.#snapshots = input.corpora.map(() => null);
+  }
+
+  setSnapshot(index: number, snapshot: QuerySnapshot): void {
+    if (!(snapshot instanceof FakeSnapshot) || index >= this.#snapshots.length) {
+      throw new EngineError(`no corpus ${index} for this snapshot`);
+    }
+    this.#snapshots[index] = snapshot;
+  }
+
+  setPinned(): void {
+    throw new EngineError("the fake engine pins no snapshot");
+  }
+
+  reply(replies: readonly QueryReply[]): void {
+    if (this.#calls === null || this.#replies !== null || replies.length !== this.#calls.length) {
+      throw new EngineError("the replies do not number the round's calls");
+    }
+    this.#replies = replies;
+  }
+
+  close(): void {}
+
+  step(): QueryStep {
+    const snapshots = this.#snapshots.map((snapshot, index) => {
+      if (snapshot === null) {
+        throw new EngineError(`corpus ${index} has no snapshot`);
+      }
+      return snapshot;
+    });
+    const input = this.#input;
+    const args = argsRecord(input.request);
+    if (input.tool === "kiwi_search" && termsOf(args).length === 0) {
+      return { kind: "invalid", message: "give either `queries` or `literal`" };
+    }
+    if (input.tool === "resource") {
+      const target = resourceTarget(typeof args.uri === "string" ? args.uri : "");
+      if (target === null || target.rev.length < 7) {
+        return { kind: "invalid", message: "expected kiwi://atom/{id}@{rev}" };
+      }
+      if (!snapshots.some((snapshot) => snapshot.commit.startsWith(target.rev))) {
+        return { kind: "invalid", message: `snapshot \`${target.rev}\` is not available` };
+      }
+    }
+    if (this.#calls === null) {
+      const request: FakeRequest = {
+        kind: "kiwi-fake-request",
+        tool: input.tool,
+        args: input.request,
+      };
+      this.#calls = input.corpora.flatMap((corpus, index) =>
+        corpus.layout.map((_, shard): QueryCall => ({
+          target: { to: "shard", corpus: index, shard },
+          op: "fake",
+          request: JSON.stringify({ manifest: snapshots[index]?.id, request }),
+        })),
+      );
+      return { kind: "calls", calls: this.#calls };
+    }
+    const replies = this.#replies;
+    if (replies === null) {
+      throw new EngineError("the round has no replies");
+    }
+    const found: { corpus: number; candidate: FakeCandidate }[] = [];
+    for (const [index, reply] of replies.entries()) {
+      if (!(reply instanceof Uint8Array)) {
+        if (reply.error.startsWith("stale_manifest")) {
+          return { kind: "stale", message: reply.error };
+        }
+        throw new EngineError(`a shard failed: ${reply.error}`);
+      }
+      const corpus = this.#calls[index]?.target;
+      const answer = decodeJson<{ candidates: FakeCandidate[] }>(reply, "kiwi-fake-answer");
+      for (const candidate of answer.candidates) {
+        found.push({ corpus: corpus?.to === "shard" ? corpus.corpus : 0, candidate });
+      }
+    }
+    return this.#answer(snapshots, found);
+  }
+
+  #answer(
+    snapshots: readonly FakeSnapshot[],
+    found: readonly { corpus: number; candidate: FakeCandidate }[],
+  ): QueryStep {
+    const input = this.#input;
+    const federated = input.corpora.length > 1;
+    const namespaces = input.corpora.map(
+      (corpus, index) =>
+        corpus.namespace ??
+        namespaceOf(snapshots[index]?.manifest.governance[".kiwi/kiwi.toml"] ?? ""),
+    );
+    const qualify = (corpus: number, id: string): string =>
+      federated ? `${namespaces[corpus] ?? ""}:${id}` : id;
+    const visible = found.filter(({ corpus, candidate }) =>
+      (input.corpora[corpus]?.view ?? []).includes(candidate.atom.label),
+    );
+    const ranked = [...visible].sort(
+      (a, b) =>
+        b.candidate.score - a.candidate.score ||
+        compare(qualify(a.corpus, a.candidate.atom.id), qualify(b.corpus, b.candidate.atom.id)),
+    );
+    const args = argsRecord(input.request);
+    const limit = typeof args.limit === "number" ? args.limit : 10;
+    const kept = ranked.slice(0, limit);
+    const reads = input.tool === "kiwi_read" || input.tool === "resource";
+    if (input.tool === "resource" && kept.length === 0) {
+      return { kind: "invalid", message: `no atom \`${resourceTarget(String(args.uri))?.id}\`` };
+    }
+    const items = kept.map(({ corpus, candidate }) =>
+      reads
+        ? {
+            id: qualify(corpus, candidate.atom.id),
+            title: candidate.atom.title,
+            text: candidate.atom.text,
+          }
+        : {
+            id: qualify(corpus, candidate.atom.id),
+            title: candidate.atom.title,
+            score: candidate.score,
+          },
+    );
+    const used = items.reduce((sum, item) => sum + Math.ceil(JSON.stringify(item).length / 4), 0);
+    const key =
+      input.tool === "resource"
+        ? "atom"
+        : reads
+          ? "atoms"
+          : typeof args.literal === "string"
+            ? "matches"
+            : "results";
+    const answer =
+      input.tool === "resource"
+        ? { uri: String(args.uri), text: (items[0] as { text?: string } | undefined)?.text ?? "" }
+        : {
+            snapshot: snapshots.map((snapshot) => snapshot.commit).join("+"),
+            [key]: items,
+            omitted: ranked.length - kept.length,
+            budget: { limit: 1000, used },
+          };
+    const audit: QueryAudit[] = input.corpora.map((_, corpus) => ({
+      namespace: namespaces[corpus] ?? "",
+      sections: kept.filter((k) => k.corpus === corpus).map((k) => k.candidate.atom.id),
+      blocked:
+        found.filter((f) => f.corpus === corpus).length -
+        visible.filter((v) => v.corpus === corpus).length,
+      degraded: false,
+    }));
+    return { kind: "done", answer: JSON.stringify(answer), cursor: null, audit };
+  }
+}
+
+function compare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** The content id a manifest's blob key ends in. */
+function manifestIdOf(key: string): string {
+  return /([0-9a-f]{64})$/.exec(key)?.[1] ?? key;
 }
 
 /** Shards of the fake engine: segments are JSON atom lists, read through the BlockSource. */
 export class FakeShardEngineFactory implements ShardEngineFactory {
   open(context: ShardEngineContext): ShardEngine {
+    const manifest = manifestIdOf(context.manifest);
     return {
       query(op: string, request: Uint8Array): Uint8Array {
-        const parsed = decodeJson<FakeRequest>(request, "kiwi-fake-request");
+        let envelope: FakeEnvelope;
+        try {
+          envelope = JSON.parse(fromUtf8(request)) as FakeEnvelope;
+        } catch {
+          throw new PortError("invalid_argument", "not a fake request");
+        }
+        if (op !== "fake" || envelope.request.kind !== "kiwi-fake-request") {
+          throw new PortError("invalid_argument", `not a fake operation: ${op}`);
+        }
+        if (envelope.manifest !== manifest) {
+          throw new PortError(
+            "stale_manifest",
+            `this shard serves manifest ${manifest}, not ${envelope.manifest}`,
+          );
+        }
         const atoms = context.segments.flatMap((segment) => {
           const size = context.blocks.size(segment);
           return decodeJson<FakeSegment>(context.blocks.read(segment, 0, size), "kiwi-fake-segment")
             .atoms;
         });
-        const candidates = fakeCandidates(parsed, atoms);
-        return op === "stats"
-          ? encodeJson({ kind: "kiwi-fake-stats", count: candidates.length })
-          : encodeJson({ kind: "kiwi-fake-answer", candidates });
+        return encodeJson({
+          kind: "kiwi-fake-answer",
+          candidates: fakeCandidates(envelope.request, atoms),
+        });
       },
       close(): void {},
     };

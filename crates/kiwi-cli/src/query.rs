@@ -116,6 +116,8 @@ impl Served {
             embedder,
             reranker: None,
             memtable: None,
+            namespace: None,
+            judged_by: None,
         }];
         let embed = |texts: &[String]| -> std::result::Result<Vec<Vec<f32>>, String> {
             Ok(crate::hash_embed_all(texts))

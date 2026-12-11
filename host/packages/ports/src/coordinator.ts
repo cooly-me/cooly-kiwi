@@ -1,6 +1,6 @@
 import { GENESIS_CHAIN, receiptIsConsistent, type AuditReceipt } from "./audit.js";
 import { assertBlobKey } from "./blob-store.js";
-import { timingSafeEqual } from "./bytes.js";
+import { timingSafeEqual, toHex } from "./bytes.js";
 import type { Clock } from "./clock.js";
 import { PortError, check } from "./errors.js";
 import { parseJson, type JsonValue } from "./json.js";
@@ -65,6 +65,23 @@ export interface CorpusClient {
   manifestOf(commit: string): Promise<string | null>;
   /** Published pointers, newest first, with generation below `before` (for GC). */
   history(before: number | null, limit: number): Promise<readonly Pointer[]>;
+  /**
+   * The newest snapshot published for the one commit `rev` names (in full or by 7 to 64
+   * lowercase hex digits) along the served lineage: since the last reroot, never a commit
+   * of a branch a force-push left. `null` when no such commit, or several, match.
+   */
+  resolveRev(rev: string): Promise<RevSnapshot | null>;
+
+  // --- Deployment secrets, generated here once. ---
+
+  /**
+   * A secret the deployment keeps here (`cursor`: the key material cursors are sealed
+   * with): 32 random bytes as hex, generated on first use, with the one it replaced while
+   * that one may still open what it sealed. Never logged nor exported.
+   */
+  secret(name: SecretName): Promise<KeptSecret>;
+  /** Replaces a secret, keeping the previous one for `keepMs` (0 to 30 days). */
+  rotateSecret(name: SecretName, keepMs: number): Promise<KeptSecret>;
 
   // --- Audit notes: what an audit record may not carry. ---
 
@@ -169,6 +186,22 @@ export interface RerootRequest {
   readonly governance?: string | null;
 }
 
+/** A published snapshot a `rev` names. */
+export interface RevSnapshot {
+  readonly commit: string;
+  readonly manifest: string;
+}
+
+/** The secrets a coordinator keeps. */
+export type SecretName = "cursor";
+
+export interface KeptSecret {
+  /** 64 hex digits. */
+  readonly current: string;
+  /** The secret it replaced, while it may still open; `null` otherwise. */
+  readonly previous: string | null;
+}
+
 export interface AuditNote {
   readonly note: string;
   readonly nonce: string;
@@ -240,6 +273,9 @@ export interface CoordinatorOps {
   reroot: { args: { request: RerootRequest }; result: PublishResult };
   manifestOf: { args: { commit: string }; result: string | null };
   history: { args: { before: number | null; limit: number }; result: readonly Pointer[] };
+  resolveRev: { args: { rev: string }; result: RevSnapshot | null };
+  secret: { args: { name: SecretName }; result: KeptSecret };
+  rotateSecret: { args: { name: SecretName; keepMs: number }; result: KeptSecret };
   putNote: { args: { key: string; note: string; nonce: string }; result: boolean };
   note: { args: { key: string }; result: AuditNote | null };
   putLintState: { args: { manifest: string; stateKey: string }; result: null };
@@ -311,6 +347,15 @@ export class RpcCorpusClient implements CorpusClient {
   }
   history(before: number | null, limit: number): Promise<readonly Pointer[]> {
     return this.#call("history", { before, limit });
+  }
+  resolveRev(rev: string): Promise<RevSnapshot | null> {
+    return this.#call("resolveRev", { rev });
+  }
+  secret(name: SecretName): Promise<KeptSecret> {
+    return this.#call("secret", { name });
+  }
+  rotateSecret(name: SecretName, keepMs: number): Promise<KeptSecret> {
+    return this.#call("rotateSecret", { name, keepMs });
   }
   putNote(key: string, note: string, nonce: string): Promise<boolean> {
     return this.#call("putNote", { key, note, nonce });
@@ -397,7 +442,18 @@ const COORDINATOR_SCHEMA: readonly Migration[] = Object.freeze([
       "CREATE TABLE notes (key TEXT PRIMARY KEY, note TEXT NOT NULL, nonce TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID",
     ]),
   }),
+  Object.freeze({
+    version: 4,
+    statements: Object.freeze([
+      "CREATE TABLE secrets (name TEXT PRIMARY KEY, current TEXT NOT NULL, previous TEXT, previous_until INTEGER) WITHOUT ROWID",
+    ]),
+  }),
 ]);
+
+const SECRET_NAMES: readonly SecretName[] = Object.freeze(["cursor"]);
+/** Pointers one `rev` lookup reads at most: a prefix matching more is ambiguous anyway. */
+const REV_MATCHES = 64;
+const MAX_SECRET_KEEP_MS = 30 * 86_400_000;
 
 const LEASE_MIN_MS = 100;
 const LEASE_MAX_MS = 3_600_000;
@@ -443,6 +499,12 @@ export class CoordinatorCore {
           return this.manifestOf(request.commit);
         case "history":
           return this.history(request.before, request.limit);
+        case "resolveRev":
+          return this.resolveRev(request.rev);
+        case "secret":
+          return this.secret(request.name);
+        case "rotateSecret":
+          return this.rotateSecret(request.name, request.keepMs);
         case "putNote":
           return this.putNote(request.key, request.note, request.nonce);
         case "note":
@@ -660,6 +722,71 @@ export class CoordinatorCore {
       throw new Error("pointer insert returned nothing");
     }
     return pointer(row);
+  }
+
+  resolveRev(rev: string): RevSnapshot | null {
+    check(/^[0-9a-f]{7,64}$/.test(rev), "a rev is 7 to 64 lowercase hex digits");
+    // The served lineage starts at the last reroot (a force-push); before it, another branch.
+    const floor = asNumber(
+      this.#sql.exec(
+        "SELECT coalesce(max(generation), 0) AS g FROM pointers WHERE reroot_reason IS NOT NULL",
+      )[0]?.g,
+    );
+    // Hex digits sort below `g`, so the range holds exactly the commits `rev` begins.
+    const rows = this.#sql.exec(
+      "SELECT commit_id, manifest FROM pointers WHERE commit_id >= ? AND commit_id < ? " +
+        "AND generation >= ? ORDER BY generation DESC LIMIT ?",
+      rev,
+      `${rev}g`,
+      floor,
+      REV_MATCHES,
+    );
+    const commits = new Set(rows.map((row) => asString(row.commit_id)));
+    const newest = rows[0];
+    return commits.size !== 1 || newest === undefined
+      ? null
+      : { commit: asString(newest.commit_id), manifest: asString(newest.manifest) };
+  }
+
+  secret(name: SecretName): KeptSecret {
+    check(SECRET_NAMES.includes(name), `unknown secret ${String(name)}`);
+    return this.#sql.transaction(() => {
+      const row = this.#sql.exec(
+        "SELECT current, previous, previous_until FROM secrets WHERE name = ?",
+        name,
+      )[0];
+      if (row === undefined) {
+        const current = toHex(crypto.getRandomValues(new Uint8Array(32)));
+        this.#sql.exec("INSERT INTO secrets (name, current) VALUES (?, ?)", name, current);
+        return { current, previous: null };
+      }
+      const until = row.previous_until === null ? 0 : asNumber(row.previous_until);
+      return {
+        current: asString(row.current),
+        previous:
+          row.previous === null || until <= this.#clock.now() ? null : asString(row.previous),
+      };
+    });
+  }
+
+  rotateSecret(name: SecretName, keepMs: number): KeptSecret {
+    check(SECRET_NAMES.includes(name), `unknown secret ${String(name)}`);
+    check(
+      Number.isSafeInteger(keepMs) && keepMs >= 0 && keepMs <= MAX_SECRET_KEEP_MS,
+      "a secret is kept 0 to 30 days after its rotation",
+    );
+    return this.#sql.transaction(() => {
+      const before = this.secret(name);
+      const current = toHex(crypto.getRandomValues(new Uint8Array(32)));
+      this.#sql.exec(
+        "UPDATE secrets SET current = ?, previous = ?, previous_until = ? WHERE name = ?",
+        current,
+        before.current,
+        this.#clock.now() + keepMs,
+        name,
+      );
+      return { current, previous: keepMs === 0 ? null : before.current };
+    });
   }
 
   manifestOf(commit: string): string | null {

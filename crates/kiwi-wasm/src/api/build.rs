@@ -582,7 +582,7 @@ mod tests {
         .unwrap();
         assert_eq!(view["classes"].as_array().unwrap().len(), 1);
         let classes: serde_json::Value =
-            serde_json::from_str(&embedder_classes(&manifest, &embedder.to_string()).unwrap()).unwrap();
+            serde_json::from_str(&embedder_classes(&manifest, &embedder.to_string(), None).unwrap()).unwrap();
         assert_eq!(classes["classes"], view["classes"]);
         let summary: serde_json::Value = serde_json::from_str(&manifest_summary(&manifest).unwrap()).unwrap();
         assert_eq!(summary["commit"], "c2");

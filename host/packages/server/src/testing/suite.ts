@@ -207,14 +207,14 @@ async function refresh(harness: ServerHarness, clientId: string, token: string):
   );
 }
 
-interface RpcAnswer {
+export interface RpcAnswer {
   readonly status: number;
   readonly result?: { readonly [key: string]: unknown };
   readonly error?: { readonly message: string };
 }
 
 /** One JSON-RPC call to `/mcp` (the stateless 2025 protocol). */
-async function rpc(
+export async function rpc(
   fetch: (request: Request) => Promise<Response>,
   origin: string,
   token: string | null,

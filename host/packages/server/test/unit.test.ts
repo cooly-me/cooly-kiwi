@@ -44,6 +44,7 @@ describe("configuration", () => {
       forge: { kind: "connect", connectUrl: "https://connect.example", installationId: 7 },
       repository: null,
       branch: "main",
+      shards: 1,
     });
     expect(
       readConfig({
@@ -53,6 +54,13 @@ describe("configuration", () => {
         KIWI_BRANCH: "release",
       }),
     ).toMatchObject({ repository: "acme/knowledge", branch: "release" });
+    expect(
+      readConfig({ KIWI_ORIGIN: "http://localhost:8787", KIWI_FORGE: "none", KIWI_SHARDS: "4" })
+        .shards,
+    ).toBe(4);
+    expect(() =>
+      readConfig({ KIWI_ORIGIN: "http://localhost:8787", KIWI_FORGE: "none", KIWI_SHARDS: "0" }),
+    ).toThrow();
     expect(() =>
       readConfig({
         KIWI_ORIGIN: "http://localhost:8787",

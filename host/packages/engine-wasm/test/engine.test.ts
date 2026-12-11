@@ -1,16 +1,24 @@
-import { EngineError, encodeVectors } from "@kiwi/engine";
-import { blake3Hex } from "@kiwi/ports";
+import { EngineError, encodeVectors, type QueryStep } from "@kiwi/engine";
+import {
+  PortError,
+  blake3Hex,
+  utf8,
+  type MemtableChanges,
+  type MemtableReader,
+  type MemtableRow,
+} from "@kiwi/ports";
 import { describe, expect, it } from "vitest";
-import { WasmEngine } from "../src/index.js";
-import { loadBuildModule } from "../src/node.js";
+import { WasmEngine, WasmShardEngines } from "../src/index.js";
+import { loadBuildModule, loadQueryModule } from "../src/node.js";
 
 const GOVERNANCE = Object.freeze({
-  KIWIOWNERS: "* label=internal owner=@docs\n",
+  KIWIOWNERS: "* label=internal owner=@docs\nb.md label=restricted\n",
   ".kiwi/policy.cedar":
     'permit (principal in Kiwi::Group::"staff", action, resource) when { resource.label == "internal" };\n' +
     'permit (principal, action == Kiwi::Action::"read", resource) when { context.client == "plugin" };\n',
   ".kiwi/principals.yaml":
-    "principals:\n  - id: alice\n    groups: [staff]\n    sso: true\n    github: 7\n    emails: [Alice@Acme.test]\nclients:\n  - id: cli\n",
+    "principals:\n  - id: alice\n    groups: [staff]\n    sso: true\n    github: 7\n    emails: [Alice@Acme.test]\n" +
+    "  - id: bob\n    groups: []\nclients:\n  - id: cli\n  - id: narrow\n    labels: [public]\n",
 });
 
 const DOCS = Object.freeze({
@@ -23,10 +31,10 @@ const EMBEDDER = Object.freeze({ name: "embed", model: "m", dims: 3, network: tr
 describe("the wasm engine", async () => {
   const module = await loadBuildModule();
 
-  it("parses governance into the server's shape and decides label views", () => {
+  it("parses governance into the server's shape", () => {
     const engine = new WasmEngine(module);
     const governance = engine.governance(GOVERNANCE);
-    expect(governance.labels).toEqual(["internal"]);
+    expect(governance.labels).toEqual(["internal", "restricted"]);
     expect(governance.directory.principals[0]).toMatchObject({
       id: "alice",
       kind: "person",
@@ -34,14 +42,10 @@ describe("the wasm engine", async () => {
       github: 7,
       emails: ["alice@acme.test"],
     });
-    expect(governance.directory.clients).toEqual([{ id: "cli", labels: null, admin: false }]);
-    const view = engine.view(governance, {
-      principal: "alice",
-      client: "cli",
-      channel: "token",
-      labels: null,
-    });
-    expect(view.labels).toEqual(["internal"]);
+    expect(governance.directory.clients).toEqual([
+      { id: "cli", labels: null, admin: false },
+      { id: "narrow", labels: ["public"], admin: false },
+    ]);
     expect(() => engine.governance({ KIWIOWNERS: "x bad=1\n" })).toThrow(EngineError);
     expect(engine.revision).toMatch(/^compile-/);
   });
@@ -169,4 +173,285 @@ describe("the wasm engine", async () => {
     expect(one.revision).toBe(two.revision);
     expect(one.build).not.toBe(two.build);
   });
+
+  it("decides views by groups, the client's grant and label scopes", async () => {
+    const engine = new WasmEngine(module, { query: await loadQueryModule() });
+    const { manifest } = buildSnapshot(engine);
+    const view = (principal: string, client: string, labels: string[] | null) =>
+      engine.view(manifest, { principal, client, channel: "token", labels }).classes.length;
+    expect(view("alice", "cli", null)).toBe(1);
+    expect(view("bob", "cli", null)).toBe(0);
+    expect(view("alice", "narrow", null)).toBe(0);
+    expect(view("alice", "cli", ["restricted"])).toBe(0);
+    expect(view("alice", "cli", ["internal"])).toBe(1);
+    expect(engine.query.pluginClasses(manifest, EMBEDDER)).toHaveLength(2);
+  });
+
+  it("answers a stepped query over shard engines, and refuses a stale one", async () => {
+    const queryModule = await loadQueryModule();
+    const engine = new WasmEngine(module, { query: queryModule });
+    const { manifest, manifestId, segmentId, segment } = buildSnapshot(engine);
+    const memtable = new MemoryMemtable();
+    const shards = new WasmShardEngines(queryModule, { denseCap: 1000 });
+    const key = `segments/${segmentId}.seg`;
+    const shard = await shards.open({
+      ref: { corpus: "acme", shard: 0 },
+      manifest: `manifests/${manifestId}`,
+      segments: [key],
+      blocks: {
+        size: () => segment.byteLength,
+        read: (_segment, offset, length) => segment.subarray(offset, offset + length),
+      },
+      memtable,
+      loadManifest: async () => manifest,
+    });
+    const alice = engine.view(manifest, {
+      principal: "alice",
+      client: "cli",
+      channel: "token",
+      labels: null,
+    });
+    const ask = (input: Parameters<typeof engine.query.run>[0]): QueryStep => {
+      const run = engine.query.run(input);
+      run.setSnapshot(0, engine.query.snapshot(manifest));
+      for (;;) {
+        const step = run.step();
+        if (step.kind !== "calls") {
+          run.close();
+          return step;
+        }
+        run.reply(
+          step.calls.map((call) => {
+            try {
+              return shard.query(call.op, utf8(call.request));
+            } catch (error) {
+              return { error: error instanceof Error ? error.message : String(error) };
+            }
+          }),
+        );
+      }
+    };
+    const found = ask({
+      corpora: [{ layout: [[segmentId]], view: alice.classes }],
+      tool: "kiwi_search",
+      request: { queries: ["document"] },
+    });
+    expect(found.kind).toBe("done");
+    if (found.kind === "done") {
+      const ids = (JSON.parse(found.answer) as { results: { id: string }[] }).results.map(
+        (r) => r.id,
+      );
+      expect(ids).toEqual(["a"]);
+      expect(found.audit).toMatchObject([
+        { namespace: "default", sections: ["a"], degraded: false },
+      ]);
+    }
+    expect(
+      ask({
+        corpora: [{ layout: [[segmentId]], view: alice.classes }],
+        tool: "kiwi_read",
+        request: { ids: [] },
+      }),
+    ).toEqual({ kind: "invalid", message: "ids must not be empty" });
+    // Records reach the engine by what changed: written, replaced, then removed.
+    const record = (text: string): Uint8Array =>
+      engine.build.compile("z.md", utf8(`# Zebra\n\n${text}\n`), INTERNAL, null);
+    const zebra = () =>
+      ask({
+        corpora: [
+          {
+            layout: [[segmentId]],
+            view: alice.classes,
+            memtable: 0,
+            identity: { principal: "alice", client: "cli", channel: "token", labels: null },
+          },
+        ],
+        tool: "kiwi_search",
+        request: { queries: ["zebra crossing"] },
+      });
+    const answered = (step: QueryStep): string =>
+      step.kind === "done" ? step.answer : JSON.stringify(step);
+    memtable.write("z.md", 1, record("A zebra crossing."));
+    expect(answered(zebra())).toContain('"id":"z"');
+    memtable.write("z.md", 2, record("Another zebra crossing, wider."));
+    expect(answered(zebra())).toContain("wider");
+    memtable.remove("z.md");
+    expect(answered(zebra())).not.toContain('"id":"z"');
+    // The engine opened on an empty memtable, so every record came to it as a change.
+    expect(memtable.full).toBe(0);
+    // A request naming another manifest is refused as stale by the port's error.
+    expect(() =>
+      shard.query(
+        "stats",
+        utf8(JSON.stringify({ manifest: "0".repeat(64), overlay: null, request: {} })),
+      ),
+    ).toThrow(PortError);
+    // A manifest whose bytes are not its id is refused.
+    await expect(
+      shards.open({
+        ref: { corpus: "acme", shard: 1 },
+        manifest: `manifests/${"1".repeat(64)}`,
+        segments: [key],
+        blocks: { size: () => 0, read: () => new Uint8Array() },
+        memtable,
+        loadManifest: async () => manifest,
+      }),
+    ).rejects.toSatisfy((error) => error instanceof PortError && error.code === "integrity");
+    expect(shards.memory({ corpus: "acme", shard: 0 })).toBeGreaterThan(0);
+    shard.close();
+  });
+
+  it("drops an instance past its memory limit or idle, and opens again on the next query", async () => {
+    const queryModule = await loadQueryModule();
+    const engine = new WasmEngine(module, { query: queryModule });
+    const { manifest, manifestId, segmentId, segment } = buildSnapshot(engine);
+    let now = 0;
+    const context = (shard: number) => ({
+      ref: { corpus: "acme", shard },
+      manifest: `manifests/${manifestId}`,
+      segments: [`segments/${segmentId}.seg`],
+      blocks: {
+        size: () => segment.byteLength,
+        read: (_segment: string, offset: number, length: number) =>
+          segment.subarray(offset, offset + length),
+      },
+      memtable: {
+        get: () => null,
+        scan: () => [],
+        count: () => 0,
+        version: 0,
+        changes: () => ({ rows: [], removed: [], version: 0 }),
+      },
+      loadManifest: async () => manifest,
+    });
+    const view = engine.view(manifest, {
+      principal: "alice",
+      client: "cli",
+      channel: "token",
+      labels: null,
+    });
+    const stats = (shard: { query(op: string, request: Uint8Array): Uint8Array }) =>
+      shard.query(
+        "stats",
+        utf8(
+          JSON.stringify({
+            manifest: manifestId,
+            overlay: null,
+            request: { view: view.classes, terms: ["document"] },
+          }),
+        ),
+      );
+    // Any memory is past a limit of one byte: every query ends by dropping the instance.
+    const tight = new WasmShardEngines(queryModule, { maxMemory: 1, now: () => now });
+    const shard = await tight.open(context(0));
+    const first = stats(shard);
+    expect(tight.instances).toBe(0);
+    expect(stats(shard)).toEqual(first);
+    // An instance unused past the idle time is dropped when another shard works.
+    const idle = new WasmShardEngines(queryModule, { idleMs: 1_000, now: () => now });
+    const a = await idle.open(context(0));
+    const b = await idle.open(context(1));
+    expect(idle.instances).toBe(2);
+    now += 2_000;
+    stats(b);
+    expect(idle.instances).toBe(1);
+    expect(stats(a)).toEqual(first);
+    expect(idle.instances).toBe(2);
+  });
 });
+
+/** A snapshot of the fixtures, built in memory. */
+function buildSnapshot(engine: WasmEngine): {
+  manifest: Uint8Array;
+  manifestId: string;
+  segmentId: string;
+  segment: Uint8Array;
+} {
+  const tree = [
+    ...Object.keys(DOCS).map((path, i): [string, string] => [path, `blob${i}`]),
+    ...Object.keys(GOVERNANCE).map((path): [string, string] => [path, `gov-${path}`]),
+  ];
+  const plan = engine.build.plan(null, { tree, governance: GOVERNANCE });
+  const docs = plan.compile.map((c) =>
+    engine.build.compile(c.path, utf8(DOCS[c.path as keyof typeof DOCS]), c.defaults, null),
+  );
+  const out = engine.build.assemble(
+    {
+      source: "git",
+      commit: "c".repeat(40),
+      asOf: "2026-12-12",
+      full: true,
+      governance: GOVERNANCE,
+      files: plan.files,
+      docs: plan.compile.map((c) => ({ blob: c.blob, key: c.key })),
+      removed: [],
+      recordPrefixes: null,
+    },
+    null,
+    docs,
+    new Uint8Array(),
+    () => new Uint8Array(),
+  );
+  if (out.manifest === null || out.manifestId === null || out.segment === null) {
+    throw new Error("the fixture did not build");
+  }
+  return {
+    manifest: out.manifest,
+    manifestId: out.manifestId,
+    segmentId: out.segmentId ?? "",
+    segment: out.segment,
+  };
+}
+
+const INTERNAL = Object.freeze({ label: "internal", groups: [], owner: null });
+
+/** A memtable in memory that tells what changed by version, and counts full reads. */
+class MemoryMemtable implements MemtableReader {
+  readonly #rows = new Map<string, MemtableRow & { readonly seq: number }>();
+  readonly #removed = new Map<string, number>();
+  version = 0;
+  /** Times the whole memtable was read. */
+  full = 0;
+
+  write(path: string, version: number, body: Uint8Array): void {
+    this.version += 1;
+    this.#rows.set(path, {
+      path,
+      version,
+      deleted: false,
+      body,
+      vector: null,
+      stamp: null,
+      source: null,
+      seq: this.version,
+    });
+    this.#removed.delete(path);
+  }
+
+  remove(path: string): void {
+    this.version += 1;
+    this.#rows.delete(path);
+    this.#removed.set(path, this.version);
+  }
+
+  get(path: string): MemtableRow | null {
+    return this.#rows.get(path) ?? null;
+  }
+
+  scan(): Iterable<MemtableRow> {
+    this.full += 1;
+    return [...this.#rows.values()];
+  }
+
+  count(): number {
+    return this.#rows.size;
+  }
+
+  changes(version: number): MemtableChanges {
+    return {
+      rows: [...this.#rows.values()].filter((row) => row.seq > version),
+      removed: [...this.#removed].filter(([, seq]) => seq > version).map(([path]) => path),
+      version: this.version,
+    };
+  }
+}

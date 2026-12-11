@@ -1,6 +1,7 @@
 import { concatVectors, encodeVectors, type BuildPlan, type Passage } from "@kiwi/engine";
 import {
   NonRetryableError,
+  gitBlobId,
   fromUtf8,
   type JobContext,
   type JobDefinition,
@@ -8,6 +9,7 @@ import {
 } from "@kiwi/ports";
 import { z } from "zod";
 import { BLOB_LAYOUT } from "../snapshots.js";
+import { scheduleRewrites } from "./rewrite.js";
 import { BlockCache } from "./blocks.js";
 import { JOB_KINDS, type BuildContext, type Heartbeat } from "./deps.js";
 import {
@@ -135,7 +137,9 @@ export async function compileMissing(
     for await (const file of forge.archive(options.archive.commit, (path) => wanted.has(path))) {
       options.beat?.check();
       const entry = wanted.get(file.path);
-      if (entry !== undefined) {
+      // A file is the one the tree names only when its Git blob id is; one that is not is
+      // read again by its blob, which is checked the same way.
+      if (entry !== undefined && gitBlobId(file.bytes) === entry.blob) {
         await compileOne(entry, file.bytes);
         wanted.delete(file.path);
       }
@@ -423,6 +427,8 @@ async function runBuild(context: BuildContext, input: JsonValue, job: JobContext
   });
 
   await job.step("follow", async () => {
+    // Record corpora built under the governance this commit replaced are rewritten.
+    await scheduleRewrites(context);
     await context.emit("kiwi.build.published", {
       commit,
       manifest: result.manifest,

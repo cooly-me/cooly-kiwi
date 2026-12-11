@@ -13,6 +13,7 @@ export * from "./platform.js";
 export * from "./rpc.js";
 export * from "./scheduler.js";
 export * from "./serial.js";
+export * from "./sha1.js";
 export * from "./sha256.js";
 export * from "./shard.js";
 export * from "./sql.js";

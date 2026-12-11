@@ -108,6 +108,14 @@ pub struct CorpusJson {
     /// The reranker, likewise.
     #[serde(default)]
     pub reranker_plugin: Option<EmbedderSpec>,
+    /// The namespace its ids are qualified with in a federated answer, when not the
+    /// snapshot's own (a record corpus sharing its governance with another).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// The corpus (by index) whose current snapshot's governance judges this one's
+    /// memtable classes, when not its own.
+    #[serde(default)]
+    pub judged_by: Option<usize>,
 }
 
 /// A resource call's pinned snapshot, as JSON.
@@ -282,6 +290,8 @@ impl QueryRun {
                     .map(|c| view(c, plugin(&corpus.reranker_plugin)))
                     .transpose()?,
                 memtable: corpus.memtable,
+                namespace: corpus.namespace.clone(),
+                judged_by: corpus.judged_by,
             });
         }
         let pinned = match (&self.pinned, &self.pinned_snapshot) {

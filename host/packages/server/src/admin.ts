@@ -393,5 +393,22 @@ export async function adminTool(context: CallContext, args: AdminArgs): Promise<
       });
       return { answer: page as unknown as JsonValue };
     }
+    case "rotate_cursor_key": {
+      // The previous key still opens the cursors it sealed for a day, then they stop.
+      await runtime.coordinator.rotateSecret("cursor", CURSOR_KEY_KEPT_MS);
+      runtime.cursors.forget();
+      await runtime.emit("kiwi.cursor_key.rotated", { by: context.caller.principal.id });
+      return {
+        answer: {
+          rotated: true,
+          previous_opens_until: new Date(
+            runtime.deps.clock.now() + CURSOR_KEY_KEPT_MS,
+          ).toISOString(),
+        },
+      };
+    }
   }
 }
+
+/** How long a rotated cursor key still opens the cursors it sealed. */
+export const CURSOR_KEY_KEPT_MS = 86_400_000;

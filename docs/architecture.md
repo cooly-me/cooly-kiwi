@@ -144,10 +144,17 @@ fetches them and runs the call again; calls are pure, so a run that missed chang
 and a run that went on past a miss is never trusted. Incremental calls read a few small
 ranges and settle in a few rounds; a merge fetches its segments whole first.
 
-`host/packages/engine-wasm` builds the build module (`pnpm --filter @kiwi/engine-wasm
+`host/packages/engine-wasm` builds both modules (`pnpm --filter @kiwi/engine-wasm
 build`: cargo, wasm-bindgen's `no-modules` glue wrapped in a factory, `wasm-opt -Oz`) and
-binds it: Workers import it as a precompiled module, Node compiles it from the package. The
-factory gives every engine its own instance and memory, so no module state holds one.
+binds them: Workers import them as precompiled modules, Node compiles them from the
+package. The factory gives every engine its own instance and memory, so no module state
+holds one. `WasmEngine` binds builds, governance and manifests to the build module and the
+query side (views, `QueryRun`) to the query module; `WasmShardEngines` is the shards'
+`ShardEngineFactory`: one instance of the query module per shard, reused from one manifest
+to the next, the active manifest decoded once (`Snapshot`, checked against its id) and the
+dense cap a deployment may lower. Wasm memory never shrinks, so an instance that holds more
+than 20 MiB after an operation, or that went unused for five minutes, is dropped; the
+shard's next operation opens a fresh one from the manifest it kept.
 
 **A query is a coordinator in rounds.** The coordinator (`QueryRun`) runs in the server
 and does no I/O: it answers a tool call by rounds of shard operations, merging each
@@ -164,6 +171,20 @@ and the server runs the call again on what is served now, so no answer mixes two
 snapshots. The replies are kept per round, each round's count checked, and the answers
 decoded from them cached between steps, so a step decodes nothing twice. Natively
 (`kiwi query`, `kiwi bench` and the tests) the shards answer in the same process.
+
+The server's loop (`ShardQueries`) answers each call of a round by its target: a shard
+through the `ShardHost` (the request bytes with the manifest's key, so the actor refuses
+another manifest before its engine reads anything), the `Embedder` on the query lane
+through the AI gate (`{"texts"}` → `{"vectors"}`), the `Reranker` likewise; a port that is
+degraded is answered with its reason and the answer says `degraded`. A stale run is run
+again from the start on the snapshots served then, after 20, 100 and 400 ms; a call still
+stale after that is refused as `busy`, which the caller may retry. An `invalid` step is
+the caller's tool error. The server keeps the decoded snapshots of the manifests it served
+last (each decoded once, counted while calls use it, closed only once evicted and unused),
+and each caller's view and each plugin's classes per manifest and governance. A run that
+asks an empty round 1,024 times in a row, or takes more than 4,096 rounds, fails instead
+of spinning. Builds activate and queries read the same shard layout, from one setting
+(`KIWI_SHARDS`).
 
 `BlockSource` is a synchronous `read(segment, offset, len) -> bytes`, backed by SQLite in
 both hosts (a Durable Object's storage on Cloudflare, a file on Node). Shards hydrate
@@ -330,7 +351,25 @@ directory). A body is one call: `write` (upserts and deletes), `begin`, `put`, `
   shard 0 (SQLite) and are searchable as soon as they are embedded, which the ingest call
   does at once; a background flush (batched by minute and keyed by the corpus's pointer
   generation, at most 2,000 rows each, chained while records keep arriving) turns them into
-  a segment, publishes it and drops the rows it holds. A record whose ids another record
+  a segment, publishes it and drops the rows it holds. A record corpus is read from its
+  first flush on: until it has published a snapshot, no shard serves a manifest for it. It
+  is governed by its repository's current policy, whatever governance its last flush
+  pinned: the caller's view of it, its memtable's classes and its embedder's and
+  reranker's classes are all judged by the primary's served governance. Its records took
+  their access from `KIWIOWNERS` (and their atoms from `kiwi.toml`) when they were
+  compiled; together these are the governance's compile stamp. Every record carries the
+  stamp it was compiled under and its source (the Markdown as written, gzipped: in its
+  memtable row, then in the blob store once flushed). The server reads no record corpus
+  whose snapshot was built under another stamp than the primary's, and a shard shows no
+  memtable record compiled under another stamp than its active manifest's (it counts them
+  in `memtableStale`): both fail closed. When the primary publishes a new stamp, its build
+  starts a `rewrite` job for each record corpus (keyed by the stamp; the reconcile tick
+  starts any missing one): it compiles the memtable's stale records again from their
+  sources, builds the corpus's snapshot again from every record's kept source, publishes
+  and activates it, and emits `kiwi.reconcile.done`; a record with no source left is
+  dropped and said so (`kiwi.ingest.rejected`). A flush compiles a stale record again
+  before it writes it. A shard's memtable holds at most 8 MiB of records; past it, writes are
+  refused as `busy` (`503` with `retry-after`) while a flush drains it. A record whose ids another record
   holds is refused at ingest (against the served records and the call's earlier records),
   and a flush refuses and drops one that arrived concurrently, so it never blocks the rest.
 - Over RPC the caller is checked against the deny-list, and a session's calls must come
@@ -344,8 +383,12 @@ directory). A body is one call: `write` (upserts and deletes), `begin`, `put`, `
   governance hash.
 - **Reading the memtable.** The shard holding it gives its rows (`MemtableReader.scan()`:
   path with `.md`, version, tombstone, the compiled record, its vector records) to its
-  engine (`setMemtable`) whenever they change; the engine indexes them into a segment held
-  in memory and reads it like the snapshot's, under the same view. A run's first round
+  engine when the engine opens (`setMemtable`), then only what changed since the version
+  the engine read (`MemtableReader.changes(version)`: rows written, paths flushed or no
+  longer shown; `applyMemtable`): the engine indexes those records alone and keeps the
+  others it indexed, then builds the segment it holds in memory from them all and reads
+  it like the snapshot's, under the same view. The version is durable, in the shard's
+  SQLite. A run's first round
   asks that shard for the memtable's state (`overlay`: its version, the snapshot documents
   its records replace or delete, its documents and statistics, and the classes the snapshot
   does not list with their chains); every later request carries the version, and the run
@@ -400,8 +443,12 @@ directory). A body is one call: `write` (upserts and deletes), `begin`, `put`, `
    top; otherwise the top `rerank_top_k` abstracts the reranker's policy lets it read.
 8. **Answers** at L1 within the budget, breadcrumbs of readable ancestors only. A
    cursor (`more.next.after`, a literal page's `next.after`) leaves the engine as a
-   plain payload with its JSON pointer; the server seals it (encrypts and MACs it) and
-   opens it again. Literal search uses trigrams to skip atoms, then matches exact lines;
+   plain payload with its JSON pointer; the server seals it (AES-256-GCM under a key
+   derived with HKDF from a platform secret, `kc1.` and base64url) with the principal, the
+   client and every corpus of the call with the manifest it read as additional data, and
+   opens it again. A cursor that does not open (another principal, client, corpus set or
+   snapshot, a changed byte, a plain payload) stands for no section, so the engine refuses
+   it exactly as it refuses a cursor naming nothing. Literal search uses trigrams to skip atoms, then matches exact lines;
    a page reads at most 8,192 visible atoms (in global order, so whatever the layout) and
    ends with a cursor when it stops there, which bounds a needle of fewer than three
    letters. A map is read level by level, each shard answering in chunks of 512 nodes in
@@ -409,15 +456,26 @@ directory). A body is one call: `write` (upserts and deletes), `begin`, `put`, `
    not, and a federated map asks every corpus's level in the same rounds. A trace asks for
    the edges of only the nodes that will expand. `kiwi://atom/{id}@{rev}` reads the atom in
    the pinned snapshot the server names and checks its paragraph hashes against the
-   current one through the paragraph index. Federation answers several
-   corpora in one call, ids qualified `namespace:id`, each corpus audited with the
-   call's id.
-9. **Isolation inside a shared process**: a shard holds at most 24 MB in memory: a
-   block cache of 12 MiB in front of the `BlockSource` (64 KiB blocks; reads of 256 KiB
+   current one through the paragraph index. The coordinator resolves `rev` (in full, or by
+   at least seven hex digits naming one commit) through its commit index to the newest
+   manifest published for it along the served lineage: since the last reroot, so a commit
+   of a branch a force-push left is never cited. An id qualified with a corpus's namespace
+   is looked for in that corpus only. The server reads
+   it with a shard engine of its own over blocks it fetches from the blob store, judged by
+   the current policy (the pinned manifest's view under the current manifest's
+   governance). Federation answers several corpora in one call, ids qualified
+   `namespace:id`: the server's corpus with every record corpus its governance declares
+   that has published a snapshot, each record corpus named by its corpus (it shares its
+   repository's governance and so its `[corpus] namespace`). The call's audit record
+   carries each corpus's sections, withheld matches and `degraded`, and each record
+   corpus keeps the call in its own audit chain too.
+9. **Isolation inside a shared process**: a shard holds at most 20 MiB in memory: a
+   block cache of 8 MiB in front of the `BlockSource` (64 KiB blocks; reads of 256 KiB
    or more, the dense scan's codes and rescored values bypass it), 4 MiB of decoded
    rows, and one operation's working set; it reads by range and never loads a section
    whole. It has its own wasm instance, and no module-scope mutable state exists anywhere
-   in the server (a lint rule and a test).
+   in the server (a lint rule and a test). A bench (`pnpm --filter @kiwi/engine-wasm
+   bench:memory`) holds a shard of 100,000 atoms within it at every tool's largest budget.
 
 ## Ports and adapters
 
@@ -457,8 +515,10 @@ How the ports are built:
   an old object, and the reverse). On Node the call is in-process but structured-cloned,
   as Durable Object RPC copies it.
 - **The engine is opaque to the host**: the shard opens a `ShardEngine` per activated
-  manifest with a synchronous `BlockSource` and the live memtable, and passes query bytes
-  through (`query(op, request) → bytes`). Queries name their manifest; a shard serving
+  manifest (once for concurrent queries, possibly asynchronously: it reads the manifest's
+  bytes from the blob store) with a synchronous `BlockSource` and the live memtable, whose
+  `version` moves with every applied write so the engine indexes the rows again only then,
+  and passes query bytes through (`query(op, request) → bytes`). Queries name their manifest; a shard serving
   another one answers `stale_manifest`, so a two-phase query never mixes snapshots.
 - **Shards are fenced by the pointer generation.** `activate(manifest, generation,
   segments)` refuses a generation older than the active one (`superseded`), so a late
@@ -677,7 +737,7 @@ Three streams, three open standards, never mixed:
 | Stream | Standard | Out |
 | --- | --- | --- |
 | Logs and traces | OpenTelemetry semantic conventions, `kiwi.*` attributes; spans for view, scatter, fusion, rerank, build steps, ingest | Cloudflare: Workers logs and traces exported over OTLP to any destination. Node: the OpenTelemetry SDK. |
-| Metrics | OTLP metrics (counters, histograms, aggregated per minute): calls and latency by tool, empty results, `degraded`, budgets, build durations, segment counts, AI quota, estimated cost | pushed to any OTLP `/v1/metrics`; Analytics Engine backs `kiwi_admin stats` on Cloudflare |
+| Metrics | OTLP metrics (counters, histograms, aggregated per minute): calls and latency by tool, empty results, `degraded`, budgets, build durations, segment counts, AI quota, estimated cost | pushed to any OTLP `/v1/metrics`; on Cloudflare also written to Analytics Engine when the Worker binds `KIWI_METRICS`, for its SQL API and dashboards |
 | Audit and product events | **CloudEvents 1.0**, signed per **Standard Webhooks** (`webhook-id`, `webhook-timestamp`, `webhook-signature`) | webhooks in batches, at least once, retried with backoff, idempotent by record hash, dead letters in the blob store, replay from a `seq`; R2/filesystem NDJSON archive on by default; OTLP logs for SIEMs. Audit is never sampled. |
 
 - **Audit records**: principal, client, credential, tool, returned sections, snapshot,

@@ -22,6 +22,8 @@ import {
   cronOf,
   cronsFor,
   fromHex,
+  gitBlobId,
+  sha1,
   toArrayBuffer,
   isDue,
   merkleRoot,
@@ -69,6 +71,22 @@ describe("sha256", () => {
 
   it("knows the empty string", () => {
     expect(sha256Hex("")).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  });
+});
+
+describe("sha1", () => {
+  it("matches Web Crypto for every length around block boundaries", async () => {
+    for (const length of [0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 128, 1000, 100_003]) {
+      const bytes = Uint8Array.from({ length }, (_, i) => (i * 11 + length) % 256);
+      const web = new Uint8Array(await crypto.subtle.digest("SHA-1", toArrayBuffer(bytes)));
+      expect(toHex(sha1(bytes))).toBe(toHex(web));
+    }
+  });
+
+  it("names files as Git does", () => {
+    // `printf 'hello\n' | git hash-object --stdin` and `git hash-object /dev/null`.
+    expect(gitBlobId(utf8("hello\n"))).toBe("ce013625030ba8dba906f756967f9e9ca394464a");
+    expect(gitBlobId(new Uint8Array())).toBe("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
   });
 });
 

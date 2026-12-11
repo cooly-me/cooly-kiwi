@@ -19,6 +19,7 @@ import { OWNER_REVIEW_LABEL, OWNER_REVIEW_NOTICE } from "../builds/proposals.js"
 import { ToolRefusal } from "../mcp/calls.js";
 import type { ProposeArgs } from "../mcp/schemas.js";
 import type { CallScope, ToolAnswer } from "../orchestration.js";
+import { CursorSeal } from "../query/cursors.js";
 import { BLOB_LAYOUT, Snapshots } from "../snapshots.js";
 import { AUDIT_SHARD } from "../telemetry/audit.js";
 import type { FakeGitHub } from "./github.js";
@@ -110,7 +111,11 @@ export const BUILD_DOCS = Object.freeze({
   "secret/s.md": "---\nid: S-1\nsummary: Secret.\n---\n# S\n\nOnly finance reads this.\n",
 });
 
-async function events(harness: BuildHarness, type: string): Promise<Record<string, unknown>[]> {
+/** The product events of `type` in the corpus's audit chain. */
+export async function events(
+  harness: BuildHarness,
+  type: string,
+): Promise<Record<string, unknown>[]> {
   const batches = await harness.shards
     .shard({ corpus: harness.corpus, shard: AUDIT_SHARD })
     .auditBatches(0, 100);
@@ -122,7 +127,8 @@ async function events(harness: BuildHarness, type: string): Promise<Record<strin
     .map((record) => record.data as Record<string, unknown>);
 }
 
-async function push(harness: BuildHarness, sha: string): Promise<JobStatus> {
+/** Pushes `sha` to `main` and waits for its build. */
+export async function push(harness: BuildHarness, sha: string): Promise<JobStatus> {
   const starts = harness.orchestration.signals.route(
     harness.github.pushSignal("main", sha, crypto.randomUUID()),
   );
@@ -133,7 +139,8 @@ async function push(harness: BuildHarness, sha: string): Promise<JobStatus> {
   return harness.settle(`${harness.corpus}/${sha}`);
 }
 
-async function head(harness: BuildHarness) {
+/** The corpus's served pointer. */
+export async function head(harness: BuildHarness) {
   const pointer = await harness.coordinator.corpus(harness.corpus).head();
   expect(pointer).not.toBeNull();
   if (pointer === null) {
@@ -149,12 +156,12 @@ async function manifestInfo(harness: BuildHarness, id: string) {
 }
 
 /** The record corpus of a harness's deployment: its own, so storage shared between tests never mixes. */
-function tickets(harness: BuildHarness): string {
+export function tickets(harness: BuildHarness): string {
   return `${harness.corpus}-tickets`;
 }
 
 /** The fixtures' governance, declaring the harness's record corpus. */
-function governanceOf(harness: BuildHarness): Record<string, string> {
+export function governanceOf(harness: BuildHarness): Record<string, string> {
   return {
     ...BUILD_GOVERNANCE,
     ".kiwi/kiwi.toml": `[records.${tickets(harness)}]\nprefixes = ["tickets/"]\nmax_rows = 3\n`,
@@ -175,15 +182,32 @@ async function scope(harness: BuildHarness, principal: string, call: string): Pr
   if (snapshot === null) {
     throw new Error("nothing is served");
   }
+  const { deps } = harness.orchestration.context;
   return {
     call,
     snapshot,
-    view: harness.engine.view(snapshot.governance, {
-      principal,
-      client: "cli",
-      channel: "token",
-      labels: null,
-    }),
+    identity: { principal, client: "cli", channel: "token", labels: null },
+    corpora: async () => [
+      {
+        name: harness.corpus,
+        snapshot,
+        namespace: null,
+        memtable: null,
+        retrieval: snapshot.settings.retrieval,
+        judgedBy: null,
+      },
+    ],
+    ports: {
+      shards: harness.shards,
+      shardCount: deps.config.shards,
+      blobs: harness.blobs,
+      coordinator: harness.coordinator,
+    },
+    cursors: new CursorSeal(
+      { get: async () => null, require: async (name) => Promise.reject(new Error(name)) },
+      deps.config,
+      harness.coordinator.corpus(harness.corpus),
+    ),
     telemetry: new NoopTelemetry(),
   };
 }
@@ -205,12 +229,13 @@ async function propose(
   );
 }
 
-function ingest(harness: BuildHarness, body: unknown): Promise<IngestAnswer> {
+/** A write to the harness's record corpus, by `ingest-bot`. */
+export function ingest(harness: BuildHarness, body: unknown): Promise<IngestAnswer> {
   return harness.orchestration.ingest.ingest(tickets(harness), "ingest-bot", body);
 }
 
 /** Waits for the flush a call started, and for any that follows, until the memtable is empty. */
-async function flushed(harness: BuildHarness, answer: IngestAnswer): Promise<void> {
+export async function flushed(harness: BuildHarness, answer: IngestAnswer): Promise<void> {
   const id = answer.ok ? answer.flush : undefined;
   expect(id).toBeDefined();
   expect((await harness.settle(id ?? "")).state).toBe("succeeded");
@@ -242,8 +267,15 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
       expect(status.segments).toEqual(info.segments.map((s) => BLOB_LAYOUT.segment(s.id)));
       const published = await events(harness, "kiwi.build.published");
       expect(published).toMatchObject([{ commit: sha, manifest: pointer.manifest, compiled: 3 }]);
-      // A build of many documents reads the commit's archive, not each blob.
-      expect(harness.github.requests.filter((r) => r.includes("/tarball/"))).toHaveLength(1);
+      // A build of many documents reads the commit's archive, not each blob, unless another
+      // test of the same storage compiled them already (the compile cache is shared): the
+      // archive test below holds the archive path with documents of its own.
+      expect(
+        harness.github.requests.filter((r) => r.includes("/tarball/")).length,
+      ).toBeLessThanOrEqual(1);
+      expect(
+        harness.github.requests.filter((r) => /\/git\/blobs\/[0-9a-f]{40}$/.test(r)).length,
+      ).toBeLessThanOrEqual(Object.keys(BUILD_GOVERNANCE).length);
       expect(pointer.governance).toMatch(/^[0-9a-f]{64}$/);
       // Building the served commit again does nothing, and leaves the lease free.
       const again = `${harness.corpus}/${sha}/again`;
@@ -254,6 +286,32 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
       if (lease !== null) {
         await harness.coordinator.corpus(harness.corpus).releaseLease(lease);
       }
+    });
+
+    it("reads from the archive only files whose Git blob id is the tree's", async () => {
+      const harness = await make();
+      harness.github.damagedInArchive.add("guide/b.md");
+      // Documents of their own, so no other test's compile cache holds them.
+      const docs = Object.fromEntries(
+        Object.entries(BUILD_DOCS).map(([path, text]) => [
+          path,
+          `${text}\nOf ${harness.corpus}.\n`,
+        ]),
+      );
+      const sha = harness.github.commit("main", { ...governanceOf(harness), ...docs });
+      expect((await push(harness, sha)).state).toBe("succeeded");
+      const pointer = await head(harness);
+      expect(pointer.commit).toBe(sha);
+      // The governance files are read by blob before the archive; after it, the damaged file
+      // alone is read again, by its blob: the others came in the archive.
+      const requests = harness.github.requests;
+      const archive = requests.findIndex((r) => r.includes("/tarball/"));
+      expect(archive).toBeGreaterThan(0);
+      const blobs = requests.slice(archive).filter((r) => r.includes("/git/blobs/"));
+      expect(blobs).toHaveLength(1);
+      const info = await manifestInfo(harness, pointer.manifest);
+      const b = info.docs.find(([path]) => path === "guide/b");
+      expect(blobs[0]).toContain(b?.[1] ?? "none");
     });
 
     it("compiles only what changed, and nothing the compile cache holds", async () => {
@@ -367,10 +425,20 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
       const served = await head(harness);
       expect(served.commit).toBe(next);
       expect((await manifestInfo(harness, served.manifest)).vectorsMissing).toBe(0);
-      const status = await harness.shards.shard({ corpus: harness.corpus, shard: 0 }).status();
+      // A job the tick started may publish the served commit again: the shard follows the
+      // pointer, whichever generation it is at once activated.
+      const shard = harness.shards.shard({ corpus: harness.corpus, shard: 0 });
+      let status = await shard.status();
+      let pointer = await head(harness);
+      for (let round = 0; round < 200 && status.generation !== pointer.generation; round += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        status = await shard.status();
+        pointer = await head(harness);
+      }
+      expect(pointer.commit).toBe(next);
       expect(status).toMatchObject({
-        manifest: BLOB_LAYOUT.manifest(served.manifest),
-        generation: served.generation,
+        manifest: BLOB_LAYOUT.manifest(pointer.manifest),
+        generation: pointer.generation,
       });
     });
 

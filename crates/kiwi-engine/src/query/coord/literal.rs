@@ -222,6 +222,14 @@ pub(crate) fn literal(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer
                         line: hit.line,
                         text: hit.text,
                     });
+                    // Only a page's first match may pass the budget alone: the page ends
+                    // with it. Its shard stopped right after it, inside the atom, so
+                    // waiting for the shard's next event would never end.
+                    if used > limit {
+                        end = End::Full;
+                        ctx.audit_sections(c, given);
+                        break 'corpora;
+                    }
                 } else {
                     let Some((ord, id)) = streams[shard].scanned.pop_front() else {
                         break;

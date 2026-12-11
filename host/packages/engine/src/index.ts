@@ -22,12 +22,13 @@ export interface KiwiEngine {
    */
   governance(files: Readonly<Record<string, string>>): Governance;
   /**
-   * The view of one identity under a governance: the classes it may read, as opaque bytes
-   * the query calls take, with the labels they amount to. The view is the intersection of
-   * the principal's rights (the Cedar policy), the client's grant (`principals.yaml`) and the
-   * credential's label scopes.
+   * The view of one identity in a snapshot: the classes of `manifest` it may read, the
+   * intersection of the principal's rights (the Cedar policy and its groups), the client's
+   * grant (`principals.yaml`) and the credential's label scopes. They are judged by the
+   * policy of `judge` when it is given (a pinned snapshot read under the current
+   * governance), else by the manifest's own.
    */
-  view(governance: Governance, identity: EngineIdentity): View;
+  view(manifest: Uint8Array, identity: EngineIdentity, judge?: Uint8Array | null): View;
   readonly query: EngineQuery;
   readonly build: EngineBuild;
 }
@@ -128,37 +129,177 @@ export interface EngineIdentity {
 }
 
 export interface View {
-  /** Opaque: the allowed classes, as the query calls and shards take them. */
-  readonly bytes: Uint8Array;
-  readonly governance: string;
+  /** The classes the identity may read (hex), as the query calls take them. */
+  readonly classes: readonly string[];
   readonly principal: string;
   readonly client: string;
-  /** The labels the view may read, sorted. */
-  readonly labels: readonly string[];
 }
 
 // ---------------------------------------------------------------------------------------
-// Queries: the server-side half of a two-phase scatter. A shard runs the other half
-// (`stats`, `search`, `read`, `map`, `trace`, `literal`) through the ports' ShardEngine.
+// Queries: the coordinator, run step by step. A query is a {@link QueryRun}: the server
+// gives it the call and the snapshots, then steps it; each step answers with a round of
+// calls (shard operations through the `ShardHost`, the `Embedder` and `Reranker` ports),
+// which the server answers in order before stepping again, or with the answer. A shard
+// answers its half through the ports' `ShardEngine`.
 // ---------------------------------------------------------------------------------------
 
-export type QueryOp = "map" | "search" | "literal" | "read" | "trace" | "resource";
+/** The read tools a run answers, and the atom resource. */
+export type QueryTool = "kiwi_map" | "kiwi_search" | "kiwi_read" | "kiwi_trace" | "resource";
+
+/** A decoded manifest, shared by the runs and shard engines of one snapshot. */
+export interface QuerySnapshot {
+  /** The manifest's content id (hex). */
+  readonly id: string;
+  readonly commit: string;
+  /** The embedder its vectors were made with; `null` when it holds none. */
+  readonly embedder: EmbedderSpec | null;
+  /** Its segment ids (hex), in manifest order: what shards hold. */
+  readonly segments: readonly string[];
+  /** Releases it; a run or shard engine still using it keeps its own reference. */
+  close(): void;
+}
+
+/** One corpus of a query. */
+export interface QueryCorpus {
+  /** The segments (hex ids) each shard holds, by shard: every segment once. */
+  readonly layout: readonly (readonly string[])[];
+  /** The caller's classes ({@link View.classes}). */
+  readonly view: readonly string[];
+  /** Answer settings: `[retrieval]` of `kiwi.toml`, as written (the engine checks it). */
+  readonly config?: JsonValue | null;
+  /** The classes the query embedder may read, when the corpus's queries can be embedded. */
+  readonly embedder?: readonly string[] | null;
+  /** The classes the reranker may read, when one is configured. */
+  readonly reranker?: readonly string[] | null;
+  /** For a record corpus: the shard (by layout index) holding its memtable. */
+  readonly memtable?: number | null;
+  /** The caller, so the run judges memtable classes the snapshot does not list. */
+  readonly identity?: EngineIdentity | null;
+  /** The query embedder, to judge those classes for it likewise. */
+  readonly embedderPlugin?: EmbedderSpec | null;
+  /** The reranker, likewise. */
+  readonly rerankerPlugin?: EmbedderSpec | null;
+  /** The namespace its ids are qualified with in a federated answer, when not its own. */
+  readonly namespace?: string | null;
+  /**
+   * The corpus (by index) whose snapshot's governance judges this one's memtable classes,
+   * when not its own: a record corpus, by its repository's current policy.
+   */
+  readonly judgedBy?: number | null;
+}
+
+/** A query: the corpora (in the server's order), the tool and its request. */
+export interface QueryInput {
+  readonly corpora: readonly QueryCorpus[];
+  readonly tool: QueryTool;
+  /** The tool's request, as the engine takes it (`{"uri"}` for the resource). */
+  readonly request: JsonValue;
+  /** For the resource: the snapshot its `rev` names, when it is not the current one. */
+  readonly pinned?: {
+    readonly corpus: number;
+    readonly layout: readonly (readonly string[])[];
+    /** The caller's view of it under the current governance. */
+    readonly view: readonly string[];
+  } | null;
+}
+
+/** Where a call of a round goes. */
+export type QueryTarget =
+  /** A shard of a corpus's current snapshot, by its index in the corpus's layout. */
+  | { readonly to: "shard"; readonly corpus: number; readonly shard: number }
+  /** A shard of the resource's pinned snapshot. */
+  | { readonly to: "pinned"; readonly shard: number }
+  /** The `Embedder`, for a corpus's queries: `{"texts"}` → `{"vectors"}`. */
+  | { readonly to: "embed"; readonly corpus: number }
+  /** The `Reranker`: `{"query", "passages"}` → `{"scores"}`. */
+  | { readonly to: "rerank" };
+
+export interface QueryCall {
+  readonly target: QueryTarget;
+  /** The shard operation, or `embed` / `rerank`. */
+  readonly op: string;
+  /** The request's JSON; a shard takes it as bytes. */
+  readonly request: string;
+}
+
+/**
+ * A call's reply: its bytes, or why it failed. A shard serving another manifest or memtable
+ * state answers with a message starting with `stale_manifest`; a port that failed makes
+ * the answer `degraded`; any other shard failure fails the run.
+ */
+export type QueryReply = Uint8Array | { readonly error: string };
+
+/** A cursor in an answer: its plain payload at a JSON pointer, which the server seals. */
+export interface QueryCursor {
+  readonly pointer: string;
+  readonly payload: string;
+}
+
+/** What one corpus's audit says of an answer. */
+export interface QueryAudit {
+  readonly namespace: string;
+  /** The sections returned, by their corpus-local ids, in answer order. */
+  readonly sections: readonly string[];
+  /** Matches withheld by the policy. */
+  readonly blocked: number;
+  /** A retrieval tier failed for this corpus. */
+  readonly degraded: boolean;
+}
+
+export type QueryStep =
+  | { readonly kind: "calls"; readonly calls: readonly QueryCall[] }
+  | {
+      readonly kind: "done";
+      /** The tool's JSON, byte-stable. */
+      readonly answer: string;
+      readonly cursor: QueryCursor | null;
+      /** One entry per corpus of the query. */
+      readonly audit: readonly QueryAudit[];
+    }
+  /** The request is invalid; the message is the caller's. */
+  | { readonly kind: "invalid"; readonly message: string }
+  /** A shard moved on: run the query again on what is served now. */
+  | { readonly kind: "stale"; readonly message: string };
+
+/** A query in progress. Every method fails with an {@link EngineError} on a broken contract. */
+export interface QueryRun {
+  /** Gives corpus `index` its current snapshot. */
+  setSnapshot(index: number, snapshot: QuerySnapshot): void;
+  /** Gives the resource its pinned snapshot. */
+  setPinned(snapshot: QuerySnapshot): void;
+  /** The next step. */
+  step(): QueryStep;
+  /** The replies of the last step's calls, in order. */
+  reply(replies: readonly QueryReply[]): void;
+  /** Releases the run. */
+  close(): void;
+}
+
+/**
+ * A shard engine a server opens itself, over blocks it reads (a resource's pinned snapshot,
+ * whose segments no shard holds any more).
+ */
+export interface LocalShard {
+  query(op: string, request: Uint8Array): Uint8Array;
+  close(): void;
+}
 
 export interface EngineQuery {
-  /** Phase 1: the `stats` request a shard answers with its live statistics for the view. */
-  statsRequest(view: View, op: QueryOp, args: JsonValue): Uint8Array;
-  /** The global statistics from every shard's phase-1 answer, summed in a fixed order. */
-  mergeStats(parts: readonly Uint8Array[]): Uint8Array;
-  /** Phase 2: the request a shard answers with candidates (`stats` from phase 1, or none). */
-  shardRequest(view: View, op: QueryOp, args: JsonValue, stats: Uint8Array | null): Uint8Array;
-  /** Fuses the shards' candidates and cuts them to the budget. */
-  fuse(view: View, op: QueryOp, args: JsonValue, parts: readonly Uint8Array[]): FusedAnswer;
-}
-
-export interface FusedAnswer {
-  /** The tool's answer, as the MCP client receives it. */
-  readonly answer: JsonValue;
-  readonly facts: AnswerFacts;
+  /** Decodes a manifest; fails with an {@link EngineError} when it is not one. */
+  snapshot(manifest: Uint8Array): QuerySnapshot;
+  /**
+   * The classes of a manifest a plugin (the embedder, the reranker) may read, judged by the
+   * policy of `judge` when it is given, else the manifest's own.
+   */
+  pluginClasses(
+    manifest: Uint8Array,
+    plugin: EmbedderSpec,
+    judge?: Uint8Array | null,
+  ): readonly string[];
+  /** Starts a run; fails with an {@link EngineError} when the request does not parse. */
+  run(input: QueryInput): QueryRun;
+  /** Opens a shard engine over `segments` (hex ids) of `snapshot`, read through `blocks`. */
+  openShard(snapshot: QuerySnapshot, segments: readonly string[], blocks: BlockReader): LocalShard;
 }
 
 /** What the audit records of an answer. */
@@ -177,6 +318,13 @@ export interface AnswerFacts {
   readonly budget: number | null;
   /** Tokens of the answer, with the budget's tokenizer. */
   readonly tokens: number;
+  /** Per corpus of the call, by the corpus's name. */
+  readonly corpora?: readonly CorpusAudit[];
+}
+
+/** What one corpus's audit says of an answer, with the corpus it is of. */
+export interface CorpusAudit extends QueryAudit {
+  readonly corpus: string;
 }
 
 // ---------------------------------------------------------------------------------------

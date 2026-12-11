@@ -16,6 +16,8 @@ export const LIMITS = Object.freeze({
   maxReadIds: 20,
   maxTraceDepth: 6,
   maxProposeChanges: 20,
+  /** A sealed cursor's length. */
+  maxCursor: 2_048,
 });
 
 const budget = z
@@ -70,9 +72,9 @@ export const searchSchema = z
       .optional()
       .describe("Instead of `queries`: an exact string; the answer lists every line with it."),
     ignore_case: z.boolean().optional().describe("With `literal`: match regardless of case."),
-    after: nonEmpty(1_024)
+    after: nonEmpty(LIMITS.maxCursor)
       .optional()
-      .describe("With `literal`: the last match of the previous page; copy `next`."),
+      .describe("With `literal`: where the previous page stopped; copy `next.after`."),
   })
   .strict()
   .refine((args) => (args.queries === undefined) !== (args.literal === undefined), {
@@ -94,9 +96,11 @@ export const readSchema = z
       .max(LIMITS.maxReadIds)
       .describe("Atom ids (`path#anchor`), document paths or document ids (`ADR-005`)."),
     level: z.enum(["L0", "L1", "L2"]).optional().describe("Zoom level (default L2, the text)."),
-    context: z.enum(["none", "parent", "siblings", "children", "all"]).optional(),
+    context: z.enum(["none", "parent", "siblings", "children"]).optional(),
     budget,
-    after: nonEmpty(512).optional().describe("Continue the first id's text after this section."),
+    after: nonEmpty(LIMITS.maxCursor)
+      .optional()
+      .describe("Continue the first id's text: copy `more.next.after`."),
   })
   .strict();
 
@@ -190,6 +194,7 @@ export const adminSchema = z
       "telemetry",
       "register_client",
       "connect_audit",
+      "rotate_cursor_key",
     ]),
     agent: nonEmpty(128).optional().describe("issue_token: the agent principal it is for."),
     owner: nonEmpty(128).optional().describe("list_tokens: only this owner's tokens."),

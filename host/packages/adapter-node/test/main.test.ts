@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadBuildModule } from "@kiwi/engine-wasm/node";
+import { loadBuildModule, loadQueryModule } from "@kiwi/engine-wasm/node";
 import { CryptoRandom, mintToken } from "@kiwi/ports";
 import { uniqueName } from "@kiwi/ports/testing";
 import {
@@ -23,7 +23,7 @@ afterAll(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
-describe("the Node composition over the wasm build module", () => {
+describe("the Node composition over the wasm modules", () => {
   it("binds the build orchestration to the deployment's ports", async () => {
     const corpus = uniqueName("corpus");
     const components = await nodeComponents();
@@ -66,6 +66,7 @@ describe("record ingest over HTTP", () => {
     const github = new FakeGitHub();
     const components = wasmNodeComponents({
       module: await loadBuildModule(),
+      queryModule: await loadQueryModule(),
       forge: async () => github.credentials(),
       fetch: github.fetch,
       githubApi: FAKE_GITHUB_API,

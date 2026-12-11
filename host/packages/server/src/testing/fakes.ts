@@ -11,79 +11,24 @@ import {
   type DeploymentKey,
   type ForgeSignal,
 } from "@kiwi/connect-client";
-import type { QueryOp } from "@kiwi/engine";
+import { FakeEngine, FakeShardEngineFactory } from "@kiwi/engine/testing";
 import {
-  FakeEngine,
-  FakeShardEngineFactory,
-  decodeFakeManifest,
-  fakeCandidates,
-  fuseCandidates,
-} from "@kiwi/engine/testing";
-import {
-  fromUtf8,
   sha256Hex,
   utf8,
   type BlobStore,
   type CorpusCoordinator,
-  type JsonValue,
+  type ShardHost,
 } from "@kiwi/ports";
-import type {
-  CallScope,
-  JobStart,
-  QueryOrchestrator,
-  ResourceArgs,
-  SignalRouter,
-  ToolAnswer,
-} from "../orchestration.js";
+import type { JobStart, SignalRouter } from "../orchestration.js";
+import { ShardQueries } from "../query/orchestrator.js";
 import type { KiwiComponents } from "../runtime.js";
 import { BLOB_LAYOUT } from "../snapshots.js";
 
 /**
- * Fakes for tests of the server and of the adapters that compose it: the query
- * orchestration over the fake engine, a fake Kiwi Connect, and a snapshot publisher.
- * Production composes the real components; nothing here is used by a deployment.
+ * Fakes for tests of the server and of the adapters that compose it: the components over
+ * the fake engine (with the real query orchestration), a fake Kiwi Connect, and a snapshot
+ * publisher. Production composes the real components; nothing here is used by a deployment.
  */
-
-/** Query orchestration over the fake engine: one shard, the manifest's atoms, no rerank. */
-export class FakeQueryOrchestrator implements QueryOrchestrator {
-  readonly #engine = new FakeEngine();
-
-  async #answer(scope: CallScope, op: QueryOp, args: JsonValue): Promise<ToolAnswer> {
-    const atoms = decodeFakeManifest(await scope.snapshot.manifest()).atoms;
-    const request = JSON.parse(
-      fromUtf8(this.#engine.query.shardRequest(scope.view, op, args, null)),
-    );
-    return fuseCandidates(scope.view.labels, op, args, fakeCandidates(request, atoms));
-  }
-
-  map(scope: CallScope, args: object): Promise<ToolAnswer> {
-    return this.#answer(scope, "map", args as JsonValue);
-  }
-
-  search(scope: CallScope, args: { literal?: string | undefined }): Promise<ToolAnswer> {
-    return this.#answer(
-      scope,
-      args.literal === undefined ? "search" : "literal",
-      args as JsonValue,
-    );
-  }
-
-  read(scope: CallScope, args: object): Promise<ToolAnswer> {
-    return this.#answer(scope, "read", args as JsonValue);
-  }
-
-  trace(scope: CallScope, args: object): Promise<ToolAnswer> {
-    return this.#answer(scope, "trace", args as JsonValue);
-  }
-
-  async resource(scope: CallScope, args: ResourceArgs): Promise<ToolAnswer | null> {
-    if (args.rev.length < 7 || !scope.snapshot.pointer.commit.startsWith(args.rev)) {
-      return null;
-    }
-    const answer = await this.#answer(scope, "resource", { id: args.id });
-    return answer.facts.results === 0 ? null : answer;
-  }
-}
 
 /** Routes push signals to a `build` job of `<corpus>/<sha>`. */
 export class FakeSignalRouter implements SignalRouter {
@@ -96,13 +41,14 @@ export class FakeSignalRouter implements SignalRouter {
   }
 }
 
-/** The fake components: the fake engine and query orchestration, a no-op build job. */
+/** The fake components: the fake engine and its shards, the query orchestration, a no-op build job. */
 export function fakeComponents(corpus: string): KiwiComponents & {
   readonly shardEngines: FakeShardEngineFactory;
 } {
+  const engine = new FakeEngine();
   return {
-    engine: new FakeEngine(),
-    query: new FakeQueryOrchestrator(),
+    engine,
+    query: new ShardQueries({ engine }),
     proposals: null,
     ingest: null,
     signals: new FakeSignalRouter(corpus),
@@ -126,11 +72,13 @@ export function fakeCommit(name: string): string {
 
 /**
  * Builds a snapshot of `files` with the fake engine and publishes it, as a build would: the
- * segment and the manifest in the blob store, then the pointer moved under the lease.
+ * segment and the manifest in the blob store, the pointer moved under the lease, then the
+ * corpus's one shard serving it.
  */
 export async function publishFakeSnapshot(options: {
   readonly coordinator: CorpusCoordinator;
   readonly blobs: BlobStore;
+  readonly shards: ShardHost;
   readonly corpus: string;
   readonly commit: string;
   readonly files: Readonly<Record<string, string>>;
@@ -202,6 +150,10 @@ export async function publishFakeSnapshot(options: {
   if (!result.ok) {
     throw new Error(`publishing failed (${result.reason})`);
   }
+  const shard = options.shards.shard({ corpus: options.corpus, shard: 0 });
+  const segments = engine.manifestSummary(out.manifest).segments.map(BLOB_LAYOUT.segment);
+  await shard.hydrate(segments);
+  await shard.activate(BLOB_LAYOUT.manifest(out.manifestId), result.pointer.generation, segments);
   return { manifest: out.manifestId };
 }
 

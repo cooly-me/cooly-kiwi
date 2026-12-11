@@ -9,7 +9,6 @@ import {
   type EmbedderSpec,
   type EngineBuild,
   type EngineIdentity,
-  type EngineQuery,
   type Governance,
   type IdClaim,
   type KiwiEngine,
@@ -25,9 +24,14 @@ import {
   type ProposeTarget,
   type View,
 } from "@kiwi/engine";
-import { PortError, type ShardEngineFactory } from "@kiwi/ports";
 import { z } from "zod";
-import { instantiateBuildModule, type RawBuildModule, type RawOutput } from "./raw.js";
+import { WasmQuery, identityJson } from "./query.js";
+import {
+  instantiateBuildModule,
+  instantiateQueryModule,
+  type RawBuildModule,
+  type RawOutput,
+} from "./raw.js";
 
 /**
  * The engine's build side over the build module (`crates/kiwi-wasm`, compiled to wasm): the
@@ -183,8 +187,6 @@ const proposeSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("failed"), message: z.string() }),
 ]);
 
-const labelsSchema = z.object({ labels: z.array(z.string()) });
-
 const claimsSchema = z.array(
   z.object({ doc: z.number().int().min(0), key: z.string(), holder: z.string() }),
 );
@@ -230,15 +232,6 @@ function embedderJson(embedder: EmbedderSpec | null | undefined): string {
   );
 }
 
-function identityJson(identity: EngineIdentity): string {
-  return JSON.stringify({
-    principal: identity.principal,
-    client: identity.client,
-    channel: identity.channel,
-    ...(identity.labels === null ? {} : { session_labels: identity.labels }),
-  });
-}
-
 function defaultsJson(defaults: KiwiOwnersDefaults): string {
   return JSON.stringify({
     label: defaults.label,
@@ -267,7 +260,7 @@ function output(raw: RawOutput): AssembleOutput {
 
 function proposeRequestJson(request: ProposeRequest): string {
   return JSON.stringify({
-    identity: JSON.parse(identityJson(request.identity)) as unknown,
+    identity: identityJson(request.identity),
     changes: request.changes.map((change) => ({
       ...(change.section === undefined ? {} : { section: change.section }),
       ...(change.path === undefined ? {} : { path: change.path }),
@@ -511,91 +504,39 @@ export class WasmBuild implements EngineBuild {
     );
   }
 
-  /** The labels `identity` may read under `files`, without group limits. */
-  labelsOf(files: Readonly<Record<string, string>>, identity: EngineIdentity): readonly string[] {
-    const json = call(() =>
-      this.#raw().governance_view(JSON.stringify(files), identityJson(identity)),
-    );
-    return parse(labelsSchema, json, "a view").labels;
-  }
-
   revision(): string {
     return call(() => this.#raw().revision());
   }
 }
 
-/** The query calls, bound by a deployment that serves queries (`crates/kiwi-wasm`'s query module). */
-export interface QuerySide {
-  readonly query: EngineQuery;
-  view(governance: Governance, identity: EngineIdentity): View;
-}
-
 /**
- * The view a deployment uses until its query side is bound: the labels the identity may
- * read without group limits, decided by the governance's policy. A shard never reads it.
- */
-function labelView(
-  build: WasmBuild,
-  files: Readonly<Record<string, string>>,
-  governance: Governance,
-  identity: EngineIdentity,
-): View {
-  const labels = [...build.labelsOf(files, identity)].sort();
-  return {
-    bytes: new TextEncoder().encode(JSON.stringify({ labels })),
-    governance: governance.id,
-    principal: identity.principal,
-    client: identity.client,
-    labels,
-  };
-}
-
-/** Refuses every query call: the deployment binds no query side. */
-class UnboundQuery implements EngineQuery {
-  #refuse(): never {
-    throw new EngineError("this deployment binds no query side");
-  }
-
-  statsRequest(): Uint8Array {
-    return this.#refuse();
-  }
-
-  mergeStats(): Uint8Array {
-    return this.#refuse();
-  }
-
-  shardRequest(): Uint8Array {
-    return this.#refuse();
-  }
-
-  fuse(): never {
-    return this.#refuse();
-  }
-}
-
-/**
- * The Kiwi engine over the wasm build module: governance, manifests and builds. The query
- * side (the shard engine's half of a query and the server's fusion) is a {@link QuerySide}
- * the deployment binds; without one, views are label views and query calls are refused.
+ * The Kiwi engine over the wasm modules: governance, manifests and builds over the build
+ * module, and the query side (views, the stepped coordinator) over the query module when one
+ * is given, else over the build module, which exports the same calls. Each module is
+ * instantiated on first use, in its own instance.
  */
 export class WasmEngine implements KiwiEngine {
   readonly build: WasmBuild;
-  readonly query: EngineQuery;
+  readonly query: WasmQuery;
   readonly #module: WebAssembly.Module;
-  readonly #querySide: QuerySide | null;
   #raw: RawBuildModule | null = null;
   #revision: string | null = null;
-  /** The governance files behind each governance this engine parsed. */
-  readonly #files = new WeakMap<Governance, Readonly<Record<string, string>>>();
 
-  constructor(module: WebAssembly.Module, options: { readonly query?: QuerySide } = {}) {
+  constructor(module: WebAssembly.Module, options: { readonly query?: WebAssembly.Module } = {}) {
     this.#module = module;
-    this.#querySide = options.query ?? null;
     this.build = new WasmBuild(() => {
       this.#raw ??= instantiateBuildModule(this.#module);
       return this.#raw;
     });
-    this.query = this.#querySide?.query ?? new UnboundQuery();
+    const queryModule = options.query;
+    let query: ReturnType<typeof instantiateQueryModule> | null = null;
+    this.query = new WasmQuery(() => {
+      query ??=
+        queryModule === undefined
+          ? instantiateQueryModule(this.#module, "build")
+          : instantiateQueryModule(queryModule);
+      return query;
+    });
   }
 
   get revision(): string {
@@ -618,7 +559,7 @@ export class WasmEngine implements KiwiEngine {
 
   governance(files: Readonly<Record<string, string>>): Governance {
     const info = this.build.governanceInfo(files);
-    const governance: Governance = {
+    return {
       id: info.hash,
       namespace: info.namespace,
       labels: info.labels,
@@ -639,25 +580,9 @@ export class WasmEngine implements KiwiEngine {
         admins: info.directory.admins,
       },
     };
-    this.#files.set(governance, files);
-    return governance;
   }
 
-  view(governance: Governance, identity: EngineIdentity): View {
-    if (this.#querySide !== null) {
-      return this.#querySide.view(governance, identity);
-    }
-    const files = this.#files.get(governance);
-    if (files === undefined) {
-      throw new EngineError("the governance was not parsed by this engine");
-    }
-    return labelView(this.build, files, governance, identity);
-  }
-}
-
-/** Refuses to open a shard engine: the deployment binds no query module. */
-export class UnboundShardEngines implements ShardEngineFactory {
-  open(): never {
-    throw new PortError("not_found", "this deployment binds no query module");
+  view(manifest: Uint8Array, identity: EngineIdentity, judge?: Uint8Array | null): View {
+    return this.query.view(manifest, identity, judge);
   }
 }

@@ -253,7 +253,8 @@ export function buildMcpServer(context: CallContext): McpServer {
           "expires_in_days; `list_tokens`; `revoke_token`); the deny-list (`deny` subject for " +
           "minutes, `allow`); telemetry destinations (`telemetry` pause|resume|replay with " +
           "destination, from_seq; a pause expires after 24 hours); `register_client` (a " +
-          "pre-registered OAuth client, to list in principals.yaml); `connect_audit` (Kiwi Connect's token mints).",
+          "pre-registered OAuth client, to list in principals.yaml); `connect_audit` (Kiwi Connect's token mints); " +
+          "`rotate_cursor_key` (cursors sealed before still open for a day).",
         inputSchema: adminSchema,
         annotations: WRITE,
       },
@@ -274,11 +275,16 @@ export function buildMcpServer(context: CallContext): McpServer {
       const rev = typeof variables.rev === "string" ? variables.rev : "";
       let text = "";
       const result = await read("resource", async (call, telemetry) => {
-        const answer = await query.resource(callScope(context, call, telemetry), { id, rev });
-        if (answer === null) {
-          throw new ToolRefusal("not_found", `No visible atom ${id} at ${rev}.`);
+        try {
+          return await query.resource(callScope(context, call, telemetry), { id, rev });
+        } catch (error) {
+          // Whatever the engine says of a missing atom, the caller learns only that it is
+          // not there for them.
+          if (error instanceof ToolRefusal && error.reason === "invalid_request") {
+            throw new ToolRefusal("not_found", `No visible atom ${id} at ${rev}.`);
+          }
+          throw error;
         }
-        return answer;
       });
       text = result.content[0]?.text ?? "";
       if (result.isError === true) {

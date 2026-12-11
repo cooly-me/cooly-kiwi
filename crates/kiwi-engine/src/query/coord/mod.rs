@@ -39,6 +39,13 @@ use super::layout::{Layout, Snapshot, View};
 use super::ops::*;
 use crate::error::EngineError;
 
+/// Empty rounds a run may ask in a row before it fails: no step of a tool loops on
+/// nothing that long when it makes progress.
+const MAX_IDLE_ROUNDS: usize = 1_024;
+/// Rounds a run may take: far above any tool's (a deep trace or a long literal page takes
+/// tens), so only a run that stopped making progress reaches it.
+const MAX_ROUNDS: usize = 4_096;
+
 /// Where a call goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "to", rename_all = "snake_case")]
@@ -143,6 +150,14 @@ pub struct Corpus<'a> {
     pub reranker: Option<View>,
     /// For a record corpus: the shard holding its memtable.
     pub memtable: Option<usize>,
+    /// The namespace its ids are qualified with in a federated answer, when not the
+    /// snapshot's own: a server federating record corpora that share their governance
+    /// (and so its `[corpus] namespace`) names each by its corpus.
+    pub namespace: Option<String>,
+    /// The corpus of the call (by index) whose snapshot's governance judges this one's
+    /// memtable classes, when not its own: a record corpus is governed by its
+    /// repository's current policy, not by the one of its last flush.
+    pub judged_by: Option<usize>,
 }
 
 /// The pinned snapshot of an atom resource call.
@@ -251,6 +266,8 @@ pub(crate) struct Ctx<'c, 'a> {
     heads: Rc<Heads>,
     /// Rounds run.
     round: usize,
+    /// Rounds asked in a row with no call in them.
+    idle: usize,
     /// Each corpus's views, with the memtable classes they allow.
     views: Vec<Views>,
 }
@@ -634,7 +651,10 @@ impl<'c, 'a> Ctx<'c, 'a> {
         let audit = corpora
             .iter()
             .map(|c| AuditPart {
-                namespace: c.snapshot.manifest.namespace.clone(),
+                namespace: c
+                    .namespace
+                    .clone()
+                    .unwrap_or_else(|| c.snapshot.manifest.namespace.clone()),
                 ..AuditPart::default()
             })
             .collect();
@@ -659,6 +679,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             docs: Rc::new(docs),
             heads: Rc::new(heads),
             round: 0,
+            idle: 0,
             views: corpora
                 .iter()
                 .map(|c| Views {
@@ -745,6 +766,13 @@ impl<'c, 'a> Ctx<'c, 'a> {
             return Ok(());
         }
         let manifest = &self.corpora[c].snapshot.manifest;
+        let judge = self.corpora[c].judged_by.unwrap_or(c);
+        let Some(judging) = self.corpora.get(judge) else {
+            return Err(Stop::Fail(EngineError::Invalid(format!(
+                "corpus {c} is judged by corpus {judge}, which the call does not read"
+            ))));
+        };
+        let policy = &judging.snapshot.manifest;
         let mut chains = Vec::with_capacity(classes.len());
         for class in classes {
             let Ok(id) = kiwi_core::ClassId::from_hex(&class.class) else {
@@ -760,7 +788,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
         if chains.is_empty() {
             return Ok(());
         }
-        let governance = crate::Governance::parse(manifest.governance.clone()).map_err(Stop::Fail)?;
+        let governance = crate::Governance::parse(policy.governance.clone()).map_err(Stop::Fail)?;
         let views = &mut self.views[c];
         views.view = views
             .view
@@ -790,7 +818,11 @@ impl<'c, 'a> Ctx<'c, 'a> {
     }
 
     fn namespace(&self, c: usize) -> &str {
-        &self.corpora[c].snapshot.manifest.namespace
+        let corpus = &self.corpora[c];
+        corpus
+            .namespace
+            .as_deref()
+            .unwrap_or(&corpus.snapshot.manifest.namespace)
     }
 
     /// Whether the caller can see anything of corpus `c`.
@@ -879,11 +911,25 @@ impl<'c, 'a> Ctx<'c, 'a> {
     /// Runs a round.
     fn run(&mut self, batch: Batch) -> Flow<Replies> {
         if batch.is_empty() {
+            // A loop that keeps asking nothing waits on an answer that never comes: it
+            // fails rather than spin, whatever request or replies led it there.
+            self.idle += 1;
+            if self.idle > MAX_IDLE_ROUNDS {
+                return Err(Stop::Fail(EngineError::Invalid(format!(
+                    "the run asked no shard {MAX_IDLE_ROUNDS} times in a row"
+                ))));
+            }
             return Ok(Replies {
                 replies: Vec::new(),
                 round: usize::MAX,
                 cache: None,
             });
+        }
+        self.idle = 0;
+        if self.round >= MAX_ROUNDS {
+            return Err(Stop::Fail(EngineError::Invalid(format!(
+                "the run took more than {MAX_ROUNDS} rounds"
+            ))));
         }
         let expected = batch.calls.len();
         let replies = self.cluster.round(batch.calls)?;

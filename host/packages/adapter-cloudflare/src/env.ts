@@ -19,6 +19,6 @@ export interface KiwiEnv {
   readonly KIWI_OAUTH_KV: KVNamespace;
   /** Workers AI; absent when a jurisdiction turns it off. */
   readonly KIWI_AI?: Ai;
-  /** Analytics Engine, behind `kiwi_admin stats`. */
+  /** Analytics Engine: the metrics, for its SQL API and dashboards. */
   readonly KIWI_METRICS?: AnalyticsEngineDataset;
 }

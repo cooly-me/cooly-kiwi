@@ -31,8 +31,9 @@ import { z } from "zod";
  * batch = 50
  * ```
  *
- * `[retrieval]` and `[records]` belong to the query and record components, which validate
- * them; any other table is an error.
+ * `[retrieval]` holds the query engine's answer settings, checked here and passed to the
+ * engine as written; `[records]` belongs to the record component, which validates it. Any
+ * other table is an error.
  */
 
 /**
@@ -89,11 +90,32 @@ const telemetrySchema = z
   })
   .strict();
 
+const budget = z.number().int().min(50).max(32_000);
+const weight = z.number().min(0).max(1_000);
+
+/** `[retrieval]`: the engine's `QueryConfig`, key for key. */
+const retrievalSchema = z
+  .object({
+    map_budget: budget.optional(),
+    search_budget: budget.optional(),
+    search_limit: z.number().int().min(1).max(50).optional(),
+    read_budget: budget.optional(),
+    rrf_k: z.number().min(0).max(10_000).optional(),
+    approved_boost: weight.optional(),
+    hidden: z.enum(["invisible", "stub"]).optional(),
+    lexical_weight: z.number().min(0).max(1).optional(),
+    rerank_top_k: z.number().int().min(0).max(200).optional(),
+    rerank_margin: weight.optional(),
+    exact_weight: weight.optional(),
+    bigram_weight: weight.optional(),
+  })
+  .strict();
+
 const tomlSchema = z
   .object({
     corpus: z.unknown().optional(),
     atoms: z.unknown().optional(),
-    retrieval: z.unknown().optional(),
+    retrieval: retrievalSchema.optional(),
     records: z.unknown().optional(),
     signin: signinSchema.optional(),
     telemetry: telemetrySchema.optional(),
@@ -128,6 +150,8 @@ export interface ServerSettings {
     readonly otlp: OtlpDestination | null;
     readonly webhooks: readonly WebhookDestination[];
   };
+  /** `[retrieval]` as written (checked), for the query engine; `null` when absent. */
+  readonly retrieval: Readonly<Record<string, number | string>> | null;
   /** `[records]` as written; the record component validates it. */
   readonly records: unknown;
 }
@@ -148,7 +172,7 @@ export function readSettings(kiwiToml: string): ServerSettings {
   if (!parsed.success) {
     throw new SettingsError(`kiwi.toml: ${z.prettifyError(parsed.error)}`);
   }
-  const { signin, telemetry, records } = parsed.data;
+  const { signin, telemetry, records, retrieval } = parsed.data;
   const oidc = signin?.oidc;
   return {
     signin: {
@@ -183,6 +207,14 @@ export function readSettings(kiwiToml: string): ServerSettings {
           batch: hook.batch ?? 50,
         })),
     },
+    retrieval:
+      retrieval === undefined
+        ? null
+        : Object.fromEntries(
+            Object.entries(retrieval).flatMap(([key, value]): [string, number | string][] =>
+              value === undefined ? [] : [[key, value]],
+            ),
+          ),
     records: records ?? null,
   };
 }

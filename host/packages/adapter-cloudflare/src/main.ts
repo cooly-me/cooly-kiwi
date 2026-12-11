@@ -1,9 +1,10 @@
 /**
- * The deployment's module (`main` in the repository root's wrangler.jsonc): the Worker entry and every
- * class over the engine's wasm build module. Everything is built per invocation from the
+ * The deployment's module (`main` in the repository root's wrangler.jsonc): the Worker entry
+ * and every class over the engine's wasm modules. Everything is built per invocation from the
  * bindings, so nothing here holds state.
  */
 import buildModule from "@kiwi/engine-wasm/kiwi_build.wasm";
+import queryModule from "@kiwi/engine-wasm/kiwi_query.wasm";
 import {
   AiGateDO,
   CorpusDO,
@@ -19,7 +20,8 @@ import {
   type KiwiQueueMessage,
 } from "./index.js";
 
-const components = (env: KiwiEnv) => wasmWorkerComponents(env, { module: buildModule });
+const components = (env: KiwiEnv) =>
+  wasmWorkerComponents(env, { module: buildModule, queryModule });
 
 export { AiGateDO, CorpusDO, JobIndexDO };
 

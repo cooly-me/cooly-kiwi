@@ -30,6 +30,7 @@ import type {
   QueryOrchestrator,
   SignalRouter,
 } from "./orchestration.js";
+import { CursorSeal } from "./query/cursors.js";
 import { GOVERNANCE_SECRET_PREFIX, type OtlpDestination, type ServerSettings } from "./settings.js";
 import { Snapshots } from "./snapshots.js";
 import { AuditLog, type EventRecord } from "./telemetry/audit.js";
@@ -115,12 +116,20 @@ export class Runtime {
   readonly audit: AuditLog;
   /** The secrets `kiwi.toml` may name. */
   readonly governanceSecrets: GovernanceSecrets;
+  /** Seals the cursors answers carry. */
+  readonly cursors: CursorSeal;
   #forge: Promise<ForgeCredentials | null> | null = null;
   readonly #telemetry = new Map<string, Telemetry>();
 
   constructor(deps: ServerDeps) {
     this.deps = deps;
     this.governanceSecrets = new GovernanceSecrets(deps.secrets);
+    this.cursors = new CursorSeal(
+      deps.secrets,
+      deps.config,
+      deps.coordinator.corpus(deps.config.corpus),
+      () => deps.clock.now(),
+    );
     this.snapshots = new Snapshots(deps.coordinator, deps.blobs, deps.components.engine);
     this.audit = new AuditLog({
       shards: deps.shards,

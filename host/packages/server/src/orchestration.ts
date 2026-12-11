@@ -1,7 +1,16 @@
 import type { ForgeSignal } from "@kiwi/connect-client";
-import type { AnswerFacts, EngineIdentity, Governance, View } from "@kiwi/engine";
-import type { JobDefinition, JsonValue, Pointer, ScheduledTask, TelemetryScope } from "@kiwi/ports";
-import { ToolRefusal } from "./mcp/calls.js";
+import type { AnswerFacts, EngineIdentity, Governance } from "@kiwi/engine";
+import type {
+  BlobStore,
+  CorpusCoordinator,
+  JobDefinition,
+  JsonValue,
+  Pointer,
+  ScheduledTask,
+  ShardHost,
+  TelemetryScope,
+} from "@kiwi/ports";
+import type { CursorSeal } from "./query/cursors.js";
 import type { MapArgs, ReadArgs, SearchArgs, TraceArgs, ProposeArgs } from "./mcp/schemas.js";
 
 /**
@@ -21,12 +30,54 @@ export interface CorpusSnapshot {
   manifest(): Promise<Uint8Array>;
 }
 
+/** A corpus a call may read. */
+export interface ScopeCorpus {
+  /** The corpus's name (its coordinator and shards). */
+  readonly name: string;
+  readonly snapshot: CorpusSnapshot;
+  /**
+   * The namespace its ids take in a federated answer when not its governance's: a record
+   * corpus shares its repository's governance, so it is named by its corpus.
+   */
+  readonly namespace: string | null;
+  /** For a record corpus: the shard holding its memtable. */
+  readonly memtable: number | null;
+  /**
+   * The corpus of the call (by index) whose current governance judges this one, when not
+   * its own: a record corpus is governed by its repository's policy as it stands now, not
+   * as it stood at the record corpus's last flush.
+   */
+  readonly judgedBy: number | null;
+  /** `[retrieval]` of its `kiwi.toml`, as written, or `null`. */
+  readonly retrieval: JsonValue | null;
+}
+
+/** The ports a query reaches. */
+export interface QueryPorts {
+  readonly shards: ShardHost;
+  /** Shards a corpus spreads its segments over: the deployment's one setting. */
+  readonly shardCount: number;
+  readonly blobs: BlobStore;
+  readonly coordinator: CorpusCoordinator;
+}
+
 /** What every orchestrated call carries. */
 export interface CallScope {
   /** The call's id: the same on every audit record of the call. */
   readonly call: string;
+  /** The primary corpus's served snapshot. */
   readonly snapshot: CorpusSnapshot;
-  readonly view: View;
+  /** The caller as the policy sees them. */
+  readonly identity: EngineIdentity;
+  /**
+   * Every corpus the call may read, the primary first, then the record corpora its
+   * governance declares that have a snapshot. Each call resolves the served snapshots again,
+   * so a call run again after a publish reads what is served now.
+   */
+  corpora(): Promise<readonly ScopeCorpus[]>;
+  readonly ports: QueryPorts;
+  /** Seals the cursors of answers and opens those callers pass back. */
+  readonly cursors: CursorSeal;
   readonly telemetry: TelemetryScope;
 }
 
@@ -49,8 +100,9 @@ export interface ResourceArgs {
 }
 
 /**
- * The query orchestration: answers the read tools over a corpus's shards. Implementations
- * name the manifest they query in every shard call, so an answer never mixes snapshots.
+ * The query orchestration: answers the read tools over the shards of every corpus a call
+ * may read. Implementations name the manifest they query in every shard call, so an answer
+ * never mixes snapshots.
  */
 export interface QueryOrchestrator {
   map(scope: CallScope, args: MapArgs): Promise<ToolAnswer>;
@@ -58,8 +110,8 @@ export interface QueryOrchestrator {
   search(scope: CallScope, args: SearchArgs): Promise<ToolAnswer>;
   read(scope: CallScope, args: ReadArgs): Promise<ToolAnswer>;
   trace(scope: CallScope, args: TraceArgs): Promise<ToolAnswer>;
-  /** `kiwi://atom/{id}@{rev}`: the atom at a pinned snapshot; `null` when not visible. */
-  resource(scope: CallScope, args: ResourceArgs): Promise<ToolAnswer | null>;
+  /** `kiwi://atom/{id}@{rev}`: the atom at a pinned snapshot, refused when not visible. */
+  resource(scope: CallScope, args: ResourceArgs): Promise<ToolAnswer>;
 }
 
 /** Who proposes, as the forge sees them. */
@@ -110,34 +162,4 @@ export interface IngestRequest {
 /** Record ingest (`POST /ingest/<corpus>`): upserts, deletes and reconcile sessions. */
 export interface IngestService {
   handle(ingest: IngestRequest): Promise<Response>;
-}
-
-/**
- * The query orchestration of a deployment that binds no query side yet: every read tool is
- * refused as unavailable, so builds, proposals and ingest run while queries do not.
- */
-export class UnservedQueries implements QueryOrchestrator {
-  #refuse(): never {
-    throw new ToolRefusal("unavailable", "This deployment does not serve queries.");
-  }
-
-  async map(): Promise<ToolAnswer> {
-    return this.#refuse();
-  }
-
-  async search(): Promise<ToolAnswer> {
-    return this.#refuse();
-  }
-
-  async read(): Promise<ToolAnswer> {
-    return this.#refuse();
-  }
-
-  async trace(): Promise<ToolAnswer> {
-    return this.#refuse();
-  }
-
-  async resource(): Promise<ToolAnswer | null> {
-    return this.#refuse();
-  }
 }
