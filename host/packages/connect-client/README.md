@@ -36,10 +36,13 @@ the guard with its coordinator.
 
 **Registration (the CLI).**
 
-- `connectDeployment({ connectUrl, installationId, deploymentUrl, redirectUris, onUserCode })`
-  makes the deployment's key and runs GitHub's device flow. `onUserCode` shows the person the
-  code to enter. It then registers with Connect and returns the registration and the private
-  JWK, which the CLI stores as the deployment's secret.
+- First `generateDeploymentKey()`, store the private JWK as the deployment's secret, and make
+  sure the deployment answers `POST /connect/verify` (`VERIFY_PATH`) with
+  `answerVerification(request, { connectUrl, deploymentUrl, privateJwk, installationIds })`.
+  Connect calls it during registration to check that the origin holds the key.
+- Then `connectDeployment({ connectUrl, installationId, deploymentUrl, redirectUris, key,
+  onUserCode })` runs GitHub's device flow (`onUserCode` shows the person the code to enter)
+  and registers with Connect. It returns the registration.
 - Lower-level building blocks are exported too: `generateDeploymentKey`, `startDeviceFlow`,
   `pollDeviceFlow`, `registerDeployment` and `fetchConnectMetadata`.
 

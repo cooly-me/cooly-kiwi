@@ -28,14 +28,14 @@ Every error is JSON, `{ "error": <code>, "message": <text> }`. The codes are `in
 
 | Endpoint | Caller | Contract |
 | --- | --- | --- |
-| `POST /webhook` | GitHub | Checks `X-Hub-Signature-256` (HMAC-SHA256, constant-time) on a body of at most 25 MB. `push`, `pull_request`, `installation` and `installation_repositories` are queued for the installation's deployment, once per `X-GitHub-Delivery`. Answers `202 {relayed, duplicate}`. Other events get `202 {relayed: false}`. |
+| `POST /webhook` | GitHub | Reads `X-GitHub-Event` first. Events other than `push`, `pull_request`, `installation` and `installation_repositories` get `202 {relayed: false}` and their body is never read. A relayed event's body must be at most 1 MiB; a larger one gets 413 unread (see below). Checks `X-Hub-Signature-256` (HMAC-SHA256, constant-time), then queues the signal for the installation's deployment, once per `X-GitHub-Delivery`. Answers `202 {relayed, duplicate}`. |
 | `POST /register` | the CLI | `Authorization: Bearer <GitHub user token from the device flow>`. Body: `{installation_id, url, jwk, redirect_uris}`. Answers `201` with the registration. |
 | `POST /token` | a deployment | The body is a signed request (`application/jwt`, below) with `htu: "/token"` and optional `repositories` and `permissions`. Answers `{token, expires_at, permissions, repositories}`. |
 | `POST /audit` | a deployment | A signed request with `htu: "/audit"` and optional `after` and `limit` (at most 100). Answers `{entries, next}`: every mint and every registration change, oldest first. |
 | `GET /login` | a person's browser | `installation_id`, `redirect_uri` (exactly as registered), `state`, `code_challenge` and `code_challenge_method=S256`. Redirects to GitHub. Every refusal is answered on the spot and never redirected. |
 | `GET /callback` | GitHub | Redirects to the deployment's registered `redirect_uri` with `state` and `assertion`, or with `state` and `error`. An unknown, expired or already used sign-in is answered with 400 and is never redirected. |
 | `GET /.well-known/jwks.json` | anyone | Connect's public ES256 keys. |
-| `GET /.well-known/kiwi-connect` | anyone | `issuer`, `client_id`, the endpoints, `signal_path` and the App's permissions. |
+| `GET /.well-known/kiwi-connect` | anyone | `issuer`, `client_id`, the endpoints, `signal_path`, `verify_path`, `permissions` (what the App must be created with) and `token_permissions` (what tokens carry at most). |
 
 **A signed request** is a compact JWS (ES256) made with the deployment's registered key.
 
@@ -59,31 +59,58 @@ Every error is JSON, `{ "error": <code>, "message": <text> }`. The codes are `in
 
 **An identity assertion** is a compact JWS (ES256) with `typ: kiwi-identity+jwt`.
 
-- Claims: `iss` (Connect), `aud` (the deployment's origin), `sub` (the GitHub numeric user id),
-  `login`, `email` (the verified primary email), `email_verified: true`, `iat`, `exp`
-  (5 minutes), `jti` and `nonce`.
+- Claims: `iss` (Connect), `aud` (the deployment's origin), `installation_id`, `sub` (the
+  GitHub numeric user id), `login`, `email` (the verified primary email), `email_verified:
+  true`, `iat`, `exp` (5 minutes), `jti` and `nonce`. The client refuses an assertion for
+  another installation.
 - `nonce` is `base64url(SHA-256(state + "." + code_challenge))`. It binds the assertion to the
   deployment's state and to the PKCE verifier, which only the person's session holds. A stolen
   callback URL is useless without that session.
 - Connect also uses PKCE of its own with GitHub, and revokes the GitHub user token once it has
   read the identity.
 
-**Registration** checks the following before it writes:
+**Registration** checks the following, in this order, before it writes:
 
-- The GitHub token was issued to this App (`POST /applications/{client_id}/token`).
+- In the Worker, before any installation's object is reached: the GitHub token was issued to
+  this App (`POST /applications/{client_id}/token`).
 - The installation exists and is not suspended.
 - The token's user administers the installation: either the user is the installation's own
   account, or the user is an active `admin` of its organisation
-  (`GET /user/memberships/orgs/{org}`).
+  (`GET /user/memberships/orgs/{org}`, which needs the App's Members read permission; a 403
+  there answers `misconfigured`, never "not an owner").
+- **The deployment holds the key.** Connect posts `{nonce, installation_id}` to
+  `<origin>/connect/verify` (redirects are not followed, 10 s timeout, 8 KiB answer). The
+  deployment answers with a JWS (`typ: kiwi-verify+jwt`, at most 60 s) of the same nonce and
+  installation, signed with the key being registered. A deployment answers only for
+  installations it serves (`answerVerification` in the client). So nobody can register
+  someone else's site, nor a site for an installation it does not serve.
 
-`url` must be an `https` origin on a DNS name. Every redirect URI must be an `https` URL on that
-origin, with no fragment. Each registration or re-registration is recorded in the audit with the
-previous URL and key. Re-registering needs the same proof, and it retires the previous key at
-once. Connect revokes the CLI's GitHub token after use.
+`url` must be an `https` origin on a DNS name and the default port, with no trailing dot.
+Every redirect URI must be an `https` URL on that origin, with no fragment. Each registration
+or re-registration is recorded in the audit with the previous URL and key. Re-registering
+needs the same proof, and it retires the previous key at once. Connect revokes the CLI's
+GitHub token after use. An installation's tables are created only when a deployment is
+registered: a request naming an installation nobody registered stores nothing.
 
-**Rate limits** apply per installation: 60 token requests, 60 audit reads and 30 sign-ins a
-minute, and 10 registrations every ten minutes. They are fixed windows held in the object's
-memory.
+**Rate limits** count only what they should:
+
+| Limit | Key | Where |
+| --- | --- | --- |
+| 300 requests a minute (`RL_IP`) | client IP | every endpoint but `/webhook` and `/.well-known/*`, before routing |
+| 30 refusals a minute (`RL_AUTH_FAIL`) | client IP | each refusal an unauthenticated caller provokes (bad signature, unknown key, replay, unknown installation, unknown sign-in…) |
+| 30 sign-ins a minute (`RL_LOGIN`) | client IP | `/login`; nobody can lock an installation's people out |
+| 5 registrations a minute (`RL_REGISTER`) | verified GitHub user | `/register`, after the token is verified |
+| 60 tokens and 60 audit reads a minute | installation | in the object, after the request's signature, key and `jti` are verified |
+
+The first four are Workers Rate Limiting bindings (approximate, per Cloudflare location). The
+installation buckets are fixed windows in the object's memory. An unauthenticated request
+never spends an installation's bucket.
+
+**Webhook size.** GitHub sends payloads of up to 25 MB, but Connect reads at most 1 MiB before
+it can verify a signature. Pull request and installation-repository events are far smaller.
+A push listing many of its up to 2048 commits, or an installation created on thousands of
+repositories, can exceed it: Connect answers 413 and drops it, and the deployment's reconcile
+tick picks the change up.
 
 ## Create the GitHub App
 
@@ -97,6 +124,9 @@ Apps → New GitHub App**.
   characters (`openssl rand -hex 32`).
 - **Repository permissions**: Contents read and write, Pull requests read and write, Checks read
   and write, Metadata read (mandatory).
+- **Organization permissions**: Members read-only. Registration checks that the person is an
+  owner of the installation's organisation with the person's own token, and GitHub answers
+  that check only for Apps holding this permission.
 - **Account permissions**: Email addresses read-only.
 - **Subscribe to events**: Push, Pull request. `installation` and `installation_repositories`
   are sent to every App without subscribing.
@@ -111,7 +141,9 @@ secret.
 
 1. Set `vars.CONNECT_ISSUER` to Connect's https origin and `vars.GITHUB_CLIENT_ID` to the App's
    client id. Add a custom domain route for the host, for example
-   `"routes": [{ "pattern": "connect.example.org", "custom_domain": true }]`.
+   `"routes": [{ "pattern": "connect.example.org", "custom_domain": true }]`. The
+   `ratelimits` `namespace_id`s are numbers chosen per account, not resources to create;
+   change them only if another Worker on the account already uses them.
 2. Set the secrets:
 
    | Secret | Value |

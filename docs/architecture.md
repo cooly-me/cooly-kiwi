@@ -299,7 +299,8 @@ Two kinds of principal, three credentials, one access token on the wire.
 
 A deployment uses the **Kiwi GitHub App**: users install it on the knowledge repository
 and grant its permissions (contents write, pull requests write, checks write, metadata read,
-and the account permission email addresses read); the
+the organisation permission members read, and the account permission email addresses read);
+the
 documentation requires branch protection on `main`. A GitHub App has one webhook URL and
 its installation tokens are signed with its private key, so the project runs **Kiwi
 Connect** (`apps/connect`, a Worker and a Durable Object):
@@ -328,15 +329,23 @@ The protocol (`host/packages/connect-client`, which Connect and every deployment
   assertions name the origin as their audience. Each one carries its own JOSE `typ`, so none
   can be replayed as another.
 - **Registration** accepts only a GitHub user token issued to the Kiwi App (checked with
-  GitHub's token API). The token's user must be the installation's own account or an active
-  owner of its organisation. Redirect URIs must be https URLs on the deployment's origin.
+  GitHub's token API before any installation's state is touched). The token's user must be
+  the installation's own account or an active owner of its organisation (a check GitHub
+  answers only for Apps holding members read). The deployment must then prove it holds the
+  key it registers: Connect sends a nonce to `<origin>/connect/verify`, and the answer must
+  be that nonce and installation signed with the key. The origin is https on the default
+  port; redirect URIs must be https URLs on it.
+- **Rate limits** count unauthenticated traffic per client IP and authenticated traffic per
+  installation (tokens, audit) or per GitHub user (registration), so failures never spend an
+  installation's allowance.
 - **Requests** to Connect are JWTs signed with the registered key. Each is bound to one
   endpoint (`htu`), lives at most 60 s and is accepted once (`jti`). Token permissions never
   exceed the App's.
 - **Signals** are JWTs signed with Connect's key, posted to `<origin>/connect/signal`.
 - **Sign-in** uses PKCE end to end. Connect redirects to the exact registered URI with the
-  assertion. The assertion's `nonce` binds it to the deployment's `state` and PKCE challenge,
-  so only the session that started the sign-in can use it.
+  assertion, which names the installation. The assertion's `nonce` binds it to the
+  deployment's `state` and PKCE challenge, so only the session that started the sign-in can
+  use it.
 - `ForgeCredentials` is defined in `connect-client`, with both implementations, until
   `host/packages/ports` takes it over.
 
