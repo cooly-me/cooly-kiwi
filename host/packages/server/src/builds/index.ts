@@ -13,10 +13,11 @@ import { BuildContext, JOB_KINDS, type BuildDeps } from "./deps.js";
 import { gcJob } from "./gc.js";
 import { MEMTABLE_SHARD, RecordIngest, flushJob, startFlush } from "./ingest.js";
 import { backfillJob, mergeJob } from "./maintenance-jobs.js";
-import { manifestBytes } from "./publish.js";
+import { manifestBytes, repairActivation } from "./publish.js";
 import { ForgeProposals } from "./proposals.js";
 import { servedGovernance } from "./records.js";
 
+export * from "./archive.js";
 export * from "./blocks.js";
 export * from "./build-job.js";
 export * from "./check-job.js";
@@ -186,7 +187,8 @@ export class BuildOrchestration {
   /**
    * The reconcile tick: a branch head that is not served is built (a lost signal, a failed
    * build retried hourly), a served snapshot missing vectors is backfilled (once the AI gate
-   * lets backfills through), record memtables are flushed, and the deployment's hooks run.
+   * lets backfills through), record memtables are flushed, shards behind their pointer are
+   * activated, and the deployment's hooks run.
    * Answers the jobs it started.
    */
   async reconcile(): Promise<readonly string[]> {
@@ -236,6 +238,11 @@ export class BuildOrchestration {
           }
         }
       }
+    }
+    // A shard serving an older generation than its pointer (an activation that never ran)
+    // is brought to the served manifest.
+    for (const corpus of corpora) {
+      await repairActivation(context, corpus);
     }
     for (const hook of this.#hooks) {
       await hook(context);

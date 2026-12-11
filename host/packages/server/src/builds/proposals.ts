@@ -1,5 +1,5 @@
 import { fromUtf8, sha256Hex, utf8 } from "@kiwi/ports";
-import { ToolRefusal } from "../mcp/calls.js";
+import { NotedFailure, ToolRefusal } from "../mcp/calls.js";
 import type { ProposeArgs } from "../mcp/schemas.js";
 import type { CallScope, ProposalService, Proposer, ToolAnswer } from "../orchestration.js";
 import { BlockCache } from "./blocks.js";
@@ -74,8 +74,8 @@ export class ForgeProposals implements ProposalService {
       throw new ToolRefusal("refused", outcome.message);
     }
     if (outcome.status === "failed") {
-      // The cause may concern content the caller cannot see: it goes to the log only.
-      throw new Error(`the proposal could not be prepared: ${outcome.message}`);
+      // The cause may concern content the caller cannot see: it goes to the audit note only.
+      throw new NotedFailure(`the proposal could not be prepared: ${outcome.message}`);
     }
     const base = scope.snapshot.pointer.commit;
     const branch = `kiwi/${refPart(proposer.principal)}/${scope.call.slice(0, 16)}`;
@@ -117,8 +117,8 @@ export class ForgeProposals implements ProposalService {
       files: changed,
       merge: outcome.merge,
       owner_review: outcome.ownerReview,
-      notes: outcome.notes,
-      unapplied,
+      notes: outcome.notes.length,
+      unapplied: unapplied.length,
       call: scope.call,
     });
     return {
@@ -140,6 +140,11 @@ export class ForgeProposals implements ProposalService {
           message: finding.message,
         })),
       },
+      ...(outcome.notes.length + unapplied.length === 0
+        ? {}
+        : {
+            note: [...outcome.notes, ...unapplied.map((what) => `not applied: ${what}`)].join("\n"),
+          }),
       facts: {
         ids: [],
         docs: changed.map((path) => path.replace(/\.md$/, "")),
@@ -190,7 +195,7 @@ export class ForgeProposals implements ProposalService {
     const actual = [...new Set(diff.files)].sort();
     const unexpected = actual.filter((path) => !expected.includes(path));
     if (unexpected.length > 0 || actual.length === 0) {
-      throw new Error(
+      throw new NotedFailure(
         `the commit's diff (${actual.join(", ")}) is not the proposal's (${expected.join(", ")})`,
       );
     }
@@ -202,7 +207,7 @@ export class ForgeProposals implements ProposalService {
       }
       const head = await forge.branch(plan.branch);
       if (head === null || (await forge.commit(head)).tree !== tree) {
-        throw new Error(`the branch ${plan.branch} exists with other content`);
+        throw new NotedFailure(`the branch ${plan.branch} exists with other content`);
       }
     }
     const body = [

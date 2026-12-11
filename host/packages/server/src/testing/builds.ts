@@ -1,6 +1,7 @@
 import type { KiwiEngine } from "@kiwi/engine";
 import {
   NoopTelemetry,
+  isPortError,
   fromUtf8,
   sha256,
   utf8,
@@ -12,7 +13,7 @@ import {
   type ShardHost,
 } from "@kiwi/ports";
 import { describe, expect, it } from "vitest";
-import { collect, type BuildOrchestration } from "../builds/index.js";
+import { collect, manifestBytes, type BuildOrchestration } from "../builds/index.js";
 import type { IngestAnswer } from "../builds/ingest.js";
 import { OWNER_REVIEW_LABEL, OWNER_REVIEW_NOTICE } from "../builds/proposals.js";
 import { ToolRefusal } from "../mcp/calls.js";
@@ -35,9 +36,30 @@ export class FakeEmbedder implements Embedder {
   readonly dimensions = 4;
   down = false;
   calls = 0;
+  #held: { enter: () => void; released: Promise<void> } | null = null;
+
+  /** Holds the next call until `release`; `entered` resolves once it is made. */
+  hold(): { entered: Promise<void>; release: () => void } {
+    let enter = (): void => {};
+    let release = (): void => {};
+    const entered = new Promise<void>((resolve) => {
+      enter = resolve;
+    });
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.#held = { enter, released };
+    return { entered, release };
+  }
 
   async embed(texts: readonly string[]): Promise<EmbedResult> {
     this.calls += 1;
+    const held = this.#held;
+    if (held !== null) {
+      this.#held = null;
+      held.enter();
+      await held.released;
+    }
     if (this.down) {
       return { status: "degraded", reason: "unavailable", retryAfterMs: null };
     }
@@ -126,9 +148,22 @@ async function manifestInfo(harness: BuildHarness, id: string) {
   return harness.engine.build.manifestInfo(bytes ?? new Uint8Array());
 }
 
+/** The record corpus of a harness's deployment: its own, so storage shared between tests never mixes. */
+function tickets(harness: BuildHarness): string {
+  return `${harness.corpus}-tickets`;
+}
+
+/** The fixtures' governance, declaring the harness's record corpus. */
+function governanceOf(harness: BuildHarness): Record<string, string> {
+  return {
+    ...BUILD_GOVERNANCE,
+    ".kiwi/kiwi.toml": `[records.${tickets(harness)}]\nprefixes = ["tickets/"]\nmax_rows = 3\n`,
+  };
+}
+
 /** Builds the first commit of the fixtures; answers its sha. */
 async function first(harness: BuildHarness): Promise<string> {
-  const sha = harness.github.commit("main", { ...BUILD_GOVERNANCE, ...BUILD_DOCS });
+  const sha = harness.github.commit("main", { ...governanceOf(harness), ...BUILD_DOCS });
   expect((await push(harness, sha)).state).toBe("succeeded");
   return sha;
 }
@@ -171,7 +206,7 @@ async function propose(
 }
 
 function ingest(harness: BuildHarness, body: unknown): Promise<IngestAnswer> {
-  return harness.orchestration.ingest.ingest("tickets", "ingest-bot", body);
+  return harness.orchestration.ingest.ingest(tickets(harness), "ingest-bot", body);
 }
 
 /** Waits for the flush a call started, and for any that follows, until the memtable is empty. */
@@ -179,7 +214,7 @@ async function flushed(harness: BuildHarness, answer: IngestAnswer): Promise<voi
   const id = answer.ok ? answer.flush : undefined;
   expect(id).toBeDefined();
   expect((await harness.settle(id ?? "")).state).toBe("succeeded");
-  const memtable = harness.shards.shard({ corpus: "tickets", shard: 0 });
+  const memtable = harness.shards.shard({ corpus: tickets(harness), shard: 0 });
   for (let round = 0; round < 10 && (await memtable.status()).memtableRows > 0; round += 1) {
     for (const job of await harness.orchestration.reconcile()) {
       if (job.startsWith("flush/")) {
@@ -207,6 +242,9 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
       expect(status.segments).toEqual(info.segments.map((s) => BLOB_LAYOUT.segment(s.id)));
       const published = await events(harness, "kiwi.build.published");
       expect(published).toMatchObject([{ commit: sha, manifest: pointer.manifest, compiled: 3 }]);
+      // A build of many documents reads the commit's archive, not each blob.
+      expect(harness.github.requests.filter((r) => r.includes("/tarball/"))).toHaveLength(1);
+      expect(pointer.governance).toMatch(/^[0-9a-f]{64}$/);
       // Building the served commit again does nothing, and leaves the lease free.
       const again = `${harness.corpus}/${sha}/again`;
       await harness.orchestration.context.deps.jobs.start("build", again, { commit: sha });
@@ -290,6 +328,125 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
       const filled = await head(harness);
       expect(filled).toMatchObject({ commit: lost, generation: pointer.generation + 1 });
       expect((await manifestInfo(harness, filled.manifest)).vectorsMissing).toBe(0);
+    });
+
+    it("starts again on the served snapshot when another writer moved it, and never publishes on a lost lease", async () => {
+      const harness = await make();
+      harness.embedder.down = true;
+      await first(harness);
+      const base = await head(harness);
+      expect((await manifestInfo(harness, base.manifest)).vectorsMissing).toBeGreaterThan(0);
+      expect(await harness.settle(`backfill/${harness.corpus}/${base.manifest}`)).toMatchObject({
+        output: "embedder unavailable",
+      });
+      harness.embedder.down = false;
+      const held = harness.embedder.hold();
+      const next = harness.github.commit("main", { "guide/e.md": "# E\n\nNext.\n" });
+      const job = `${harness.corpus}/${next}`;
+      await harness.orchestration.context.deps.jobs.start("build", job, { commit: next });
+      await held.entered;
+      // The build's lease lapses to another holder of its name, and a backfill rewrites the
+      // served commit while the build is still embedding.
+      const corpus = harness.coordinator.corpus(harness.corpus);
+      const taken = await corpus.acquireLease(job, 60_000);
+      expect(taken).not.toBeNull();
+      if (taken !== null) {
+        await corpus.releaseLease(taken);
+      }
+      const backfill = `backfill/${harness.corpus}/${base.manifest}/again`;
+      await harness.orchestration.context.deps.jobs.start("backfill", backfill, {
+        corpus: harness.corpus,
+      });
+      expect((await harness.settle(backfill)).state).toBe("succeeded");
+      const filled = await head(harness);
+      expect(filled).toMatchObject({ commit: base.commit, generation: base.generation + 1 });
+      held.release();
+      const outcome = await harness.settle(job);
+      expect(outcome.output).toBe(`restarted ${job}/g${filled.generation}`);
+      expect((await harness.settle(`${job}/g${filled.generation}`)).state).toBe("succeeded");
+      const served = await head(harness);
+      expect(served.commit).toBe(next);
+      expect((await manifestInfo(harness, served.manifest)).vectorsMissing).toBe(0);
+      const status = await harness.shards.shard({ corpus: harness.corpus, shard: 0 }).status();
+      expect(status).toMatchObject({
+        manifest: BLOB_LAYOUT.manifest(served.manifest),
+        generation: served.generation,
+      });
+    });
+
+    it("brings shards behind their pointer to the served manifest on the reconcile tick", async () => {
+      const harness = await make();
+      await first(harness);
+      const older = (await head(harness)).manifest;
+      const next = harness.github.commit("main", { "guide/e.md": "# E\n\nNext.\n" });
+      expect((await push(harness, next)).state).toBe("succeeded");
+      const served = await head(harness);
+      // A pointer moved whose activation never ran (here: the commit served again, with
+      // the older manifest, whose blocks the shard dropped when it activated the newer).
+      const corpus = harness.coordinator.corpus(harness.corpus);
+      const lease = await corpus.acquireLease("probe", 60_000);
+      if (lease === null) {
+        throw new Error("the lease is held");
+      }
+      const moved = await corpus.publish({
+        lease,
+        from: served.commit,
+        commit: served.commit,
+        manifest: older,
+        lineage: [],
+        governance: served.governance,
+      });
+      await corpus.releaseLease(lease);
+      expect(moved.ok).toBe(true);
+      const shard = harness.shards.shard({ corpus: harness.corpus, shard: 0 });
+      expect((await shard.status()).generation).toBe(served.generation);
+      await harness.orchestration.reconcile();
+      expect(await shard.status()).toMatchObject({
+        manifest: BLOB_LAYOUT.manifest(older),
+        generation: served.generation + 1,
+      });
+    });
+
+    it("re-roots onto a commit with no common ancestor", async () => {
+      const harness = await make();
+      await first(harness);
+      const unrelated = harness.github.commit(
+        "orphan",
+        { ...governanceOf(harness), "guide/z.md": "# Z\n\nA new history.\n" },
+        { parent: null },
+      );
+      harness.github.forcePush("main", unrelated);
+      const built = await push(harness, unrelated);
+      expect(built.state).toBe("succeeded");
+      expect((await head(harness)).commit).toBe(unrelated);
+      expect(await events(harness, "kiwi.build.published")).toMatchObject([{}, { rerooted: true }]);
+    });
+
+    it("refuses tampered governance and manifests", async () => {
+      const harness = await make();
+      await first(harness);
+      const pointer = await head(harness);
+      const snapshots = new Snapshots(harness.coordinator, harness.blobs, harness.engine);
+      expect((await snapshots.current(harness.corpus))?.governance.labels).toEqual([
+        "internal",
+        "restricted",
+      ]);
+      const governanceKey = BLOB_LAYOUT.governance(pointer.governance ?? "");
+      const files = await harness.blobs.get(governanceKey);
+      await harness.blobs.put(
+        governanceKey,
+        utf8(JSON.stringify({ KIWIOWNERS: "* label=public\n" })),
+      );
+      await expect(
+        new Snapshots(harness.coordinator, harness.blobs, harness.engine).current(harness.corpus),
+      ).rejects.toSatisfy((e) => isPortError(e, "integrity"));
+      await harness.blobs.put(governanceKey, files ?? new Uint8Array());
+      const bytes = await harness.blobs.get(BLOB_LAYOUT.manifest(pointer.manifest));
+      await harness.blobs.put(BLOB_LAYOUT.manifest(pointer.manifest), utf8("not the manifest"));
+      await expect(
+        manifestBytes(harness.orchestration.context, pointer.manifest),
+      ).rejects.toSatisfy((e) => isPortError(e, "integrity"));
+      await harness.blobs.put(BLOB_LAYOUT.manifest(pointer.manifest), bytes ?? new Uint8Array());
     });
 
     it("checks pull requests against the served snapshot, again when the base moves", async () => {
@@ -387,6 +544,9 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
       });
       const conflicted = (conflict.answer as { proposal: Record<string, unknown> }).proposal;
       expect(conflicted).toMatchObject({ owner_review: true });
+      // The conflict is for the audit note only: the answer and the event never carry it.
+      expect(conflict.note).toContain("guide/a.md");
+      expect(JSON.stringify(conflict.answer)).not.toContain("money");
       const draft = harness.github.pulls.get(conflicted.number as number);
       expect(draft).toMatchObject({
         draft: true,
@@ -403,6 +563,7 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
       ).rejects.toBeInstanceOf(ToolRefusal);
       const opened = await events(harness, "kiwi.proposal.opened");
       expect(opened.map((e) => e.owner_review)).toEqual([false, false, true]);
+      expect(opened.map((e) => e.notes)).toEqual([0, 0, 1]);
     });
 
     it("ingests records, and a reconcile session deletes only when complete and counted", async () => {
@@ -421,10 +582,10 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
       await flushed(harness, written);
       expect(written.ok && written.rejected?.map((r) => r.reason)).toEqual(["path", "access"]);
       expect((await events(harness, "kiwi.ingest.rejected")).length).toBe(2);
-      const memtable = harness.shards.shard({ corpus: "tickets", shard: 0 });
-      const tickets = await harness.coordinator.corpus("tickets").head();
-      expect(tickets).not.toBeNull();
-      expect((await manifestInfo(harness, tickets?.manifest ?? "")).docs.map(([p]) => p)).toEqual([
+      const memtable = harness.shards.shard({ corpus: tickets(harness), shard: 0 });
+      const served = await harness.coordinator.corpus(tickets(harness)).head();
+      expect(served).not.toBeNull();
+      expect((await manifestInfo(harness, served?.manifest ?? "")).docs.map(([p]) => p)).toEqual([
         "tickets/1",
         "tickets/2",
       ]);
@@ -453,10 +614,10 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
       const committed = await ingest(harness, { op: "commit", session, count: 1, version: 9 });
       expect(committed).toMatchObject({ ok: true, deleted: 1 });
       expect(await events(harness, "kiwi.reconcile.done")).toMatchObject([
-        { corpus: "tickets", deleted: 1 },
+        { corpus: tickets(harness), deleted: 1 },
       ]);
       await flushed(harness, committed);
-      const after = await harness.coordinator.corpus("tickets").head();
+      const after = await harness.coordinator.corpus(tickets(harness)).head();
       expect((await manifestInfo(harness, after?.manifest ?? "")).docs.map(([p]) => p)).toEqual([
         "tickets/1",
       ]);
@@ -482,6 +643,70 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
           })),
         }),
       ).toMatchObject({ ok: false, error: "too_many_rows" });
+      // Sessions take calls from who began them; the deny-list holds over RPC.
+      const theirs = await ingest(harness, { op: "begin" });
+      const stranger = await harness.orchestration.ingest.ingest(tickets(harness), "alice", {
+        op: "abort",
+        session: theirs.ok ? theirs.session : "",
+      });
+      expect(stranger).toMatchObject({ ok: false, status: 403, error: "not_your_session" });
+      expect(
+        await harness.orchestration.ingest.rpc(tickets(harness), "ingest-bot", { op: "begin" }),
+      ).toMatchObject({ ok: true });
+      await harness.coordinator
+        .corpus(harness.corpus)
+        .deny("principal:ingest-bot", Date.now() + 60_000, "test");
+      expect(
+        await harness.orchestration.ingest.rpc(tickets(harness), "ingest-bot", { op: "begin" }),
+      ).toMatchObject({ ok: false, status: 403, error: "denied" });
+    });
+
+    it("refuses a record whose id another holds, and never lets it block a flush", async () => {
+      const harness = await make();
+      await first(harness);
+      const one = await ingest(harness, {
+        op: "write",
+        records: [{ path: "tickets/1.md", version: 1, content: "---\nid: T-1\n---\n# One\n" }],
+      });
+      await flushed(harness, one);
+      // At ingest: against the served records, and within one call.
+      const clash = await ingest(harness, {
+        op: "write",
+        records: [
+          { path: "tickets/2.md", version: 1, content: "---\nid: T-1\n---\n# Two\n" },
+          { path: "tickets/3.md", version: 1, content: "---\nid: T-3\n---\n# Three\n" },
+          { path: "tickets/4.md", version: 1, content: "---\nid: T-3\n---\n# Four\n" },
+        ],
+      });
+      expect(clash).toMatchObject({ ok: true, applied: 1 });
+      expect(clash.ok && clash.rejected?.map((r) => [r.path, r.reason])).toEqual([
+        ["tickets/2.md", "id"],
+        ["tickets/4.md", "id"],
+      ]);
+      await flushed(harness, clash);
+      // Arriving in separate calls before a flush, the second is refused by the flush.
+      const five = await ingest(harness, {
+        op: "write",
+        records: [{ path: "tickets/5.md", version: 1, content: "---\nid: T-5\n---\n# Five\n" }],
+      });
+      const six = await ingest(harness, {
+        op: "write",
+        records: [{ path: "tickets/6.md", version: 1, content: "---\nid: T-5\n---\n# Six\n" }],
+      });
+      expect(six).toMatchObject({ ok: true, applied: 1 });
+      await flushed(harness, five);
+      const served = await harness.coordinator.corpus(tickets(harness)).head();
+      expect((await manifestInfo(harness, served?.manifest ?? "")).docs.map(([p]) => p)).toEqual([
+        "tickets/1",
+        "tickets/3",
+        "tickets/5",
+      ]);
+      const rejected = await events(harness, "kiwi.ingest.rejected");
+      expect(rejected.map((e) => [e.path, e.reason])).toEqual([
+        ["tickets/2.md", "id"],
+        ["tickets/4.md", "id"],
+        ["tickets/6.md", "id"],
+      ]);
     });
 
     it("collects garbage without taking what a running build or an open check needs", async () => {
@@ -528,6 +753,47 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
       expect(await harness.blobs.head(BLOB_LAYOUT.manifest(checked))).not.toBeNull();
       for (const segment of (await manifestInfo(harness, checked)).segments) {
         expect(await harness.blobs.head(BLOB_LAYOUT.segment(segment.id))).not.toBeNull();
+      }
+      // A running build's pin keeps the compiled documents it is about to read; a dead
+      // job's pin protects nothing and goes; check results are swept.
+      const pinned = BLOB_LAYOUT.compiled("e".repeat(64));
+      const abandoned = BLOB_LAYOUT.compiled("d".repeat(64));
+      const result = BLOB_LAYOUT.checkResult(harness.corpus, "a".repeat(64));
+      for (const key of [pinned, abandoned, result]) {
+        await harness.blobs.put(key, utf8("cached"));
+      }
+      const now = Date.now();
+      await harness.blobs.put(
+        BLOB_LAYOUT.pin("running"),
+        utf8(JSON.stringify({ at: now, keys: [pinned] })),
+      );
+      await harness.blobs.put(
+        BLOB_LAYOUT.pin("dead"),
+        utf8(JSON.stringify({ at: now - 3 * 86_400_000, keys: [abandoned] })),
+      );
+      await collect(context, { retentionMs: 0, graceMs: 0 });
+      expect(await harness.blobs.head(pinned)).not.toBeNull();
+      expect(await harness.blobs.head(abandoned)).toBeNull();
+      expect(await harness.blobs.head(BLOB_LAYOUT.pin("dead"))).toBeNull();
+      expect(await harness.blobs.head(BLOB_LAYOUT.pin("running"))).not.toBeNull();
+      expect(await harness.blobs.head(result)).toBeNull();
+      await harness.blobs.delete([BLOB_LAYOUT.pin("running"), pinned]);
+      // Sightings, kept page by page, remember when each key was first seen unreferenced.
+      const stray = ["builds/stray-1", "builds/stray-2", "builds/stray-3"];
+      for (const key of stray) {
+        await harness.blobs.put(key, utf8("stray"));
+      }
+      const hour = 3_600_000;
+      const sweep = (at: number) =>
+        collect(context, { retentionMs: 0, graceMs: hour, now: at, pageSize: 2 });
+      await sweep(now);
+      await sweep(now + 0.9 * hour);
+      for (const key of stray) {
+        expect(await harness.blobs.head(key)).not.toBeNull();
+      }
+      await sweep(now + 1.5 * hour);
+      for (const key of stray) {
+        expect(await harness.blobs.head(key)).toBeNull();
       }
     });
   });

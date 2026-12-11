@@ -1,5 +1,15 @@
 import type { View } from "@kiwi/engine";
-import { METRICS, errorMessage, type JsonValue, type Telemetry } from "@kiwi/ports";
+import {
+  METRICS,
+  errorMessage,
+  fromHex,
+  hmacSha256,
+  randomId,
+  toHex,
+  utf8,
+  type JsonValue,
+  type Telemetry,
+} from "@kiwi/ports";
 import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import type { Caller } from "../identity/caller.js";
 import { readLabels } from "../identity/scopes.js";
@@ -18,6 +28,30 @@ export class ToolRefusal extends Error {
   ) {
     super(message);
   }
+}
+
+/**
+ * A failure whose cause may concern content the caller cannot see: the caller gets a
+ * reference, the log the bare fact, and the cause goes to the coordinator as the call's
+ * audit note.
+ */
+export class NotedFailure extends Error {
+  override readonly name = "NotedFailure";
+
+  constructor(readonly note: string) {
+    super("the call failed; its audit note has the cause");
+  }
+}
+
+/**
+ * Keeps a call's audit note in the coordinator and answers the MAC its record carries:
+ * HMAC-SHA-256 of the note under a random nonce kept beside it, so the record can be
+ * checked against the note and says nothing of it.
+ */
+export async function keepNote(runtime: Runtime, call: string, note: string): Promise<string> {
+  const nonce = randomId(runtime.deps.random, 32);
+  await runtime.coordinator.putNote(call, note, nonce);
+  return toHex(hmacSha256(fromHex(nonce), utf8(note)));
 }
 
 /** Everything one MCP request's tools run with. */
@@ -39,6 +73,8 @@ export interface CallOutcome {
   readonly facts?: ToolAnswer["facts"];
   /** The request's queries, recorded only with `[telemetry] record_requests`. */
   readonly queries?: readonly string[];
+  /** See {@link ToolAnswer.note}. */
+  readonly note?: string;
 }
 
 export interface ToolResult {
@@ -99,6 +135,7 @@ export async function runCall(
   let status: CallStatus = "ok";
   let outcome: CallOutcome | null = null;
   let reason: string | undefined;
+  let note: string | undefined;
   let result: ToolResult;
   const attributes = {
     "kiwi.tool": tool,
@@ -113,8 +150,17 @@ export async function runCall(
       fn(call, span),
     );
     result = text(outcome.answer);
+    note = outcome.note;
   } catch (error) {
-    if (error instanceof ToolRefusal) {
+    if (error instanceof NotedFailure) {
+      status = "failed";
+      note = error.note;
+      context.telemetry.log("error", "tool call failed", {
+        ...attributes,
+        "exception.type": error.name,
+      });
+      result = text(`Kiwi could not answer (reference ${call}).`, true);
+    } else if (error instanceof ToolRefusal) {
       status = "refused";
       reason = error.reason;
       result = text(error.message, true);
@@ -168,6 +214,7 @@ export async function runCall(
       : {}),
     ...(status === "failed" ? { reference: call } : {}),
     ...(reason === undefined ? {} : { reason }),
+    ...(note === undefined ? {} : { note_mac: await keepNote(runtime, call, note) }),
   };
   await runtime.audit.append(corpus, [record]);
   context.waitUntil(runtime.audit.flush(corpus, settings?.telemetry.archive ?? true));

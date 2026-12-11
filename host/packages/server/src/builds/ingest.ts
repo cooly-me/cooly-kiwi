@@ -60,6 +60,10 @@ export const MAX_BODY = 8 * 1024 * 1024;
 export const SESSION_TTL_MS = 24 * 3_600_000;
 /** The shard of a record corpus whose memtable takes its records. */
 export const MEMTABLE_SHARD = 0;
+/** Memtable rows read per call. */
+const MEMTABLE_PAGE = 500;
+/** Rows one flush writes into a segment; the next flush takes the rest. */
+export const FLUSH_ROWS = 2_000;
 
 const path = z.string().min(4).max(512);
 const version = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
@@ -83,7 +87,7 @@ type IngestRecord = z.infer<typeof record>;
 
 export interface Rejection {
   readonly path: string;
-  readonly reason: "path" | "access" | "compile";
+  readonly reason: "path" | "access" | "compile" | "id";
   readonly message: string;
 }
 
@@ -194,6 +198,13 @@ export class RecordIngest implements IngestService {
     if (!directory.principals.some((entry) => entry.id === principal)) {
       return refuse(403, "unknown_principal", `${principal} is not in principals.yaml`);
     }
+    // The deny-list holds for a binding's caller as for a token's.
+    const denied = await this.#context
+      .coordinatorOf(this.#context.corpus)
+      .denied([`principal:${principal}`]);
+    if (denied.length > 0) {
+      return refuse(403, "denied", `${principal} is denied`);
+    }
     return this.ingest(corpusName, principal, raw);
   }
 
@@ -223,6 +234,9 @@ export class RecordIngest implements IngestService {
         if (meta === null) {
           return refuse(404, "unknown_session", "the session is unknown or expired");
         }
+        if (meta.principal !== principal) {
+          return refuse(403, "not_your_session", "a session takes calls from who began it");
+        }
         const paths = new Set(await this.#sessionPaths(target.corpus, body.session));
         for (const r of body.records) {
           paths.add(r.path);
@@ -248,10 +262,20 @@ export class RecordIngest implements IngestService {
         return answer;
       }
       case "commit":
+      case "abort": {
+        const meta = await this.#session(target.corpus, body.session);
+        if (meta === null) {
+          return refuse(404, "unknown_session", "the session is unknown or expired");
+        }
+        if (meta.principal !== principal) {
+          return refuse(403, "not_your_session", "a session takes calls from who began it");
+        }
+        if (body.op === "abort") {
+          await this.#drop(target.corpus, body.session);
+          return { ok: true };
+        }
         return this.#commit(target, body.session, body.count, body.version);
-      case "abort":
-        await this.#drop(target.corpus, body.session);
-        return { ok: true };
+      }
     }
   }
 
@@ -312,8 +336,34 @@ export class RecordIngest implements IngestService {
         });
         continue;
       }
-      writes.push({ op: "upsert", path: r.path, version: r.version, body: doc });
       embeds.push({ path: r.path, version: r.version, doc });
+    }
+    // Ids a record would share with another record (served, or earlier in this call) are
+    // refused here; the flush checks again what arrived concurrently.
+    const head = await this.#context.coordinatorOf(target.corpus.name).head();
+    const served = head === null ? null : await manifestBytes(this.#context, head.manifest);
+    const claims = await new BlockCache(this.#context.deps.blobs).run((read) =>
+      engine.build.claims(
+        served,
+        embeds.map((e) => e.doc),
+        read,
+      ),
+    );
+    const claiming = new Map(claims.map((claim) => [claim.doc, claim]));
+    const accepted = embeds.filter((entry, index) => {
+      const claim = claiming.get(index);
+      if (claim !== undefined) {
+        rejected.push({
+          path: entry.path,
+          reason: "id",
+          message: `the id \`${claim.key}\` is already used by \`${claim.holder}\``,
+        });
+      }
+      return claim === undefined;
+    });
+    embeds.splice(0, embeds.length, ...accepted);
+    for (const entry of accepted) {
+      writes.push({ op: "upsert", path: entry.path, version: entry.version, body: entry.doc });
     }
     for (const rejection of rejected) {
       await this.#context.emit("kiwi.ingest.rejected", {
@@ -459,11 +509,13 @@ export class RecordIngest implements IngestService {
       }
     }
     const shard = this.#context.deps.shards.shard({ corpus: corpus.name, shard: MEMTABLE_SHARD });
-    for (const row of await allRows(shard)) {
-      if (row.deleted) {
-        existing.delete(row.path);
-      } else {
-        existing.add(row.path);
+    for await (const page of memtablePages(shard)) {
+      for (const row of page) {
+        if (row.deleted) {
+          existing.delete(row.path);
+        } else {
+          existing.add(row.path);
+        }
       }
     }
     const absent = [...existing].filter((p) => !seen.has(p)).sort();
@@ -505,20 +557,37 @@ export async function startFlush(context: BuildContext, corpus: string): Promise
   return id;
 }
 
-async function allRows(shard: {
+/** Memtable rows page by page, in path order: never the whole memtable at once. */
+async function* memtablePages(shard: {
   memtable(after: string | null, limit: number): Promise<readonly MemtableRow[]>;
-}): Promise<MemtableRow[]> {
-  const out: MemtableRow[] = [];
+}): AsyncGenerator<readonly MemtableRow[]> {
   let after: string | null = null;
   for (;;) {
-    const page = await shard.memtable(after, 500);
-    out.push(...page);
+    const page = await shard.memtable(after, MEMTABLE_PAGE);
+    if (page.length > 0) {
+      yield page;
+    }
     const last = page.at(-1);
-    if (page.length < 500 || last === undefined) {
-      return out;
+    if (page.length < MEMTABLE_PAGE || last === undefined) {
+      return;
     }
     after = last.path;
   }
+}
+
+/** The first rows of the memtable, at most `limit`: what one flush takes. */
+async function firstRows(
+  shard: { memtable(after: string | null, limit: number): Promise<readonly MemtableRow[]> },
+  limit: number,
+): Promise<MemtableRow[]> {
+  const out: MemtableRow[] = [];
+  for await (const page of memtablePages(shard)) {
+    out.push(...page.slice(0, limit - out.length));
+    if (out.length >= limit) {
+      break;
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -528,10 +597,14 @@ async function allRows(shard: {
 const flushInput = z.object({ corpus: z.string().min(1) });
 
 interface FlushState {
-  readonly manifest: string;
-  readonly commit: string;
+  /** The new manifest; `null` when every row was refused (they are only dropped). */
+  readonly manifest: string | null;
+  readonly governance: string | null;
+  readonly commit: string | null;
   readonly from: string | null;
   readonly base: string | null;
+  /** With no new manifest, the served generation the rows are dropped under. */
+  readonly generation: number | null;
   readonly rows: readonly { readonly path: string; readonly version: number }[];
   readonly mergeDue: boolean;
 }
@@ -545,128 +618,197 @@ async function runFlush(context: BuildContext, input: JsonValue, job: JobContext
   const stateKey = `${context.scratch(job.id)}state.json`;
   const { blobs, engine } = context.deps;
   const shard = context.deps.shards.shard({ corpus: name, shard: MEMTABLE_SHARD });
-  const flushed = await job.step("flush", async () => {
-    await context.lease(name, job.id);
-    const governance = await servedGovernance(context);
-    const corpus = governance?.records.get(name);
-    if (governance === null || corpus === undefined) {
-      throw new NonRetryableError(`${name} is not a record corpus`);
-    }
-    const rows = await allRows(shard);
-    if (rows.length === 0) {
-      return "empty";
-    }
-    const head = await context.coordinatorOf(name).head();
-    const previous = head === null ? null : await manifestBytes(context, head.manifest);
-    const known = new Set(
-      previous === null ? [] : engine.build.manifestInfo(previous).docs.map(([p]) => p),
-    );
-    const upserts = rows.filter((row) => !row.deleted && row.body !== null);
-    const removed = rows
-      .filter((row) => row.deleted && known.has(documentPath(row.path)))
-      .map((row) => documentPath(row.path));
-    const vectors = new Uint8Array(
-      upserts.reduce((sum, row) => sum + (row.vector?.byteLength ?? 0), 0),
-    );
-    let at = 0;
-    for (const row of upserts) {
-      if (row.vector !== null) {
-        vectors.set(row.vector, at);
-        at += row.vector.byteLength;
-      }
-    }
-    const commit = sha256Hex(
-      `${name}\n${head?.commit ?? ""}\n${rows.map((row) => `${row.path}@${row.version}`).join("\n")}`,
-    ).slice(0, 40);
-    const out = await new BlockCache(blobs).run((read) =>
-      engine.build.assemble(
-        {
-          source: "records",
+  const flushed = await job.step("flush", () =>
+    context.holding(
+      name,
+      job.id,
+      async (beat) => {
+        const governance = await servedGovernance(context);
+        const corpus = governance?.records.get(name);
+        if (governance === null || corpus === undefined) {
+          throw new NonRetryableError(`${name} is not a record corpus`);
+        }
+        const rows = await firstRows(shard, FLUSH_ROWS);
+        if (rows.length === 0) {
+          return "empty";
+        }
+        beat.check();
+        const head = await context.coordinatorOf(name).head();
+        const previous = head === null ? null : await manifestBytes(context, head.manifest);
+        const known = new Set(
+          previous === null ? [] : engine.build.manifestInfo(previous).docs.map(([p]) => p),
+        );
+        const written = rows.filter((row) => !row.deleted && row.body !== null);
+        // A record whose ids another record holds is refused and dropped, never the flush.
+        const cache = new BlockCache(blobs);
+        const claims = await cache.run((read) =>
+          engine.build.claims(
+            previous,
+            written.map((row) => row.body ?? new Uint8Array()),
+            read,
+          ),
+        );
+        const claiming = new Map(claims.map((claim) => [claim.doc, claim]));
+        for (const [index, claim] of claiming) {
+          const row = written[index];
+          if (row !== undefined) {
+            await context.emit("kiwi.ingest.rejected", {
+              corpus: name,
+              principal: null,
+              path: row.path,
+              reason: "id",
+              message: `the id \`${claim.key}\` is already used by \`${claim.holder}\``,
+            });
+          }
+        }
+        const upserts = written.filter((_, index) => !claiming.has(index));
+        const removed = rows
+          .filter((row) => row.deleted && known.has(documentPath(row.path)))
+          .map((row) => documentPath(row.path));
+        const marks = rows.map((row) => ({ path: row.path, version: row.version }));
+        if (upserts.length === 0 && removed.length === 0) {
+          const state: FlushState = {
+            manifest: null,
+            governance: null,
+            commit: head?.commit ?? null,
+            from: head?.commit ?? null,
+            base: head?.manifest ?? null,
+            generation: head?.generation ?? 0,
+            rows: marks,
+            mergeDue: false,
+          };
+          await writeJson(context, stateKey, state);
+          return stepJson({ manifest: null, rows: rows.length });
+        }
+        const vectors = new Uint8Array(
+          upserts.reduce((sum, row) => sum + (row.vector?.byteLength ?? 0), 0),
+        );
+        let at = 0;
+        for (const row of upserts) {
+          if (row.vector !== null) {
+            vectors.set(row.vector, at);
+            at += row.vector.byteLength;
+          }
+        }
+        const commit = sha256Hex(
+          `${name}\n${head?.commit ?? ""}\n${rows.map((row) => `${row.path}@${row.version}`).join("\n")}`,
+        ).slice(0, 40);
+        const out = await cache.run((read) =>
+          engine.build.assemble(
+            {
+              source: "records",
+              commit,
+              asOf: context.today(),
+              full: previous === null,
+              governance: governance.files,
+              files: [],
+              docs: upserts.map((row) => ({
+                blob: `v${row.version}`,
+                key: sha256Hex(row.body ?? new Uint8Array()),
+              })),
+              removed,
+              recordPrefixes: corpus.prefixes,
+              embedder: context.embedderSpec(),
+            },
+            previous,
+            upserts.map((row) => row.body ?? new Uint8Array()),
+            vectors,
+            read,
+          ),
+        );
+        if (out.manifest === null || out.manifestId === null) {
+          throw new NonRetryableError(`duplicate ids in ${name}: ${out.keyConflicts.join("; ")}`);
+        }
+        const stored = await storeSnapshot(context, {
+          segment: out.segment,
+          segmentId: out.segmentId,
+          manifest: out.manifest,
+          manifestId: out.manifestId,
+        });
+        const state: FlushState = {
+          manifest: out.manifestId,
+          governance: stored.governance,
           commit,
-          asOf: context.today(),
-          full: previous === null,
-          governance: governance.files,
-          files: [],
-          docs: upserts.map((row) => ({
-            blob: `v${row.version}`,
-            key: sha256Hex(row.body ?? new Uint8Array()),
-          })),
-          removed,
-          recordPrefixes: corpus.prefixes,
-          embedder: context.embedderSpec(),
-        },
-        previous,
-        upserts.map((row) => row.body ?? new Uint8Array()),
-        vectors,
-        read,
-      ),
-    );
-    if (out.manifest === null || out.manifestId === null) {
-      throw new NonRetryableError(`duplicate ids in ${name}: ${out.keyConflicts.join("; ")}`);
-    }
-    await storeSnapshot(context, {
-      segment: out.segment,
-      segmentId: out.segmentId,
-      manifest: out.manifest,
-      manifestId: out.manifestId,
-    });
-    const state: FlushState = {
-      manifest: out.manifestId,
-      commit,
-      from: head?.commit ?? null,
-      base: head?.manifest ?? null,
-      rows: rows.map((row) => ({ path: row.path, version: row.version })),
-      mergeDue: out.mergeDue,
-    };
-    await writeJson(context, stateKey, state);
-    return stepJson({ manifest: out.manifestId, rows: rows.length });
-  });
+          from: head?.commit ?? null,
+          base: head?.manifest ?? null,
+          generation: null,
+          rows: marks,
+          mergeDue: out.mergeDue,
+        };
+        await writeJson(context, stateKey, state);
+        return stepJson({ manifest: out.manifestId, rows: rows.length });
+      },
+      { release: (outcome) => outcome === "empty" },
+    ),
+  );
   if (flushed === "empty") {
     return "nothing to flush";
   }
   const state = await readJson<FlushState>(context, stateKey);
-  const segments = engine.build
-    .manifestInfo(await manifestBytes(context, state.manifest))
-    .segments.map((s) => s.id);
-  await job.step("hydrate", async () =>
-    stepJson({ bytes: await hydrate(context, name, segments) }),
-  );
-  const published = await job.step("publish", async () => {
-    const lease = await context.lease(name, job.id);
-    const coordinator = context.coordinatorOf(name);
-    const result = await coordinator.publish({
-      lease,
-      from: state.from,
-      commit: state.commit,
-      manifest: state.manifest,
-      lineage: state.from === null ? [] : [state.from],
+  let generation = state.generation ?? 0;
+  const manifest = state.manifest;
+  if (manifest !== null) {
+    const segments = engine.build
+      .manifestInfo(await manifestBytes(context, manifest))
+      .segments.map((s) => s.id);
+    await job.step("hydrate", async () =>
+      stepJson({ bytes: await hydrate(context, name, segments) }),
+    );
+    const published = await job.step("publish", () =>
+      context.holding(
+        name,
+        job.id,
+        async (beat) => {
+          const coordinator = context.coordinatorOf(name);
+          const head = await coordinator.head();
+          if ((head?.manifest ?? null) !== state.base) {
+            throw new PortError("superseded", `the flush of ${name} lost its base`);
+          }
+          const result = await coordinator.publish({
+            lease: beat.lease,
+            from: state.from,
+            commit: state.commit ?? "",
+            manifest,
+            lineage: state.from === null ? [] : [state.from],
+            governance: state.governance,
+          });
+          if (!result.ok) {
+            throw new PortError(
+              "superseded",
+              `the flush of ${name} lost its base (${result.reason})`,
+            );
+          }
+          return String(result.pointer.generation);
+        },
+        { release: true },
+      ),
+    );
+    generation = Number(published);
+    await job.step("activate", async () => {
+      await activate(context, name, manifest, generation, segments);
+      return "activated";
     });
-    await coordinator.releaseLease(lease);
-    if (!result.ok) {
-      throw new PortError("superseded", `the flush of ${name} lost its base (${result.reason})`);
-    }
-    return String(result.pointer.generation);
-  });
-  const generation = Number(published);
-  await job.step("activate", async () => {
-    await activate(context, name, state.manifest, generation, segments);
-    return "activated";
-  });
+  } else {
+    await job.step("release", async () => {
+      await releaseHeld(context, name, job.id);
+      return "released";
+    });
+  }
   await job.step("mark", async () => {
     const dropped = await shard.markFlushed(generation, state.rows);
-    // Records written while this flush ran start the next one.
+    // Records written while this flush ran, or past what it took, start the next one.
     if ((await shard.status()).memtableRows > 0) {
       await startFlush(context, name);
     }
-    if (state.mergeDue) {
-      await context.deps.jobs.start(JOB_KINDS.merge, `merge/${name}/${state.manifest}`, {
+    if (state.mergeDue && manifest !== null) {
+      await context.deps.jobs.start(JOB_KINDS.merge, `merge/${name}/${manifest}`, {
         corpus: name,
       });
     }
     await blobs.delete([stateKey]);
     return stepJson({ dropped });
   });
-  return `flushed ${state.manifest}`;
+  return manifest === null ? "nothing to flush" : `flushed ${manifest}`;
 }
 
 export function flushJob(context: BuildContext): JobDefinition {

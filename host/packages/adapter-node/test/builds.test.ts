@@ -75,6 +75,7 @@ describeBuilds("Node", async (): Promise<BuildHarness> => {
     fetch: github.fetch,
     embedder: { port: embedder, name: "embed", network: true },
     githubApi: FAKE_GITHUB_API,
+    archiveThreshold: 3,
   };
   host.run();
   return {

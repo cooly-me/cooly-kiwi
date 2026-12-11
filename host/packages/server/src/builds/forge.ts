@@ -1,6 +1,7 @@
 import type { ForgeCredentials, InstallationToken } from "@kiwi/connect-client";
 import { NonRetryableError, type Clock } from "@kiwi/ports";
 import { z } from "zod";
+import { extractArchive, type ArchiveFile } from "./archive.js";
 
 /**
  * The knowledge repository on GitHub, through the REST API with installation tokens: what
@@ -30,6 +31,8 @@ export class ForgeError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** For a rate limit: how long GitHub asked to wait. */
+    readonly retryAfterMs: number | null = null,
   ) {
     super(message);
   }
@@ -115,6 +118,7 @@ const blobSchema = z.object({ content: z.string(), encoding: z.string() });
 const refSchema = z.object({ object: z.object({ sha: z.string() }) });
 const compareSchema = z.object({
   status: z.enum(["ahead", "behind", "identical", "diverged"]),
+  total_commits: z.number().int().optional(),
   commits: z.array(z.object({ sha: z.string() })),
   files: z.array(z.object({ filename: z.string() })).optional(),
 });
@@ -131,6 +135,16 @@ const pullSchema = z.object({
 const shaSchema = z.object({ sha: z.string() });
 
 const BLOB_MAX = 1024 * 1024;
+/** The longest wait for a rate limit the client sits out itself; past it the job retries. */
+export const RATE_LIMIT_WAIT_MAX_MS = 60_000;
+const RATE_LIMIT_ATTEMPTS = 4;
+/** What GitHub accepts in a check run's summary and text. */
+export const CHECK_TEXT_MAX = 65_535;
+/** Annotations GitHub accepts in one check run request. */
+export const CHECK_ANNOTATIONS_MAX = 50;
+/** Commits a comparison lists per page, and the most pages read. */
+const COMPARE_PAGE = 100;
+const COMPARE_PAGES = 100;
 const TOKEN_MARGIN_MS = 5 * 60_000;
 
 function fromBase64(text: string): Uint8Array {
@@ -157,6 +171,7 @@ export class ForgeClient {
   readonly #fetch: typeof globalThis.fetch;
   readonly #clock: Clock;
   readonly #api: string;
+  readonly #sleep: (ms: number) => Promise<void>;
   #token: InstallationToken | null = null;
 
   constructor(options: {
@@ -165,12 +180,69 @@ export class ForgeClient {
     readonly fetch: typeof globalThis.fetch;
     readonly clock: Clock;
     readonly api?: string;
+    readonly sleep?: (ms: number) => Promise<void>;
   }) {
     this.repository = options.repository;
     this.#credentials = options.credentials;
     this.#fetch = options.fetch;
     this.#clock = options.clock;
     this.#api = options.api ?? GITHUB_API;
+    this.#sleep =
+      options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms))));
+  }
+
+  /**
+   * How long a rate-limited answer asks to wait (`retry-after`, or until
+   * `x-ratelimit-reset`), with a margin past the reset that grows with each attempt;
+   * `null` when the answer is no rate limit.
+   */
+  #rateLimitWait(response: Response, attempt: number): number | null {
+    const remaining = response.headers.get("x-ratelimit-remaining");
+    const retryAfter = response.headers.get("retry-after");
+    const limited =
+      response.status === 429 ||
+      (response.status === 403 && (remaining === "0" || retryAfter !== null));
+    if (!limited) {
+      return null;
+    }
+    let wait = 60_000;
+    if (retryAfter !== null && /^\d+$/.test(retryAfter)) {
+      wait = Number(retryAfter) * 1000;
+    } else {
+      const reset = Number(response.headers.get("x-ratelimit-reset") ?? "");
+      if (Number.isFinite(reset) && reset > 0) {
+        wait = reset * 1000 - this.#clock.now();
+      }
+    }
+    return Math.max(0, wait) + 1000 * 2 ** attempt;
+  }
+
+  /** Sends a request, sitting out short rate limits. */
+  async #send(path: string, init: RequestInit): Promise<Response> {
+    for (let attempt = 0; ; attempt += 1) {
+      let response: Response;
+      try {
+        response = await this.#fetch(`${this.#api}${path}`, init);
+      } catch (error) {
+        throw new ForgeError(
+          `GitHub could not be reached (${error instanceof Error ? error.message : String(error)})`,
+          0,
+        );
+      }
+      const wait = this.#rateLimitWait(response, attempt);
+      if (wait === null) {
+        return response;
+      }
+      await response.body?.cancel();
+      if (wait > RATE_LIMIT_WAIT_MAX_MS || attempt + 1 >= RATE_LIMIT_ATTEMPTS) {
+        throw new ForgeError(
+          `GitHub's rate limit holds ${init.method ?? "GET"} ${path} for ${Math.ceil(wait / 1000)} s`,
+          response.status,
+          wait,
+        );
+      }
+      await this.#sleep(wait);
+    }
   }
 
   async #authorization(): Promise<string> {
@@ -202,19 +274,11 @@ export class ForgeClient {
     if (body !== undefined) {
       headers["content-type"] = "application/json";
     }
-    let response: Response;
-    try {
-      response = await this.#fetch(`${this.#api}${path}`, {
-        method,
-        headers,
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      });
-    } catch (error) {
-      throw new ForgeError(
-        `GitHub could not be reached (${error instanceof Error ? error.message : String(error)})`,
-        0,
-      );
-    }
+    const response = await this.#send(path, {
+      method,
+      headers,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
     if (!accept.includes(response.status)) {
       throw new ForgeError(
         `GitHub answered ${method} ${path} with ${response.status}`,
@@ -297,13 +361,61 @@ export class ForgeClient {
     }
   }
 
+  /**
+   * How `head` relates to `base`, with the commits between (every page of them). Commits
+   * with no common ancestor (GitHub answers 404) have diverged.
+   */
   async compare(base: string, head: string): Promise<Comparison> {
-    const result = await this.#get(`/compare/${base}...${head}`, compareSchema);
+    const page = (n: number) =>
+      this.#get(`/compare/${base}...${head}?per_page=${COMPARE_PAGE}&page=${n}`, compareSchema);
+    let first: z.infer<typeof compareSchema>;
+    try {
+      first = await page(1);
+    } catch (error) {
+      if (error instanceof ForgeError && error.status === 404) {
+        return { status: "diverged", commits: [], files: [] };
+      }
+      throw error;
+    }
+    const commits = first.commits.map((c) => c.sha);
+    const total = first.total_commits ?? commits.length;
+    for (
+      let n = 2, last = first.commits.length;
+      commits.length < total && last === COMPARE_PAGE && n <= COMPARE_PAGES;
+      n += 1
+    ) {
+      const next = await page(n);
+      commits.push(...next.commits.map((c) => c.sha));
+      last = next.commits.length;
+    }
     return {
-      status: result.status,
-      commits: result.commits.map((c) => c.sha),
-      files: (result.files ?? []).map((f) => f.filename),
+      status: first.status,
+      commits,
+      files: (first.files ?? []).map((f) => f.filename),
     };
+  }
+
+  /**
+   * The files of a commit's archive (`/tarball/<commit>`) that `want` accepts, streamed:
+   * one request for a whole tree instead of one per blob.
+   */
+  async *archive(commit: string, want: (path: string) => boolean): AsyncGenerator<ArchiveFile> {
+    const response = await this.#send(this.#repo(`/tarball/${commit}`), {
+      headers: {
+        accept: "application/vnd.github+json",
+        "x-github-api-version": "2022-11-28",
+        "user-agent": "kiwi",
+        authorization: await this.#authorization(),
+      },
+    });
+    if (response.status !== 200 || response.body === null) {
+      await response.body?.cancel();
+      throw new ForgeError(
+        `GitHub answered the archive of ${commit} with ${response.status}`,
+        response.status,
+      );
+    }
+    yield* extractArchive(response.body, want);
   }
 
   async pull(number: number): Promise<PullRequest> {
@@ -318,7 +430,21 @@ export class ForgeClient {
     return first === undefined ? null : pullOf(first);
   }
 
+  /**
+   * Posts a completed check run. GitHub takes at most 65,535 characters of summary and of
+   * text, and 50 annotations a request: what does not fit is cut with a notice saying so.
+   */
   async createCheckRun(run: CheckRun): Promise<void> {
+    const cut = (value: string): string => {
+      if (value.length <= CHECK_TEXT_MAX) {
+        return value;
+      }
+      const notice = "\n\n(The rest is cut: a check run shows at most 65,535 characters.)";
+      return value.slice(0, CHECK_TEXT_MAX - notice.length) + notice;
+    };
+    const extra = run.annotations.length - CHECK_ANNOTATIONS_MAX;
+    const summary =
+      extra > 0 ? `${run.summary}\n\n${extra} more annotations are not shown.` : run.summary;
     await this.#post(
       "/check-runs",
       {
@@ -327,10 +453,10 @@ export class ForgeClient {
         status: "completed",
         conclusion: run.conclusion,
         output: {
-          title: run.title,
-          summary: run.summary,
-          ...(run.text === undefined ? {} : { text: run.text }),
-          annotations: run.annotations.slice(0, 50),
+          title: run.title.slice(0, 255),
+          summary: cut(summary),
+          ...(run.text === undefined ? {} : { text: cut(run.text) }),
+          annotations: run.annotations.slice(0, CHECK_ANNOTATIONS_MAX),
         },
       },
       z.unknown(),

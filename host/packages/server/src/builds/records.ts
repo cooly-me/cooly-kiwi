@@ -1,9 +1,8 @@
-import { PortError, assertCorpusName, fromUtf8 } from "@kiwi/ports";
+import { PortError, assertCorpusName } from "@kiwi/ports";
 import { z } from "zod";
 import { readSettings } from "../settings.js";
-import { BLOB_LAYOUT } from "../snapshots.js";
+import { governanceFiles } from "../snapshots.js";
 import type { BuildContext } from "./deps.js";
-import { manifestBytes } from "./publish.js";
 
 /**
  * Record corpora, declared in the knowledge repository's `kiwi.toml` and governed by its
@@ -69,23 +68,12 @@ export interface ServedGovernance {
   readonly records: ReadonlyMap<string, RecordCorpus>;
 }
 
-const filesSchema = z.record(z.string(), z.string());
-
 export async function servedGovernance(context: BuildContext): Promise<ServedGovernance | null> {
   const head = await context.coordinatorOf(context.corpus).head();
   if (head === null) {
     return null;
   }
-  const cached = await context.deps.blobs.get(BLOB_LAYOUT.governance(head.manifest));
-  let files: Readonly<Record<string, string>>;
-  const parsed = cached === null ? null : filesSchema.safeParse(JSON.parse(fromUtf8(cached)));
-  if (parsed?.success === true) {
-    files = parsed.data;
-  } else {
-    files = context.deps.engine.build.manifestInfo(
-      await manifestBytes(context, head.manifest),
-    ).governanceFiles;
-  }
+  const files = await governanceFiles(context.deps.blobs, context.deps.engine, head);
   let records: ReadonlyMap<string, RecordCorpus>;
   try {
     records = recordCorpora(readSettings(files[".kiwi/kiwi.toml"] ?? "").records, context.corpus);

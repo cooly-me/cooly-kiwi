@@ -79,6 +79,9 @@ export class FakeGitHub {
   readonly requests: string[] = [];
   /** A recursive tree listing answers `truncated`, so it is walked subtree by subtree. */
   truncate = false;
+  /** The next requests answered 429, with `retry-after` seconds. */
+  rateLimited = 0;
+  retryAfter = 1;
   #tick = 0;
 
   constructor(repository = "acme/knowledge") {
@@ -341,6 +344,13 @@ export class FakeGitHub {
       return json({ message: "Bad credentials" }, 401);
     }
     this.requests.push(`${request.method} ${url.pathname}`);
+    if (this.rateLimited > 0) {
+      this.rateLimited -= 1;
+      return new Response(JSON.stringify({ message: "rate limited" }), {
+        status: 429,
+        headers: { "content-type": "application/json", "retry-after": String(this.retryAfter) },
+      });
+    }
     const prefix = `/repos/${this.owner}/${this.repo}`;
     if (!url.pathname.startsWith(prefix)) {
       return json({ message: "Not Found" }, 404);
@@ -432,16 +442,40 @@ export class FakeGitHub {
               ? "behind"
               : "diverged";
       const fork = headLine.find((sha) => baseLine.includes(sha)) ?? null;
-      const commits = headLine
-        .slice(0, fork === null ? headLine.length : headLine.indexOf(fork))
-        .reverse();
+      if (fork === null) {
+        // GitHub answers 404 for commits with no common ancestor.
+        return json({ message: "No common ancestor between the commits." }, 404);
+      }
+      const all = headLine.slice(0, headLine.indexOf(fork)).reverse();
+      const perPage = Number(url.searchParams.get("per_page") ?? "250");
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const commits = all.slice((page - 1) * perPage, page * perPage);
       const before = this.files(this.commits.get(base)?.tree ?? "");
       const after = this.files(this.commits.get(head)?.tree ?? "");
       const files = [...new Set([...before.keys(), ...after.keys()])]
         .filter((p) => before.get(p) !== after.get(p))
         .sort()
         .map((filename) => ({ filename }));
-      return json({ status, commits: commits.map((sha) => ({ sha })), files });
+      return json({
+        status,
+        total_commits: all.length,
+        commits: commits.map((sha) => ({ sha })),
+        files,
+      });
+    }
+    if ((match = /^\/tarball\/([0-9a-f]{40})$/.exec(path)) !== null) {
+      const commit = this.commits.get(match[1] ?? "");
+      if (commit === undefined) {
+        return json({ message: "Not Found" }, 404);
+      }
+      const top = `${this.owner}-${this.repo}-${(match[1] ?? "").slice(0, 7)}`;
+      const entries: [string, Uint8Array][] = [];
+      for (const [file, sha] of this.files(commit.tree)) {
+        entries.push([`${top}/${file}`, this.blobs.get(sha) ?? new Uint8Array()]);
+      }
+      return new Response(gzip(tar(entries, `${match[1] ?? ""}`)), {
+        headers: { "content-type": "application/x-gzip" },
+      });
     }
     if (path === "/git/blobs" && request.method === "POST") {
       return json({ sha: this.#blob(unbase64(String(body?.content ?? ""))) }, 201);
@@ -536,4 +570,67 @@ export class FakeGitHub {
     }
     return json({ message: `the fake GitHub does not serve ${request.method} ${path}` }, 404);
   }
+}
+
+function header(name: string, size: number, type: string): Uint8Array {
+  const out = new Uint8Array(512);
+  const put = (text: string, at: number, length: number): void => {
+    out.set(new TextEncoder().encode(text).subarray(0, length), at);
+  };
+  put(name, 0, 100);
+  put("0000644\0", 100, 8);
+  put("0000000\0", 108, 8);
+  put("0000000\0", 116, 8);
+  put(`${size.toString(8).padStart(11, "0")}\0`, 124, 12);
+  put("00000000000\0", 136, 12);
+  put("        ", 148, 8);
+  put(type, 156, 1);
+  put("ustar\0", 257, 6);
+  put("00", 263, 2);
+  const sum = out.reduce((total, byte) => total + byte, 0);
+  put(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8);
+  return out;
+}
+
+function padded(bytes: Uint8Array): Uint8Array[] {
+  const rest = (512 - (bytes.byteLength % 512)) % 512;
+  return [bytes, new Uint8Array(rest)];
+}
+
+function pax(key: string, value: string): Uint8Array {
+  const body = ` ${key}=${value}\n`;
+  let length = body.length + 1;
+  while (`${length}${body}`.length !== length) {
+    length = `${length}${body}`.length;
+  }
+  return new TextEncoder().encode(`${length}${body}`);
+}
+
+/** A tar archive as GitHub makes them: a PAX global header, then the files. */
+function tar(entries: readonly [string, Uint8Array][], commit: string): Uint8Array<ArrayBuffer> {
+  const parts: Uint8Array[] = [];
+  const global = pax("comment", commit);
+  parts.push(header("pax_global_header", global.byteLength, "g"), ...padded(global));
+  for (const [name, bytes] of entries) {
+    if (name.length > 100) {
+      const record = pax("path", name);
+      parts.push(header("PaxHeader", record.byteLength, "x"), ...padded(record));
+    }
+    parts.push(header(name, bytes.byteLength, "0"), ...padded(bytes));
+  }
+  parts.push(new Uint8Array(1024));
+  const out = new Uint8Array(parts.reduce((sum, part) => sum + part.byteLength, 0));
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.byteLength;
+  }
+  return out;
+}
+
+/** Gzips bytes as a stream. */
+function gzip(bytes: Uint8Array<ArrayBuffer>): ReadableStream<Uint8Array> {
+  return new Blob([bytes])
+    .stream()
+    .pipeThrough(new CompressionStream("gzip") as ReadableWritablePair<Uint8Array, Uint8Array>);
 }

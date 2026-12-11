@@ -156,11 +156,13 @@ the network once its shard is warm.
 ## Snapshots: manifest and segments
 
 A snapshot is a **manifest** plus immutable **segments**, all content-addressed in the blob
-store, under `manifests/<id>` and `segments/<id>.seg` (`BLOB_LAYOUT` in the server, which also
-keeps each manifest's governance files beside it, so a request never reads a manifest to
-learn who may call). Engine ids are BLAKE3; a key ending in a bare hex digest is one the
-blob store and the shard check as SHA-256, so segment keys carry a suffix and the engine
-checks a segment's structure as it reads it.
+store, under `manifests/<id>` and `segments/<id>.seg` (`BLOB_LAYOUT` in the server). Engine
+ids are the BLAKE3 of the bytes, and every reader checks them: a shard hashes a segment as
+it hydrates it, the server hashes a manifest before decoding it. The blob store's
+verification is explicit per key family: `<…>/<64 hex>.seg` is BLAKE3, a bare `<…>/<64 hex>`
+SHA-256. A snapshot's governance files are kept as JSON under `governance/<SHA-256 of it>`,
+and the pointer that publishes the snapshot names that hash, so a request reads them
+(checked) and never reads a manifest to learn who may call.
 
 - **Segments** hold a group of whole documents, sorted by path: the document and atom
   tables (L0, L1, token counts, chain hash), L2 bodies compressed per block
@@ -215,7 +217,12 @@ durable job with id `<corpus>/<commit>` (`<corpus>/<commit>/g<generation>` when 
 race and builds again on the newer head, `<corpus>/<commit>/<hour>` when the reconcile tick
 retries a failed one), in steps whose outputs are keys: `plan` (the tree, the governance
 and the engine's plan, kept in the job's scratch in the blob store), `compile-<n>` (64
-documents a step), `embed`, `assemble`, `hydrate`, `publish`, `activate` and `follow`.
+documents a step; a build of many documents reads the commit's archive in one
+`compile-archive` step instead of one request per blob), `embed`, `assemble`, `hydrate`,
+`publish`, `activate` and `follow`. The lease is renewed on a timer inside every step and
+once more when it ends: a step that lost it fails and is retried, taking the lease again,
+so nothing is written as if it were still held. A build pins the compiled documents it
+will read until it ends, so garbage collection keeps them.
 
 1. **Diff**: read the commit's tree (with the forge credentials); compare blob shas with the
    served manifest. A truncated tree is walked subtree by subtree.
@@ -239,30 +246,38 @@ documents a step), `embed`, `assemble`, `hydrate`, `publish`, `activate` and `fo
    has, its outgoing edges and its glossary terms; `review-overdue` rescans the
    manifest's `review_by` dates each snapshot. Lint never blocks publishing.
 6. **Publish**: write the manifest, hydrate the shards, move the pointer forward only to a
-   descendant of the served commit (its lineage from the forge's comparison), then activate
-   the shards at the pointer's generation. A force-push re-roots explicitly, and only to the
-   commit the branch points at; a build of a commit the branch has moved past publishes
-   nothing. A merge is started when due, a backfill when vectors are missing, and every open
+   descendant of the served commit (its lineage from the forge's comparison, every page of
+   it), then activate the shards at the pointer's generation, in one step that hydrates
+   whatever a shard lacks first. A served snapshot that is no longer the one the build
+   planned on (another commit, or the same commit rebuilt by a merge or a backfill) starts
+   the build again on it. A force-push re-roots explicitly, and only to the commit the
+   branch points at (commits with no common ancestor too); a build of a commit the branch
+   has moved past publishes nothing. A merge is started when due, a backfill when vectors are missing, and every open
    pull request is checked again on the new base.
 7. **Reconcile**: a scheduled tick (every five minutes) compares the forge head with the
    served commit and rebuilds a lost signal; it starts a backfill of a snapshot missing
    vectors (so vectors return once the AI gate lets backfills through), flushes record
-   memtables, and runs the deployment's reconcile hooks.
+   memtables, activates the served manifest on any shard behind its pointer's generation,
+   and runs the deployment's reconcile hooks.
 8. **GC**: mark-and-sweep (daily) over manifests within retention (default one year, so
-   `@rev` citations resolve), the served one, and the base of every open pull request's
-   check; live are their governance files, segments and documents' compiled forms. A key
-   is deleted only when it is still unreferenced at a collection at least a day after the
-   first that found it, so what a running build, check, proposal or reconcile session
-   wrote before publishing is never taken from it.
+   `@rev` citations resolve), the served one, the base of every open pull request's check,
+   and the pins of running builds; live are their governance files, segments and
+   documents' compiled forms. A key is deleted only when it is still unreferenced at a
+   collection at least a day after the first that found it (a week for check results), so
+   what a running build, check, proposal or reconcile session wrote before it is referenced
+   is never taken from it. The sweep streams: prefixes are listed page by page and merged
+   in key order with the previous collection's first sightings, kept as pages too.
 9. **Governance**: a policy or principals change is a new manifest only; a KIWIOWNERS
    change recompiles documents whose defaults changed; a config change rebuilds fully,
    fanned out in batches, while the old snapshot serves.
 
 **PR checks** are keyed by `(head tree, base manifest)`: full-corpus lint, key checks and
 `kiwi policy test` on the head merged with the current base (GitHub's test merge commit),
-posted as the `kiwi` check run on the head. A check fails on invalid governance, documents
-that do not compile, duplicate ids, failing policy tests and new lint errors; existing
-findings are annotated, never held against the pull request. Each open pull request keeps
+posted as the `kiwi` check run on the head, each finding annotated at its atom's line. A
+check fails on invalid governance, documents that do not compile, duplicate ids, failing
+policy tests and new lint errors; existing findings are annotated, never held against the
+pull request. What exceeds a check run (65,535 characters of summary or text, 50
+annotations) is cut with a notice. Each open pull request keeps
 a record of its latest check's base, which GC keeps; a closed one drops it.
 **Proposals** (`kiwi_propose`) are planned by the engine on the caller's view: every touched
 file is cut to the sections the caller reads, the changes apply there, permissions are
@@ -274,7 +289,10 @@ change is written through the forge's API (blobs, a tree on the base's, a commit
 `Proposed-by:` trailer, a branch, a pull request), keeping today's behaviour: a draft with
 `kiwi:owner-review` when hidden content conflicts (and the owners of the files in conflict
 requested one by one), look-up before retry, and fail-closed diffs (the commit must change
-the planned files and nothing else before the branch exists).
+the planned files and nothing else before the branch exists). The conflicts are the call's
+audit `note`, kept by the corpus coordinator only; the call's record carries `note_mac`
+(HMAC-SHA-256 of the note under a nonce kept beside it), `kiwi.proposal.opened` counts them,
+and a failure whose cause may concern hidden content is logged as the bare fact.
 
 ## Record corpora
 
@@ -289,8 +307,12 @@ directory). A body is one call: `write` (upserts and deletes), `begin`, `put`, `
 - Records compile through the shared compile cache into the memtable of the corpus's
   shard 0 (SQLite) and are searchable as soon as they are embedded, which the ingest call
   does at once; a background flush (batched by minute and keyed by the corpus's pointer
-  generation, chained while records keep arriving) turns them into a segment, publishes it
-  and drops the rows it holds.
+  generation, at most 2,000 rows each, chained while records keep arriving) turns them into
+  a segment, publishes it and drops the rows it holds. A record whose ids another record
+  holds is refused at ingest (against the served records and the call's earlier records),
+  and a flush refuses and drops one that arrived concurrently, so it never blocks the rest.
+- Over RPC the caller is checked against the deny-list, and a session's calls must come
+  from the principal that began it.
 - A **reconcile session** (`begin`, `put`…, `commit(count, version)`) deletes absent records
   only when complete and counted; an empty set or more than `max_rows` is refused.
 - Paths must fall under the corpus's declared prefixes; frontmatter `access:` is refused.
@@ -337,9 +359,9 @@ complete when it passes every suite.
 
 | Port | Contract | Cloudflare | Node |
 | --- | --- | --- | --- |
-| `BlobStore` | immutable content-addressed objects; range reads; conditional put; list by prefix; delete for GC | R2 | filesystem or S3 |
+| `BlobStore` | immutable content-addressed objects (verified per key family: BLAKE3 or SHA-256); range reads; conditional put; list by prefix; delete for GC | R2 | filesystem or S3 |
 | `ShardHost` | addressable single-threaded shard actors per `(corpus, shard)`: query phases, hydrate, memtable ingest, audit batch append | Durable Object `ShardDO` (SQLite) | in-process actors, one SQLite file per shard |
-| `CorpusCoordinator` | write lease, pointer CAS with lineage, commit → manifest, lint state, feedback, token hashes, deny-list, single-use claims (replay guards), audit anchors | Durable Object `CorpusDO` | SQLite |
+| `CorpusCoordinator` | write lease, pointer CAS with lineage (naming the governance's hash), commit → manifest, lint state, feedback, token hashes, deny-list, single-use claims (replay guards), audit anchors, audit notes | Durable Object `CorpusDO` | SQLite |
 | `JobRunner` | durable, idempotent jobs by id with retried steps; step outputs are hashes and keys | Workflows | SQLite job table and a worker loop |
 | `EventBus` | at-least-once topics with one consumer per destination | Queues | SQLite outbox |
 | `Scheduler` | periodic ticks | cron triggers | intervals |
@@ -537,6 +559,10 @@ Connect** (`apps/connect`, a Worker and a Durable Object):
 3. **Sign-in**: Connect performs the GitHub code exchange (the App's client secret lives
    there) and returns a signed identity assertion (GitHub id, verified email, audience the
    deployment, five minutes).
+
+Builds, checks and proposals honour GitHub's rate limits: a short wait (`retry-after`, or
+until `x-ratelimit-reset`, with a margin that grows per attempt) is sat out in the request,
+a longer one fails the step, which the job retries later.
 
 Registration has no web page: `npx kiwi connect` runs GitHub's device flow to prove the
 person administers the installation, then registers the deployment's URL and public key.

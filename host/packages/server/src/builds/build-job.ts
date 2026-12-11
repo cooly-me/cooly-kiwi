@@ -9,7 +9,7 @@ import {
 import { z } from "zod";
 import { BLOB_LAYOUT } from "../snapshots.js";
 import { BlockCache } from "./blocks.js";
-import { JOB_KINDS, type BuildContext } from "./deps.js";
+import { JOB_KINDS, type BuildContext, type Heartbeat } from "./deps.js";
 import {
   activate,
   hydrate,
@@ -45,6 +45,8 @@ import {
 const COMPILE_BATCH = 64;
 /** Passages embedded per call. */
 const EMBED_BATCH = 64;
+/** Documents a build compiles from the commit's archive instead of blob by blob. */
+export const ARCHIVE_THRESHOLD = 200;
 
 const buildInput = z.object({ commit: z.string().regex(/^[0-9a-f]{40}$/) });
 
@@ -60,6 +62,7 @@ interface BuildState {
 
 const assembled = z.object({
   manifest: z.string(),
+  governance: z.string(),
   mergeDue: z.boolean(),
   vectorsMissing: z.number(),
   lintErrors: z.number(),
@@ -94,32 +97,56 @@ export async function readTree(
   return { tree, governance };
 }
 
-/** Compiles the planned documents the cache lacks; answers `[hits, misses]`. */
+/**
+ * Compiles the planned documents the cache lacks; answers `[hits, misses]`. With
+ * `archive`, when at least that many are missing, their text comes from the commit's
+ * archive (one download) instead of one request per blob.
+ */
 export async function compileMissing(
   context: BuildContext,
   entries: BuildPlan["compile"],
   kiwiToml: string | null,
+  options: {
+    readonly beat?: Heartbeat;
+    readonly archive?: { commit: string; threshold: number };
+  } = {},
 ): Promise<[number, number]> {
   const { blobs, engine } = context.deps;
-  let hits = 0;
-  let misses = 0;
+  const missing: BuildPlan["compile"][number][] = [];
   for (const entry of entries) {
-    const key = BLOB_LAYOUT.compiled(entry.key);
-    if ((await blobs.head(key)) !== null) {
-      hits += 1;
-      continue;
+    options.beat?.check();
+    if ((await blobs.head(BLOB_LAYOUT.compiled(entry.key))) === null) {
+      missing.push(entry);
     }
-    const bytes = await (await context.forge()).blob(entry.blob);
+  }
+  const compileOne = async (entry: BuildPlan["compile"][number], bytes: Uint8Array) => {
     let doc: Uint8Array;
     try {
       doc = engine.build.compile(entry.path, bytes, entry.defaults, kiwiToml);
     } catch (error) {
       throw new NonRetryableError(error instanceof Error ? error.message : String(error));
     }
-    await blobs.put(key, doc, { ifAbsent: true });
-    misses += 1;
+    await blobs.put(BLOB_LAYOUT.compiled(entry.key), doc, { ifAbsent: true });
+  };
+  const forge = await context.forge();
+  let pending = missing;
+  if (options.archive !== undefined && missing.length >= options.archive.threshold) {
+    const wanted = new Map(missing.map((entry) => [entry.path, entry]));
+    for await (const file of forge.archive(options.archive.commit, (path) => wanted.has(path))) {
+      options.beat?.check();
+      const entry = wanted.get(file.path);
+      if (entry !== undefined) {
+        await compileOne(entry, file.bytes);
+        wanted.delete(file.path);
+      }
+    }
+    pending = [...wanted.values()];
   }
-  return [hits, misses];
+  for (const entry of pending) {
+    options.beat?.check();
+    await compileOne(entry, await forge.blob(entry.blob));
+  }
+  return [entries.length - missing.length, missing.length];
 }
 
 /** The compiled documents of a plan, from the compile cache. */
@@ -145,6 +172,7 @@ export async function compiledDocs(
 export async function embedPassages(
   context: BuildContext,
   passages: readonly Passage[],
+  beat?: Heartbeat,
 ): Promise<{ vectors: Uint8Array; missing: number }> {
   const embedder = context.deps.embedder;
   if (embedder === null || passages.length === 0) {
@@ -153,6 +181,7 @@ export async function embedPassages(
   const parts: Uint8Array[] = [];
   let done = 0;
   for (let at = 0; at < passages.length; at += EMBED_BATCH) {
+    beat?.check();
     const batch = passages.slice(at, at + EMBED_BATCH);
     const result = await embedder.port.embed(
       batch.map((p) => p.text),
@@ -169,6 +198,12 @@ export async function embedPassages(
   return { vectors: concatVectors(parts), missing: passages.length - done };
 }
 
+/** The keys a running build needs kept: garbage collection treats them as live. */
+export interface Pin {
+  readonly at: number;
+  readonly keys: readonly string[];
+}
+
 async function runBuild(context: BuildContext, input: JsonValue, job: JobContext): Promise<string> {
   const parsed = buildInput.safeParse(input);
   if (!parsed.success) {
@@ -179,147 +214,189 @@ async function runBuild(context: BuildContext, input: JsonValue, job: JobContext
   const scratch = context.scratch(job.id);
   const stateKey = `${scratch}state.json`;
   const vectorsKey = `${scratch}vectors.bin`;
+  const pinKey = context.pin(job.id);
   const coordinator = context.coordinatorOf(context.corpus);
+  const corpus = context.corpus;
 
-  const planned = await job.step("plan", async () => {
-    const lease = await context.lease(context.corpus, job.id);
-    const head = await coordinator.head();
-    if (head?.commit === commit) {
-      await coordinator.releaseLease(lease);
-      return "served";
-    }
-    const { tree, governance } = await readTree(context, commit);
-    try {
-      engine.governance(governance);
-    } catch (error) {
-      throw new NonRetryableError(
-        `invalid governance: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-    const previous = head === null ? null : await manifestBytes(context, head.manifest);
-    const plan = engine.build.plan(previous, {
-      tree,
-      governance,
-      embedder: context.embedderSpec(),
-    });
-    const state: BuildState = {
-      commit,
-      from: head?.commit ?? null,
-      previous: head?.manifest ?? null,
-      governance,
-      plan,
-      asOf: context.today(),
-    };
-    await writeJson(context, stateKey, state);
-    return stepJson({ compile: plan.compile.length, reuse: plan.reuse });
-  });
+  const planned = await job.step("plan", () =>
+    context.holding(
+      corpus,
+      job.id,
+      async () => {
+        const head = await coordinator.head();
+        if (head?.commit === commit) {
+          return "served";
+        }
+        const { tree, governance } = await readTree(context, commit);
+        try {
+          engine.governance(governance);
+        } catch (error) {
+          throw new NonRetryableError(
+            `invalid governance: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        const previous = head === null ? null : await manifestBytes(context, head.manifest);
+        const plan = engine.build.plan(previous, {
+          tree,
+          governance,
+          embedder: context.embedderSpec(),
+        });
+        const state: BuildState = {
+          commit,
+          from: head?.commit ?? null,
+          previous: head?.manifest ?? null,
+          governance,
+          plan,
+          asOf: context.today(),
+        };
+        await writeJson(context, stateKey, state);
+        const pin: Pin = {
+          at: context.deps.clock.now(),
+          keys: plan.compile.map((entry) => BLOB_LAYOUT.compiled(entry.key)),
+        };
+        await writeJson(context, pinKey, pin);
+        return stepJson({ compile: plan.compile.length, reuse: plan.reuse });
+      },
+      { release: (outcome) => outcome === "served" },
+    ),
+  );
   if (planned === "served") {
     return "served";
   }
   const state = await readJson<BuildState>(context, stateKey);
   const kiwiToml = state.governance[".kiwi/kiwi.toml"] ?? null;
+  const threshold = context.deps.archiveThreshold ?? ARCHIVE_THRESHOLD;
 
-  for (let at = 0, batch = 0; at < state.plan.compile.length; at += COMPILE_BATCH, batch += 1) {
-    const entries = state.plan.compile.slice(at, at + COMPILE_BATCH);
-    await job.step(`compile-${batch}`, async () => {
-      await context.lease(context.corpus, job.id);
-      const [hits, misses] = await compileMissing(context, entries, kiwiToml);
-      return stepJson({ hits, misses });
-    });
+  if (state.plan.compile.length >= threshold) {
+    // A large build (a first build, a configuration change) reads the commit's archive.
+    await job.step("compile-archive", () =>
+      context.holding(corpus, job.id, async (beat) => {
+        const [hits, misses] = await compileMissing(context, state.plan.compile, kiwiToml, {
+          beat,
+          archive: { commit, threshold },
+        });
+        return stepJson({ hits, misses });
+      }),
+    );
+  } else {
+    for (let at = 0, batch = 0; at < state.plan.compile.length; at += COMPILE_BATCH, batch += 1) {
+      const entries = state.plan.compile.slice(at, at + COMPILE_BATCH);
+      await job.step(`compile-${batch}`, () =>
+        context.holding(corpus, job.id, async (beat) => {
+          const [hits, misses] = await compileMissing(context, entries, kiwiToml, { beat });
+          return stepJson({ hits, misses });
+        }),
+      );
+    }
   }
 
-  await job.step("embed", async () => {
-    const spec = context.embedderSpec();
-    if (spec === null) {
-      return stepJson({ passages: 0 });
-    }
-    const docs = await compiledDocs(context, state.plan.compile);
-    const passages = docs.flatMap((doc) => engine.build.passages(doc, state.governance, spec));
-    const { vectors, missing } = await embedPassages(context, passages);
-    await blobs.put(vectorsKey, vectors);
-    return stepJson({ passages: passages.length, missing });
-  });
+  await job.step("embed", () =>
+    context.holding(corpus, job.id, async (beat) => {
+      const spec = context.embedderSpec();
+      if (spec === null) {
+        return stepJson({ passages: 0 });
+      }
+      const docs = await compiledDocs(context, state.plan.compile);
+      const passages = docs.flatMap((doc) => engine.build.passages(doc, state.governance, spec));
+      const { vectors, missing } = await embedPassages(context, passages, beat);
+      await blobs.put(vectorsKey, vectors);
+      return stepJson({ passages: passages.length, missing });
+    }),
+  );
 
   const result = assembled.parse(
     JSON.parse(
-      await job.step("assemble", async () => {
-        await context.lease(context.corpus, job.id);
-        const docs = await compiledDocs(context, state.plan.compile);
-        const vectors = (await blobs.get(vectorsKey)) ?? new Uint8Array();
-        const previous =
-          state.previous === null ? null : await manifestBytes(context, state.previous);
-        const out = await new BlockCache(blobs).run((read) =>
-          engine.build.assemble(
-            {
-              source: "git",
-              commit,
-              asOf: state.asOf,
-              full: state.plan.full,
-              governance: state.governance,
-              files: state.plan.files,
-              docs: state.plan.compile.map((entry) => ({ blob: entry.blob, key: entry.key })),
-              removed: state.plan.removed,
-              recordPrefixes: null,
-              embedder: context.embedderSpec(),
-            },
-            previous,
-            docs,
-            vectors,
-            read,
-          ),
-        );
-        if (out.manifest === null || out.manifestId === null) {
-          throw new NonRetryableError(`duplicate ids: ${out.keyConflicts.join("; ")}`);
-        }
-        const info = await storeSnapshot(context, {
-          segment: out.segment,
-          segmentId: out.segmentId,
-          manifest: out.manifest,
-          manifestId: out.manifestId,
-        });
-        return stepJson({
-          manifest: info.id,
-          mergeDue: out.mergeDue,
-          vectorsMissing: out.vectorsMissing,
-          lintErrors: info.lint.errors,
-          lintAdded: out.lintAdded.length,
-        });
-      }),
+      await job.step("assemble", () =>
+        context.holding(corpus, job.id, async () => {
+          const docs = await compiledDocs(context, state.plan.compile);
+          const vectors = (await blobs.get(vectorsKey)) ?? new Uint8Array();
+          const previous =
+            state.previous === null ? null : await manifestBytes(context, state.previous);
+          const out = await new BlockCache(blobs).run((read) =>
+            engine.build.assemble(
+              {
+                source: "git",
+                commit,
+                asOf: state.asOf,
+                full: state.plan.full,
+                governance: state.governance,
+                files: state.plan.files,
+                docs: state.plan.compile.map((entry) => ({ blob: entry.blob, key: entry.key })),
+                removed: state.plan.removed,
+                recordPrefixes: null,
+                embedder: context.embedderSpec(),
+              },
+              previous,
+              docs,
+              vectors,
+              read,
+            ),
+          );
+          if (out.manifest === null || out.manifestId === null) {
+            throw new NonRetryableError(`duplicate ids: ${out.keyConflicts.join("; ")}`);
+          }
+          const stored = await storeSnapshot(context, {
+            segment: out.segment,
+            segmentId: out.segmentId,
+            manifest: out.manifest,
+            manifestId: out.manifestId,
+          });
+          return stepJson({
+            manifest: stored.info.id,
+            governance: stored.governance,
+            mergeDue: out.mergeDue,
+            vectorsMissing: out.vectorsMissing,
+            lintErrors: stored.info.lint.errors,
+            lintAdded: out.lintAdded.length,
+          });
+        }),
+      ),
     ) as unknown,
   );
   const info = engine.build.manifestInfo(await manifestBytes(context, result.manifest));
   const segments = info.segments.map((segment) => segment.id);
 
-  await job.step("hydrate", async () =>
-    stepJson({ bytes: await hydrate(context, context.corpus, segments) }),
+  // Shards load the new segments before the pointer moves, so the switch is quick.
+  await job.step("hydrate", () =>
+    context.holding(corpus, job.id, async () =>
+      stepJson({ bytes: await hydrate(context, corpus, segments) }),
+    ),
   );
 
-  const published = await job.step("publish", async () => {
-    const lease = await context.lease(context.corpus, job.id);
-    const outcome = await publishCommit(context, lease, {
-      from: state.from,
-      commit,
-      manifest: result.manifest,
-    });
-    await coordinator.releaseLease(lease);
-    switch (outcome.outcome) {
-      case "published":
-        return stepJson({
-          generation: outcome.pointer.generation,
-          rerooted: outcome.rerooted,
+  const published = await job.step("publish", () =>
+    context.holding(
+      corpus,
+      job.id,
+      async (beat) => {
+        const outcome = await publishCommit(context, beat.lease, {
+          from: state.from,
+          base: state.previous,
+          commit,
+          manifest: result.manifest,
+          governance: result.governance,
         });
-      case "superseded":
-        return stepJson({ superseded: true });
-      case "moved": {
-        // The lease lapsed and another job published meanwhile: build again on the new head.
-        const retry = `${context.corpus}/${commit}/g${outcome.head?.generation ?? 0}`;
-        if (retry !== job.id) {
-          await context.deps.jobs.start(JOB_KINDS.build, retry, { commit });
+        switch (outcome.outcome) {
+          case "published":
+            return stepJson({
+              generation: outcome.pointer.generation,
+              rerooted: outcome.rerooted,
+            });
+          case "superseded":
+            return stepJson({ superseded: true });
+          case "moved": {
+            // Another writer published meanwhile (a lease that lapsed, a backfill or merge
+            // of the served commit): build again on the new head.
+            const retry = `${corpus}/${commit}/g${outcome.head?.generation ?? 0}`;
+            if (retry !== job.id) {
+              await context.deps.jobs.start(JOB_KINDS.build, retry, { commit });
+            }
+            return stepJson({ restarted: retry });
+          }
         }
-        return stepJson({ restarted: retry });
-      }
-    }
-  });
+      },
+      { release: true },
+    ),
+  );
   const publication = z
     .object({
       generation: z.number().optional(),
@@ -330,7 +407,7 @@ async function runBuild(context: BuildContext, input: JsonValue, job: JobContext
     .parse(JSON.parse(published) as unknown);
   if (publication.generation === undefined) {
     await job.step("clean", async () => {
-      await blobs.delete([stateKey, vectorsKey]);
+      await blobs.delete([stateKey, vectorsKey, pinKey]);
       return "cleaned";
     });
     return publication.restarted === undefined
@@ -339,8 +416,9 @@ async function runBuild(context: BuildContext, input: JsonValue, job: JobContext
   }
   const generation = publication.generation;
 
+  // Hydrates whatever a shard lacks and activates, in one step a retry runs again whole.
   await job.step("activate", async () => {
-    await activate(context, context.corpus, result.manifest, generation, segments);
+    await activate(context, corpus, result.manifest, generation, segments);
     return "activated";
   });
 
@@ -364,19 +442,17 @@ async function runBuild(context: BuildContext, input: JsonValue, job: JobContext
       });
     }
     if (result.mergeDue) {
-      await context.deps.jobs.start(JOB_KINDS.merge, `merge/${context.corpus}/${result.manifest}`, {
-        corpus: context.corpus,
+      await context.deps.jobs.start(JOB_KINDS.merge, `merge/${corpus}/${result.manifest}`, {
+        corpus,
       });
     }
     if (result.vectorsMissing > 0 || state.plan.refresh.length > 0) {
-      await context.deps.jobs.start(
-        JOB_KINDS.backfill,
-        `backfill/${context.corpus}/${result.manifest}`,
-        { corpus: context.corpus },
-      );
+      await context.deps.jobs.start(JOB_KINDS.backfill, `backfill/${corpus}/${result.manifest}`, {
+        corpus,
+      });
     }
     await recheckOpenPulls(context, result.manifest);
-    await blobs.delete([stateKey, vectorsKey]);
+    await blobs.delete([stateKey, vectorsKey, pinKey]);
     return "followed";
   });
   return `published ${result.manifest}`;
@@ -432,6 +508,7 @@ export function buildJob(context: BuildContext): JobDefinition {
             error: message.slice(0, 2000),
           });
           await releaseHeld(context, context.corpus, job.id);
+          await context.deps.blobs.delete([context.pin(job.id)]);
           return "reported";
         });
         throw error;

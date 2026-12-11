@@ -10,7 +10,6 @@ import { embedPassages, releaseHeld } from "./build-job.js";
 import { JOB_KINDS, type BuildContext } from "./deps.js";
 import {
   activate,
-  hydrate,
   manifestBytes,
   readJson,
   republish,
@@ -42,28 +41,14 @@ function corpusOf(input: JsonValue): string {
   return parsed.data.corpus;
 }
 
-/** Runs `fn` holding the corpus lease, given up when it ends. */
-async function leased<T>(
-  context: BuildContext,
-  corpus: string,
-  holder: string,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const lease = await context.lease(corpus, holder);
-  try {
-    return await fn();
-  } finally {
-    await context.coordinatorOf(corpus).releaseLease(lease);
-  }
-}
-
 const rewritten = z.object({
   manifest: z.string(),
+  governance: z.string(),
   base: z.string(),
   generation: z.number(),
 });
 
-/** Hydrates, publishes as the same commit and activates a rewritten manifest. */
+/** Publishes a rewritten manifest as the same commit, then hydrates and activates it. */
 async function finish(
   context: BuildContext,
   job: JobContext,
@@ -74,21 +59,29 @@ async function finish(
     await manifestBytes(context, rewrite.manifest),
   );
   const segments = info.segments.map((s) => s.id);
-  await job.step("hydrate", async () =>
-    stepJson({ bytes: await hydrate(context, corpus, segments) }),
+  const published = await job.step("publish", () =>
+    context.holding(
+      corpus,
+      job.id,
+      async (beat) => {
+        const head = await context.coordinatorOf(corpus).head();
+        // Only while the snapshot it rewrote is still served.
+        if (head === null || head.manifest !== rewrite.base) {
+          return "0";
+        }
+        const pointer = await republish(
+          context,
+          corpus,
+          beat.lease,
+          head,
+          rewrite.manifest,
+          rewrite.governance,
+        );
+        return String(pointer?.generation ?? 0);
+      },
+      { release: true },
+    ),
   );
-  const published = await job.step("publish", async () => {
-    const lease = await context.lease(corpus, job.id);
-    const coordinator = context.coordinatorOf(corpus);
-    const head = await coordinator.head();
-    let generation = 0;
-    if (head !== null && head.manifest === rewrite.base) {
-      generation =
-        (await republish(context, corpus, lease, head, rewrite.manifest))?.generation ?? 0;
-    }
-    await coordinator.releaseLease(lease);
-    return String(generation);
-  });
   const generation = Number(published);
   if (generation === 0) {
     return "superseded";
@@ -103,34 +96,40 @@ async function finish(
 async function runMerge(context: BuildContext, input: JsonValue, job: JobContext): Promise<string> {
   const corpus = corpusOf(input);
   const merged = await job.step("merge", () =>
-    leased(context, corpus, job.id, async () => {
-      const head = await context.coordinatorOf(corpus).head();
-      if (head === null) {
-        return "nothing";
-      }
-      const manifest = await manifestBytes(context, head.manifest);
-      const info = context.deps.engine.build.manifestInfo(manifest);
-      if (info.segments.length <= 1) {
-        return "nothing";
-      }
-      const cache = new BlockCache(context.deps.blobs);
-      await cache.prefetch(info.segments);
-      const out = await cache.run((read) => context.deps.engine.build.merge(manifest, read));
-      if (out.manifest === null || out.manifestId === null) {
-        throw new Error("a merge produced no manifest");
-      }
-      await storeSnapshot(context, {
-        segment: out.segment,
-        segmentId: out.segmentId,
-        manifest: out.manifest,
-        manifestId: out.manifestId,
-      });
-      return stepJson({
-        manifest: out.manifestId,
-        base: head.manifest,
-        generation: head.generation,
-      });
-    }),
+    context.holding(
+      corpus,
+      job.id,
+      async () => {
+        const head = await context.coordinatorOf(corpus).head();
+        if (head === null) {
+          return "nothing";
+        }
+        const manifest = await manifestBytes(context, head.manifest);
+        const info = context.deps.engine.build.manifestInfo(manifest);
+        if (info.segments.length <= 1) {
+          return "nothing";
+        }
+        const cache = new BlockCache(context.deps.blobs);
+        await cache.prefetch(info.segments);
+        const out = await cache.run((read) => context.deps.engine.build.merge(manifest, read));
+        if (out.manifest === null || out.manifestId === null) {
+          throw new Error("a merge produced no manifest");
+        }
+        const stored = await storeSnapshot(context, {
+          segment: out.segment,
+          segmentId: out.segmentId,
+          manifest: out.manifest,
+          manifestId: out.manifestId,
+        });
+        return stepJson({
+          manifest: out.manifestId,
+          governance: stored.governance,
+          base: head.manifest,
+          generation: head.generation,
+        });
+      },
+      { release: true },
+    ),
   );
   if (merged === "nothing") {
     return "nothing to merge";
@@ -154,33 +153,38 @@ async function runBackfill(
   const scratch = context.scratch(job.id);
   const { blobs, engine } = context.deps;
   const planned = await job.step("plan", () =>
-    leased(context, corpus, job.id, async () => {
-      const head = await context.coordinatorOf(corpus).head();
-      if (head === null) {
-        return "nothing";
-      }
-      const manifest = await manifestBytes(context, head.manifest);
-      const info = engine.build.manifestInfo(manifest);
-      const tree = [
-        ...info.docs.map(([path, blob]): [string, string] => [`${path}.md`, blob]),
-        ...info.files.map(([path, blob]): [string, string] => [path, blob]),
-      ];
-      const plan = engine.build.plan(manifest, {
-        tree,
-        governance: info.governanceFiles,
-        embedder: spec,
-      });
-      if (plan.refresh.length === 0 && info.vectorsMissing === 0) {
-        return "nothing";
-      }
-      const state: BackfillState = {
-        base: head.manifest,
-        generation: head.generation,
-        refresh: plan.refresh,
-      };
-      await writeJson(context, `${scratch}state.json`, state);
-      return stepJson({ refresh: plan.refresh.length });
-    }),
+    context.holding(
+      corpus,
+      job.id,
+      async () => {
+        const head = await context.coordinatorOf(corpus).head();
+        if (head === null) {
+          return "nothing";
+        }
+        const manifest = await manifestBytes(context, head.manifest);
+        const info = engine.build.manifestInfo(manifest);
+        const tree = [
+          ...info.docs.map(([path, blob]): [string, string] => [`${path}.md`, blob]),
+          ...info.files.map(([path, blob]): [string, string] => [path, blob]),
+        ];
+        const plan = engine.build.plan(manifest, {
+          tree,
+          governance: info.governanceFiles,
+          embedder: spec,
+        });
+        if (plan.refresh.length === 0 && info.vectorsMissing === 0) {
+          return "nothing";
+        }
+        const state: BackfillState = {
+          base: head.manifest,
+          generation: head.generation,
+          refresh: plan.refresh,
+        };
+        await writeJson(context, `${scratch}state.json`, state);
+        return stepJson({ refresh: plan.refresh.length });
+      },
+      { release: true },
+    ),
   );
   if (planned === "nothing") {
     return "nothing to backfill";
@@ -208,24 +212,34 @@ async function runBackfill(
     return "embedder unavailable";
   }
   const written = await job.step("backfill", () =>
-    leased(context, corpus, job.id, async () => {
-      const manifest = await manifestBytes(context, state.base);
-      const vectors = (await blobs.get(`${scratch}vectors.bin`)) ?? new Uint8Array();
-      const out = await new BlockCache(blobs).run((read) =>
-        engine.build.backfill(manifest, spec, vectors, read),
-      );
-      if (out.manifest === null || out.manifestId === null) {
-        throw new NonRetryableError(`the backfill was refused: ${out.keyConflicts.join("; ")}`);
-      }
-      await storeSnapshot(context, {
-        segment: out.segment,
-        segmentId: out.segmentId,
-        manifest: out.manifest,
-        manifestId: out.manifestId,
-      });
-      await blobs.delete([`${scratch}state.json`, `${scratch}vectors.bin`]);
-      return stepJson({ manifest: out.manifestId, base: state.base, generation: state.generation });
-    }),
+    context.holding(
+      corpus,
+      job.id,
+      async () => {
+        const manifest = await manifestBytes(context, state.base);
+        const vectors = (await blobs.get(`${scratch}vectors.bin`)) ?? new Uint8Array();
+        const out = await new BlockCache(blobs).run((read) =>
+          engine.build.backfill(manifest, spec, vectors, read),
+        );
+        if (out.manifest === null || out.manifestId === null) {
+          throw new NonRetryableError(`the backfill was refused: ${out.keyConflicts.join("; ")}`);
+        }
+        const stored = await storeSnapshot(context, {
+          segment: out.segment,
+          segmentId: out.segmentId,
+          manifest: out.manifest,
+          manifestId: out.manifestId,
+        });
+        await blobs.delete([`${scratch}state.json`, `${scratch}vectors.bin`]);
+        return stepJson({
+          manifest: out.manifestId,
+          governance: stored.governance,
+          base: state.base,
+          generation: state.generation,
+        });
+      },
+      { release: true },
+    ),
   );
   return finish(context, job, corpus, rewritten.parse(JSON.parse(written) as unknown));
 }

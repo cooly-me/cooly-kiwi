@@ -34,6 +34,12 @@ export interface CallScope {
 export interface ToolAnswer {
   readonly answer: JsonValue;
   readonly facts: AnswerFacts;
+  /**
+   * For the audit log only (a conflict with content the caller cannot see): the corpus
+   * coordinator keeps it, the call's record carries its MAC, and nothing returns or exports
+   * it.
+   */
+  readonly note?: string;
 }
 
 export interface ResourceArgs {

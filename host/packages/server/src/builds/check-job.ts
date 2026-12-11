@@ -50,11 +50,12 @@ class MergePending extends Error {
 function annotation(
   finding: LintFinding,
   level: CheckAnnotation["annotation_level"],
+  line: number,
 ): CheckAnnotation {
   return {
     path: `${finding.subject}.md`,
-    start_line: 1,
-    end_line: 1,
+    start_line: line,
+    end_line: line,
     annotation_level: level,
     title: finding.rule,
     message: finding.message,
@@ -141,7 +142,8 @@ async function check(
     };
   }
   const docs = await compiledDocs(context, plan.compile);
-  const out = await new BlockCache(blobs).run((read) =>
+  const cache = new BlockCache(blobs);
+  const out = await cache.run((read) =>
     engine.build.assemble(
       {
         source: "git",
@@ -181,12 +183,28 @@ async function check(
   for (const finding of newErrors) {
     failures.push(`${finding.subject}: ${finding.rule}: ${finding.message}`);
   }
+  // Each finding is annotated at its atom's heading, read from the checked snapshot.
+  if (out.segment !== null && out.segmentId !== null) {
+    cache.preload(out.segmentId, out.segment);
+  }
+  const manifest = out.manifest;
+  const lines =
+    manifest === null
+      ? {}
+      : await cache.run((read) =>
+          engine.build.atomLines(
+            manifest,
+            findings.map((f) => f.id),
+            read,
+          ),
+        );
   for (const finding of findings) {
     const isNew = added.has(JSON.stringify(finding));
     annotations.push(
       annotation(
         finding,
         isNew && finding.severity === "error" ? "failure" : isNew ? "warning" : "notice",
+        Math.max(1, lines[finding.id] ?? 1),
       ),
     );
   }

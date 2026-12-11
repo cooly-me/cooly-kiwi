@@ -39,6 +39,14 @@ export class BlockCache {
     return this.#fetched;
   }
 
+  /** Holds a segment that is not in the blob store yet (one just assembled). */
+  preload(segment: string, bytes: Uint8Array): void {
+    this.#sizes.set(segment, bytes.byteLength);
+    for (let offset = 0, index = 0; offset < bytes.byteLength; offset += FETCH_BLOCK, index += 1) {
+      this.#blocks.set(`${segment}:${index}`, bytes.subarray(offset, offset + FETCH_BLOCK));
+    }
+  }
+
   /** Fetches whole segments now (a merge reads every byte of them). */
   async prefetch(
     segments: readonly { readonly id: string; readonly bytes: number }[],

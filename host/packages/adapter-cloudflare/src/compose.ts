@@ -55,6 +55,8 @@ export interface WorkerComposition {
   readonly fetch?: typeof globalThis.fetch;
   readonly githubApi?: string;
   readonly embedder?: Embedder | null;
+  /** Documents a build compiles before it reads the commit's archive (tests make it small). */
+  readonly archiveThreshold?: number;
   /** Variables beside the bindings (tests name another corpus or repository). */
   readonly vars?: Readonly<Record<string, string>>;
 }
@@ -113,6 +115,9 @@ export function wasmWorkerComponents(
       fetch,
       embedder: port === null ? null : { port, name: EMBEDDER_NAME, network: true },
       ...(composition.githubApi === undefined ? {} : { githubApi: composition.githubApi }),
+      ...(composition.archiveThreshold === undefined
+        ? {}
+        : { archiveThreshold: composition.archiveThreshold }),
     };
   });
   runner.bind(

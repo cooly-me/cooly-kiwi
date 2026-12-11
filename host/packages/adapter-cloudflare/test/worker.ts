@@ -56,6 +56,7 @@ export const buildComponents = (env: KiwiEnv) =>
     forge: async () => buildState.github.credentials(),
     fetch: (input, init) => buildState.github.fetch(input, init),
     githubApi: FAKE_GITHUB_API,
+    archiveThreshold: 3,
     embedder,
     vars: {
       KIWI_CORPUS_NAME: buildState.corpus,

@@ -60,6 +60,12 @@ export interface BuildDeps {
   readonly githubApi?: string;
   /** Shards a corpus spreads its segments over (default 1). */
   readonly shardCount?: number;
+  /** How long a writer holds the corpus lease without renewing it (default 15 minutes). */
+  readonly leaseTtlMs?: number;
+  /** Waits (GitHub's rate limits); real time by default. */
+  readonly sleep?: (ms: number) => Promise<void>;
+  /** Documents a build compiles before it reads the commit's archive instead of each blob. */
+  readonly archiveThreshold?: number;
 }
 
 /** How long a writer holds the corpus lease between steps. */
@@ -68,6 +74,43 @@ export const LEASE_TTL_MS = 15 * 60_000;
 /** The corpus is being written by another job: the step is retried later. */
 export class LeaseHeldError extends Error {
   override readonly name = "LeaseHeldError";
+}
+
+/** The job lost the corpus lease while it worked: the step is retried, and takes it again. */
+export class LeaseLostError extends Error {
+  override readonly name = "LeaseLostError";
+}
+
+/**
+ * A lease held through a long step: renewed on a timer, and checked between units of work
+ * and when the step ends, so a step that lost it never writes on as if it held it.
+ */
+export class Heartbeat {
+  #lease: Lease;
+  #lost = false;
+
+  constructor(lease: Lease) {
+    this.#lease = lease;
+  }
+
+  get lease(): Lease {
+    return this.#lease;
+  }
+
+  renewed(lease: Lease | null): void {
+    if (lease === null) {
+      this.#lost = true;
+    } else {
+      this.#lease = lease;
+    }
+  }
+
+  /** Throws once the lease was lost. */
+  check(): void {
+    if (this.#lost) {
+      throw new LeaseLostError("the corpus lease was lost while the job worked");
+    }
+  }
 }
 
 /** Helpers every job shares. */
@@ -118,18 +161,64 @@ export class BuildContext {
         fetch: this.deps.fetch,
         clock: this.deps.clock,
         ...(this.deps.githubApi === undefined ? {} : { api: this.deps.githubApi }),
+        ...(this.deps.sleep === undefined ? {} : { sleep: this.deps.sleep }),
       });
     })();
     return this.#forge;
   }
 
   /** Takes (or takes again) the corpus lease for `holder`; throws while another holds it. */
+  get leaseTtl(): number {
+    return this.deps.leaseTtlMs ?? LEASE_TTL_MS;
+  }
+
   async lease(corpus: string, holder: string): Promise<Lease> {
-    const lease = await this.coordinatorOf(corpus).acquireLease(holder, LEASE_TTL_MS);
+    const lease = await this.coordinatorOf(corpus).acquireLease(holder, this.leaseTtl);
     if (lease === null) {
       throw new LeaseHeldError(`another job is writing ${corpus}`);
     }
     return lease;
+  }
+
+  /**
+   * Runs `work` holding the corpus lease for `holder`: taken (or taken again) first,
+   * renewed every third of its lifetime, and renewed once more when `work` ends, which
+   * fails the step (to be retried) when the lease was lost meanwhile. `release` gives the
+   * lease up afterwards; a build keeps it from step to step until it publishes.
+   */
+  async holding<T>(
+    corpus: string,
+    holder: string,
+    work: (beat: Heartbeat) => Promise<T>,
+    options: { readonly release?: boolean | ((result: T) => boolean) } = {},
+  ): Promise<T> {
+    const coordinator = this.coordinatorOf(corpus);
+    const beat = new Heartbeat(await this.lease(corpus, holder));
+    let renewing: Promise<void> = Promise.resolve();
+    const timer = setInterval(
+      () => {
+        renewing = renewing
+          .then(async () => {
+            beat.renewed(await coordinator.renewLease(beat.lease, this.leaseTtl));
+          })
+          .catch(() => beat.renewed(null));
+      },
+      Math.max(50, Math.floor(this.leaseTtl / 3)),
+    );
+    try {
+      const result = await work(beat);
+      await renewing;
+      beat.renewed(await coordinator.renewLease(beat.lease, this.leaseTtl));
+      beat.check();
+      const release =
+        typeof options.release === "function" ? options.release(result) : options.release === true;
+      if (release) {
+        await coordinator.releaseLease(beat.lease);
+      }
+      return result;
+    } finally {
+      clearInterval(timer);
+    }
   }
 
   embedderSpec(): EmbedderSpec | null {
@@ -157,6 +246,11 @@ export class BuildContext {
   /** The scratch prefix of a job. */
   scratch(job: string): string {
     return BLOB_LAYOUT.scratch(sha256Hex(job));
+  }
+
+  /** Where a running job lists the keys garbage collection must keep for it. */
+  pin(job: string): string {
+    return BLOB_LAYOUT.pin(sha256Hex(job));
   }
 
   /**
