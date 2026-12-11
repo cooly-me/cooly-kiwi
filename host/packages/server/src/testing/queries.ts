@@ -137,9 +137,12 @@ function ids(outcome: ToolOutcome): string[] {
 }
 
 /** The call records and events of the corpus's audit chain: archived, then still on the shard. */
-async function audit(harness: QueryHarness): Promise<Record<string, unknown>[]> {
+async function audit(
+  harness: QueryHarness,
+  corpus: string = harness.corpus,
+): Promise<Record<string, unknown>[]> {
   const lines: string[] = [];
-  const prefix = BLOB_LAYOUT.archivePrefix(harness.corpus, AUDIT_SHARD);
+  const prefix = BLOB_LAYOUT.archivePrefix(corpus, AUDIT_SHARD);
   let cursor: string | undefined;
   do {
     const page = await harness.blobs.list(prefix, cursor === undefined ? {} : { cursor });
@@ -153,9 +156,7 @@ async function audit(harness: QueryHarness): Promise<Record<string, unknown>[]> 
     }
     cursor = page.cursor;
   } while (cursor !== undefined);
-  const batches = await harness.shards
-    .shard({ corpus: harness.corpus, shard: AUDIT_SHARD })
-    .auditBatches(0, 100);
+  const batches = await harness.shards.shard({ corpus, shard: AUDIT_SHARD }).auditBatches(0, 100);
   lines.push(...batches.flatMap((batch) => batch.records.map(fromUtf8)));
   return [...new Set(lines)].map((line) => JSON.parse(line) as Record<string, unknown>);
 }
@@ -290,6 +291,13 @@ export function describeQueries(name: string, make: () => Promise<QueryHarness>)
       );
       const parts = (calls[0]?.corpora ?? []) as { namespace: string }[];
       expect(parts.map((part) => part.namespace).sort()).toEqual(["default", records].sort());
+      // The record corpus keeps the call in its own chain, with what it returned of it.
+      const own = (await audit(harness, records)).filter(
+        (record) => record.kind === "call" && record.call === calls[0]?.call,
+      );
+      expect(own).toHaveLength(1);
+      expect(own[0]?.corpus).toBe(records);
+      expect(own[0]?.ids).toEqual(expect.arrayContaining(["tickets/1", "tickets/2"]));
     });
 
     it("governs a record corpus by its repository's current policy, not its last flush's", async () => {
@@ -422,9 +430,12 @@ export function describeQueries(name: string, make: () => Promise<QueryHarness>)
         (record) => record.kind === "call" && record.tool === "kiwi_search",
       );
       expect(searched.at(-1)?.degraded).toBe(true);
-      expect(
-        records.some((record) => record.kind === "event" && record.type === "kiwi.ai.degraded"),
-      ).toBe(true);
+      const event = records.find(
+        (record) => record.kind === "event" && record.type === "kiwi.ai.degraded",
+      );
+      expect((event?.data as { namespaces?: string[] } | undefined)?.namespaces).toEqual([
+        "default",
+      ]);
     });
 
     it("reads an atom at a snapshot the corpus served before, under the current policy", async () => {

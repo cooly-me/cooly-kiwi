@@ -219,6 +219,7 @@ The deployment's own configuration: on Cloudflare, the Worker's `vars` and secre
 | `KIWI_GITHUB_APP_ID`, `KIWI_GITHUB_CLIENT_ID` | Your own App's id (or client id) and client id, with `github-app`. |
 | `KIWI_REPOSITORY` | The knowledge repository, `owner/name`: builds, PR checks and proposals need it. |
 | `KIWI_BRANCH` | The branch whose head is served (default `main`). |
+| `KIWI_SHARDS` | Shards each corpus spreads its segments over, 1 to 64 (default 1): builds activate and queries read by it. |
 | `KIWI_JURISDICTION` | Cloudflare: `eu`, `us` or `fedramp` creates every Kiwi Durable Object in that jurisdiction; unset or empty for none. Any other value fails every request. Set it before the first deploy with the same `jurisdiction` on the `KIWI_BLOBS` bucket and the `KIWI_JOBS` Workflow; the bucket and each coordinator record it, and a coordinator refuses to serve when it changes. |
 | `KIWI_WORKERS_AI` | Cloudflare, with a jurisdiction: `on` keeps Workers AI, which is otherwise off. |
 
@@ -227,7 +228,7 @@ The deployment's own configuration: on Cloudflare, the Worker's `vars` and secre
 | `KIWI_CONNECT_KEY` | The deployment's ES256 private key, a P-256 JWK, with `connect`: requests to Connect are signed with it. |
 | `KIWI_CONNECT_KEY_NEXT` | The key `kiwi connect` is registering: `/connect/verify` signs with it while it is set. `kiwi connect` makes it `KIWI_CONNECT_KEY` once Connect has registered it. |
 | `KIWI_GITHUB_APP_KEY`, `KIWI_GITHUB_CLIENT_SECRET`, `KIWI_GITHUB_WEBHOOK_SECRET` | Your own App's private key (PEM), client secret and webhook secret, with `github-app`. |
-| `KIWI_CURSOR_SECRET` | The key material cursors are sealed with (32 random bytes or more). Optional with a forge: without it, the key is derived from `KIWI_CONNECT_KEY` or `KIWI_GITHUB_APP_KEY`; with `KIWI_FORGE=none` an answer that needs a cursor is refused until it is set. Changing it ends every cursor in flight. |
+| `KIWI_CURSOR_SECRET` | Optional: the key material cursors are sealed with, at least 32 bytes (a shorter one is refused). Without it, the corpus coordinator generates 32 random bytes once and keeps them, never logged; `kiwi_admin rotate_cursor_key` replaces them, and cursors sealed before still open for a day. Changing the secret ends every cursor in flight. |
 | `KIWI_USER_*` | The secrets `.kiwi/kiwi.toml` names. |
 
 The Node process also reads:
@@ -289,8 +290,9 @@ principal.
 `credential:<grant id>`, for a number of `minutes`), `telemetry` (`pause`, `resume` or
 `replay` a destination; a paused destination's events wait on the bus, and a pause
 expires after 24 hours), `register_client` (`client_name`, `redirect_uris`; answers the client id to
-list), and `connect_audit` (every token Kiwi Connect minted for the deployment, and every
-registration change).
+list), `connect_audit` (every token Kiwi Connect minted for the deployment, and every
+registration change), and `rotate_cursor_key` (a new generated cursor key; the previous one
+opens the cursors it sealed for a day).
 
 ## Operator CLI
 

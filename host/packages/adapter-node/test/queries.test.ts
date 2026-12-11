@@ -51,7 +51,9 @@ describeQueries("Node", async (): Promise<QueryHarness> => {
       KIWI_GITHUB_CLIENT_ID: "client",
       KIWI_INSTALLATION_ID: "42",
       KIWI_REPOSITORY: github.repository,
-      KIWI_CURSOR_SECRET: "a-test-secret-for-sealing-cursors-only",
+      // No cursor secret: cursors use the one the coordinator generates. Two shards a corpus:
+      // builds activate and queries read by the one setting.
+      KIWI_SHARDS: "2",
     },
     dataDir: join(root, corpus),
     components,

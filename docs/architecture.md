@@ -152,7 +152,9 @@ holds one. `WasmEngine` binds builds, governance and manifests to the build modu
 query side (views, `QueryRun`) to the query module; `WasmShardEngines` is the shards'
 `ShardEngineFactory`: one instance of the query module per shard, reused from one manifest
 to the next, the active manifest decoded once (`Snapshot`, checked against its id) and the
-dense cap a deployment may lower.
+dense cap a deployment may lower. Wasm memory never shrinks, so an instance that holds more
+than 20 MiB after an operation, or that went unused for five minutes, is dropped; the
+shard's next operation opens a fresh one from the manifest it kept.
 
 **A query is a coordinator in rounds.** The coordinator (`QueryRun`) runs in the server
 and does no I/O: it answers a tool call by rounds of shard operations, merging each
@@ -178,7 +180,11 @@ degraded is answered with its reason and the answer says `degraded`. A stale run
 again from the start on the snapshots served then, after 20, 100 and 400 ms; a call still
 stale after that is refused as `busy`, which the caller may retry. An `invalid` step is
 the caller's tool error. The server keeps the decoded snapshots of the manifests it served
-last, and each caller's view and each plugin's classes per manifest.
+last (each decoded once, counted while calls use it, closed only once evicted and unused),
+and each caller's view and each plugin's classes per manifest and governance. A run that
+asks an empty round 1,024 times in a row, or takes more than 4,096 rounds, fails instead
+of spinning. Builds activate and queries read the same shard layout, from one setting
+(`KIWI_SHARDS`).
 
 `BlockSource` is a synchronous `read(segment, offset, len) -> bytes`, backed by SQLite in
 both hosts (a Durable Object's storage on Cloudflare, a file on Node). Shards hydrate
@@ -346,7 +352,14 @@ directory). A body is one call: `write` (upserts and deletes), `begin`, `put`, `
   does at once; a background flush (batched by minute and keyed by the corpus's pointer
   generation, at most 2,000 rows each, chained while records keep arriving) turns them into
   a segment, publishes it and drops the rows it holds. A record corpus is read from its
-  first flush on: until it has published a snapshot, no shard serves a manifest for it. A record whose ids another record
+  first flush on: until it has published a snapshot, no shard serves a manifest for it. It
+  is governed by its repository's current policy, whatever governance its last flush
+  pinned: the caller's view of it, its memtable's classes and its embedder's and
+  reranker's classes are all judged by the primary's served governance. Its records took
+  their access from `KIWIOWNERS` when they were compiled, so a record corpus whose snapshot
+  was built under another `KIWIOWNERS` than the one served is not read until its records
+  are written again. A shard's memtable holds at most 8 MiB of records; past it, writes are
+  refused as `busy` (`503` with `retry-after`) while a flush drains it. A record whose ids another record
   holds is refused at ingest (against the served records and the call's earlier records),
   and a flush refuses and drops one that arrived concurrently, so it never blocks the rest.
 - Over RPC the caller is checked against the deny-list, and a session's calls must come
@@ -429,22 +442,26 @@ directory). A body is one call: `write` (upserts and deletes), `begin`, `put`, `
    not, and a federated map asks every corpus's level in the same rounds. A trace asks for
    the edges of only the nodes that will expand. `kiwi://atom/{id}@{rev}` reads the atom in
    the pinned snapshot the server names and checks its paragraph hashes against the
-   current one through the paragraph index. The server resolves `rev` (in full, or by at
-   least seven hex digits naming one commit) to the newest manifest a corpus published for
-   it, through the coordinator's commit → manifest and its published pointers, and reads
+   current one through the paragraph index. The coordinator resolves `rev` (in full, or by
+   at least seven hex digits naming one commit) through its commit index to the newest
+   manifest published for it along the served lineage: since the last reroot, so a commit
+   of a branch a force-push left is never cited. An id qualified with a corpus's namespace
+   is looked for in that corpus only. The server reads
    it with a shard engine of its own over blocks it fetches from the blob store, judged by
    the current policy (the pinned manifest's view under the current manifest's
    governance). Federation answers several corpora in one call, ids qualified
    `namespace:id`: the server's corpus with every record corpus its governance declares
    that has published a snapshot, each record corpus named by its corpus (it shares its
    repository's governance and so its `[corpus] namespace`). The call's audit record
-   carries each corpus's sections, withheld matches and `degraded`.
-9. **Isolation inside a shared process**: a shard holds at most 24 MB in memory: a
-   block cache of 12 MiB in front of the `BlockSource` (64 KiB blocks; reads of 256 KiB
+   carries each corpus's sections, withheld matches and `degraded`, and each record
+   corpus keeps the call in its own audit chain too.
+9. **Isolation inside a shared process**: a shard holds at most 20 MiB in memory: a
+   block cache of 8 MiB in front of the `BlockSource` (64 KiB blocks; reads of 256 KiB
    or more, the dense scan's codes and rescored values bypass it), 4 MiB of decoded
    rows, and one operation's working set; it reads by range and never loads a section
    whole. It has its own wasm instance, and no module-scope mutable state exists anywhere
-   in the server (a lint rule and a test).
+   in the server (a lint rule and a test). A bench (`pnpm --filter @kiwi/engine-wasm
+   bench:memory`) holds a shard of 100,000 atoms within it at every tool's largest budget.
 
 ## Ports and adapters
 
