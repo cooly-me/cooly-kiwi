@@ -16,6 +16,8 @@ export const LIMITS = Object.freeze({
   maxReadIds: 20,
   maxTraceDepth: 6,
   maxProposeChanges: 20,
+  /** The longest query or literal, in characters: the engine's `MAX_QUERY_CHARS`. */
+  maxQueryChars: 512,
   /** A sealed cursor's length. */
   maxCursor: 2_048,
 });
@@ -29,6 +31,14 @@ const budget = z
   .describe(`Token budget of the answer (${LIMITS.minBudget} to ${LIMITS.maxBudget}).`);
 
 const nonEmpty = (max: number) => z.string().min(1).max(max);
+
+/** A query's text, counted in characters (code points) as the engine counts it. */
+const queryText = z
+  .string()
+  .min(1)
+  .refine((text) => [...text].length <= LIMITS.maxQueryChars, {
+    message: `at most ${LIMITS.maxQueryChars} characters`,
+  });
 
 export const filtersSchema = z
   .object({
@@ -60,17 +70,21 @@ export const mapSchema = z
 export const searchSchema = z
   .object({
     queries: z
-      .array(nonEmpty(1_000))
+      .array(queryText)
       .min(1)
       .max(LIMITS.maxQueries)
       .optional()
-      .describe("Queries you write: keywords, synonyms, ids or a one-line hypothetical answer."),
+      .describe(
+        `Queries you write: keywords, synonyms, ids or a one-line hypothetical answer; each at most ${LIMITS.maxQueryChars} characters.`,
+      ),
     filters: filtersSchema.optional(),
     budget,
     limit: z.number().int().min(1).max(LIMITS.maxSearchLimit).optional(),
-    literal: nonEmpty(1_000)
+    literal: queryText
       .optional()
-      .describe("Instead of `queries`: an exact string; the answer lists every line with it."),
+      .describe(
+        `Instead of \`queries\`: an exact string (at most ${LIMITS.maxQueryChars} characters); the answer lists every line with it.`,
+      ),
     ignore_case: z.boolean().optional().describe("With `literal`: match regardless of case."),
     after: nonEmpty(LIMITS.maxCursor)
       .optional()
@@ -140,7 +154,6 @@ export const proposeSchema = z
     changes: z.array(proposeChangeSchema).min(1).max(LIMITS.maxProposeChanges),
     rationale: nonEmpty(10_000).describe("Why the change is needed, for reviewers."),
     title: nonEmpty(256).optional(),
-    namespace: nonEmpty(63).optional(),
   })
   .strict();
 
@@ -150,7 +163,6 @@ export const feedbackSchema = z
     ids: z.array(nonEmpty(512)).max(LIMITS.maxReadIds).optional(),
     verdict: z.enum(["useful", "wrong", "missing"]),
     note: z.string().max(2_000).optional(),
-    namespace: nonEmpty(63).optional(),
   })
   .strict();
 
@@ -195,6 +207,7 @@ export const adminSchema = z
       "register_client",
       "connect_audit",
       "rotate_cursor_key",
+      "gaps",
     ]),
     agent: nonEmpty(128).optional().describe("issue_token: the agent principal it is for."),
     owner: nonEmpty(128).optional().describe("list_tokens: only this owner's tokens."),
@@ -220,7 +233,12 @@ export const adminSchema = z
     from_seq: z.number().int().min(1).optional().describe("telemetry replay: the first seq."),
     client_name: nonEmpty(256).optional().describe("register_client: the client's name."),
     redirect_uris: z.array(z.url().max(2_048)).min(1).max(10).optional(),
-    after: z.number().int().min(0).optional().describe("connect_audit: entries after this one."),
+    after: z
+      .number()
+      .int()
+      .min(0)
+      .optional()
+      .describe("connect_audit, gaps: entries after this one (a page's `next`)."),
     limit: z.number().int().min(1).max(100).optional(),
   })
   .strict();

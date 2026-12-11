@@ -149,9 +149,9 @@ person can issue a token of their own for a client without OAuth.
 | `kiwi_read`     | `ids[]`, `level`, `context`, `budget`, `after`                                  | Whole documents or sections, typed links, optional parent, siblings and children; `more` when the budget cut it |
 | `kiwi_trace`    | `id`, `relation`, `direction`, `depth`                                          | A walk of the typed graph, for example PRD → ADR → code                                                         |
 | `kiwi_propose`  | `changes[]`, `rationale`, `title`                                               | The branch and pull request, whether review is needed, lint findings                                            |
-| `kiwi_feedback` | `query`, `ids`, `verdict`, `note`                                               | Records an answer as useful, wrong or missing                                                                   |
+| `kiwi_feedback` | `query`, `ids`, `verdict`, `note`                                               | Records an answer as useful, wrong or missing (a gap)                                                           |
 | `kiwi_token`    | `action` (`issue`, `list`, `revoke`), `scopes`, `expires_in_days`, `client`     | Your own Kiwi tokens: shown once, at most 90 days, never more than the credential that issued them              |
-| `kiwi_admin`    | `action`                                                                        | Admins only: status, agent tokens, deny and allow, telemetry pause, resume and replay, clients, Connect's audit |
+| `kiwi_admin`    | `action`                                                                        | Admins only: status, agent tokens, deny and allow, telemetry, clients, Connect's audit, knowledge gaps          |
 
 When a request names no budget, a map gets 4,000 tokens, a search 1,000 tokens and 10
 results for each query, and a read 12,000 tokens of text. No answer exceeds 32,000 tokens.

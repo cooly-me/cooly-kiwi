@@ -69,6 +69,7 @@ async function token(
   harness: QueryHarness,
   principal: string,
   labels: readonly string[] = [],
+  extra: readonly string[] = [],
 ): Promise<string> {
   const minted = mintToken(new CryptoRandom());
   await harness.coordinator.corpus(harness.corpus).putToken({
@@ -79,6 +80,7 @@ async function token(
     scopes: [
       labels.length === 0 ? SCOPES.read : "",
       ...labels.map(SCOPES.label),
+      ...extra,
       SCOPES.client(clientStamp("cli")),
     ]
       .filter((scope) => scope !== "")
@@ -529,6 +531,55 @@ export function describeQueries(name: string, make: () => Promise<QueryHarness>)
       ]);
     });
 
+    it("keeps knowledge gaps, one per query, and shows an admin only those it may read", async () => {
+      const harness = await make();
+      const principals = governanceOf(harness)[".kiwi/principals.yaml"] ?? "";
+      const sha = harness.github.commit("main", {
+        ...governanceOf(harness),
+        ".kiwi/principals.yaml": principals.replace(
+          "clients:\n  - id: cli\n",
+          "clients:\n  - id: cli\n    admin: true\nadmins: [alice, bob]\n",
+        ),
+        ...BUILD_DOCS,
+      });
+      expect((await push(harness, sha)).state).toBe("succeeded");
+      const alice = await token(harness, "alice", [], [SCOPES.admin]);
+      const bob = await token(harness, "bob", [], [SCOPES.admin]);
+      // Alice reads finance's restricted content; Bob does not.
+      expect((await call(harness, alice, "kiwi_search", { queries: ["qqzzx"] })).isError).toBe(
+        false,
+      );
+      await call(harness, bob, "kiwi_search", { queries: ["Refund  window", "wwvvq"] });
+      await call(harness, bob, "kiwi_search", { queries: ["refund window"] });
+      // A search that found something is no gap; a missing verdict is.
+      await call(harness, bob, "kiwi_search", { queries: ["guide"] });
+      await call(harness, bob, "kiwi_feedback", { query: "refund window", verdict: "missing" });
+      await call(harness, bob, "kiwi_feedback", { query: "guide", verdict: "useful" });
+      const gaps = async (bearer: string, args: Record<string, unknown> = {}) =>
+        (await call(harness, bearer, "kiwi_admin", { action: "gaps", ...args })).json as {
+          gaps: { query: string; missing: number; no_results: number }[];
+          withheld: number;
+          next: number | null;
+        };
+      const bobs = await gaps(bob);
+      expect(bobs.gaps.map((gap) => [gap.query, gap.no_results, gap.missing])).toEqual([
+        ["refund window", 2, 1],
+        ["wwvvq", 1, 0],
+      ]);
+      // Alice's query tells what someone who reads finance's content was reading.
+      expect(bobs.withheld).toBe(1);
+      expect(bobs.next).toBeNull();
+      expect((await gaps(alice)).gaps.map((gap) => gap.query)).toEqual([
+        "qqzzx",
+        "refund window",
+        "wwvvq",
+      ]);
+      const first = await gaps(alice, { limit: 1 });
+      expect(first.gaps.map((gap) => gap.query)).toEqual(["qqzzx"]);
+      const second = await gaps(alice, { limit: 2, after: first.next });
+      expect(second.gaps.map((gap) => gap.query)).toEqual(["refund window", "wwvvq"]);
+    });
+
     it("reads an atom at a snapshot the corpus served before, under the current policy", async () => {
       const harness = await make();
       const before = await built(harness);
@@ -548,6 +599,15 @@ export function describeQueries(name: string, make: () => Promise<QueryHarness>)
       expect((await resource(harness, bob, "secret/s", before)).ok).toBe(false);
       expect((await resource(harness, alice, "secret/s", before)).text).toContain("Only finance");
       expect((await resource(harness, bob, "guide/b", "0".repeat(40))).ok).toBe(false);
+      // A read's `cite` is a URI the resource reads as it is: the id percent-encoded, so its
+      // `/` and `#` are no path or fragment.
+      const read = await call(harness, bob, "kiwi_read", { ids: ["guide/b"] });
+      const cite = ((read.json.atoms ?? []) as { cite: string }[])[0]?.cite ?? "";
+      expect(cite).toBe(`kiwi://atom/guide%2Fb@${next}`);
+      const cited = await rpc((r) => harness.fetch(r), harness.origin, bob, "resources/read", {
+        uri: cite,
+      });
+      expect(JSON.stringify(cited.result ?? {})).toContain("Rewritten");
     });
   });
 }

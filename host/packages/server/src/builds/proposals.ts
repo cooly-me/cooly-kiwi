@@ -40,6 +40,34 @@ function refPart(value: string): string {
   );
 }
 
+/**
+ * The changes with their section ids as the knowledge repository names them. A federated
+ * answer qualifies every id with its corpus's namespace (`acme:guide/a#b`): the
+ * repository's own prefix is dropped, and a record corpus's section is refused, since
+ * records are written through the ingest API and never proposed.
+ */
+export function repositoryChanges(
+  changes: ProposeArgs["changes"],
+  namespace: string,
+  records: readonly string[],
+): ProposeArgs["changes"] {
+  return changes.map((change) => {
+    if (change.section === undefined) {
+      return change;
+    }
+    const colon = change.section.indexOf(":");
+    const prefix = colon < 0 ? null : change.section.slice(0, colon);
+    if (prefix !== null && records.includes(prefix)) {
+      throw new ToolRefusal(
+        "not_proposable",
+        `${change.section} is a record of the ${prefix} corpus: records are written through ` +
+          "the ingest API, and proposals change the knowledge repository only.",
+      );
+    }
+    return prefix === namespace ? { ...change, section: change.section.slice(colon + 1) } : change;
+  });
+}
+
 function titleOf(args: ProposeArgs): string {
   if (args.title !== undefined) {
     return args.title;
@@ -56,10 +84,16 @@ export class ForgeProposals implements ProposalService {
     this.#context = context;
   }
 
-  async propose(scope: CallScope, proposer: Proposer, args: ProposeArgs): Promise<ToolAnswer> {
+  async propose(scope: CallScope, proposer: Proposer, input: ProposeArgs): Promise<ToolAnswer> {
     const { engine, blobs } = this.#context.deps;
     const manifest = await scope.snapshot.manifest();
-    const request = { identity: proposer.identity, changes: args.changes };
+    const records = (await scope.corpora())
+      .slice(1)
+      .map((corpus) => corpus.namespace)
+      .filter((name): name is string => name !== null);
+    const changes = repositoryChanges(input.changes, scope.snapshot.governance.namespace, records);
+    const args = { ...input, changes };
+    const request = { identity: proposer.identity, changes };
     const cache = new BlockCache(blobs);
     const targets = await cache.run((read) => engine.build.proposeTargets(manifest, request, read));
     const forge = await this.#context.forge();

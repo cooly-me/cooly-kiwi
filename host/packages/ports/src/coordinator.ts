@@ -105,6 +105,16 @@ export interface CorpusClient {
   /** Feedback in recording order, after the entry with id `after`. */
   listFeedback(after: string | null, limit: number): Promise<readonly Feedback[]>;
 
+  // --- Knowledge gaps: queries nothing answered, or answered poorly. ---
+
+  /**
+   * Counts each occurrence once per id, into the gap of its `key` (one per query), whose
+   * classes become the union of every asker's view; resolves how many were new.
+   */
+  addGaps(entries: readonly GapInput[]): Promise<number>;
+  /** Gaps in the order first seen, after the gap numbered `after` (0 for the first). */
+  listGaps(after: number, limit: number): Promise<readonly Gap[]>;
+
   // --- Kiwi token hashes. ---
 
   /** Stores a token's hash; resolves `false` when the id exists. */
@@ -228,6 +238,50 @@ export interface Feedback extends FeedbackInput {
   readonly at: number;
 }
 
+/** How a query fell short: a `missing` or `wrong` verdict, or a search with no result. */
+export type GapKind = "missing" | "wrong" | "no_results";
+
+export const GAP_KINDS: readonly GapKind[] = Object.freeze(["missing", "wrong", "no_results"]);
+
+export interface GapInput {
+  /** The occurrence's id (a call's, with the query's index): counted once. */
+  readonly id: string;
+  /** The query folded as {@link gapKey} folds it. */
+  readonly key: string;
+  /** The query as asked. */
+  readonly query: string;
+  readonly kind: GapKind;
+  /** The asker's view: the classes it could read when it asked. */
+  readonly classes: readonly string[];
+  /** The commit the asker read. */
+  readonly snapshot: string;
+}
+
+export interface Gap {
+  /** Its number: the order it was first seen, and a page's cursor. */
+  readonly seq: number;
+  readonly key: string;
+  /** The query as last asked. */
+  readonly query: string;
+  readonly counts: Readonly<Record<GapKind, number>>;
+  /** Every asker's view, united: a reader sees the gap only when it may read all of them. */
+  readonly classes: readonly string[];
+  readonly firstAt: number;
+  readonly lastAt: number;
+  readonly snapshot: string;
+}
+
+/** The longest gap key, in characters. */
+export const GAP_KEY_CHARS = 512;
+
+/** A query as gaps group it: NFC, lower case, single spaces, at most 512 characters. */
+export function gapKey(query: string): string {
+  return [...query.normalize("NFC").toLowerCase().replace(/\s+/gu, " ").trim()]
+    .slice(0, GAP_KEY_CHARS)
+    .join("")
+    .trimEnd();
+}
+
 export type TokenKind = "personal" | "agent";
 
 export interface TokenInput {
@@ -282,6 +336,8 @@ export interface CoordinatorOps {
   lintState: { args: { manifest: string }; result: string | null };
   addFeedback: { args: { entry: FeedbackInput }; result: boolean };
   listFeedback: { args: { after: string | null; limit: number }; result: readonly Feedback[] };
+  addGaps: { args: { entries: readonly GapInput[] }; result: number };
+  listGaps: { args: { after: number; limit: number }; result: readonly Gap[] };
   putToken: { args: { token: TokenInput }; result: boolean };
   verifyToken: { args: { id: string; secretHash: string }; result: TokenRecord | null };
   revokeToken: { args: { id: string }; result: boolean };
@@ -375,6 +431,12 @@ export class RpcCorpusClient implements CorpusClient {
   listFeedback(after: string | null, limit: number): Promise<readonly Feedback[]> {
     return this.#call("listFeedback", { after, limit });
   }
+  addGaps(entries: readonly GapInput[]): Promise<number> {
+    return this.#call("addGaps", { entries });
+  }
+  listGaps(after: number, limit: number): Promise<readonly Gap[]> {
+    return this.#call("listGaps", { after, limit });
+  }
   putToken(token: TokenInput): Promise<boolean> {
     return this.#call("putToken", { token });
   }
@@ -448,6 +510,13 @@ const COORDINATOR_SCHEMA: readonly Migration[] = Object.freeze([
       "CREATE TABLE secrets (name TEXT PRIMARY KEY, current TEXT NOT NULL, previous TEXT, previous_until INTEGER) WITHOUT ROWID",
     ]),
   }),
+  Object.freeze({
+    version: 5,
+    statements: Object.freeze([
+      "CREATE TABLE gap_occurrences (id TEXT PRIMARY KEY) WITHOUT ROWID",
+      "CREATE TABLE gaps (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, query TEXT NOT NULL, classes TEXT NOT NULL, missing INTEGER NOT NULL, wrong INTEGER NOT NULL, no_results INTEGER NOT NULL, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, snapshot TEXT NOT NULL)",
+    ]),
+  }),
 ]);
 
 const SECRET_NAMES: readonly SecretName[] = Object.freeze(["cursor"]);
@@ -518,6 +587,10 @@ export class CoordinatorCore {
           return this.addFeedback(request.entry);
         case "listFeedback":
           return this.listFeedback(request.after, request.limit);
+        case "addGaps":
+          return this.addGaps(request.entries);
+        case "listGaps":
+          return this.listGaps(request.after, request.limit);
         case "putToken":
           return this.putToken(request.token);
         case "verifyToken":
@@ -890,6 +963,86 @@ export class CoordinatorCore {
         principal: asString(row.principal),
         data: parseJson(asString(row.data)),
         at: asNumber(row.at),
+      }));
+  }
+
+  // --- Knowledge gaps. ---
+
+  addGaps(entries: readonly GapInput[]): number {
+    check(entries.length <= 64, "at most 64 gaps at once");
+    let added = 0;
+    for (const entry of entries) {
+      check(/^[A-Za-z0-9._:-]{1,160}$/.test(entry.id), "a gap id is 1 to 160 safe characters");
+      check(entry.key.length > 0 && entry.key === gapKey(entry.key), "a gap key is a folded query");
+      check(entry.query.length > 0 && entry.query.length <= 2_000, "a gap's query is 1 to 2000");
+      check(GAP_KINDS.includes(entry.kind), "a gap is missing, wrong or no_results");
+      check(
+        entry.classes.length <= 4_096 && entry.classes.every((c) => /^[0-9a-f]{32}$/.test(c)),
+        "a gap's classes are class ids",
+      );
+      check(entry.snapshot.length <= 128, "a gap names its snapshot");
+      if (
+        this.#sql.exec(
+          "INSERT INTO gap_occurrences (id) VALUES (?) ON CONFLICT (id) DO NOTHING RETURNING id",
+          entry.id,
+        ).length === 0
+      ) {
+        continue;
+      }
+      const now = this.#clock.now();
+      const row = this.#sql.exec("SELECT classes FROM gaps WHERE key = ?", entry.key)[0];
+      const classes = [
+        ...new Set([
+          ...(row === undefined ? [] : (parseJson(asString(row.classes)) as string[])),
+          ...entry.classes,
+        ]),
+      ].sort();
+      const counts = GAP_KINDS.map((kind) => (kind === entry.kind ? 1 : 0));
+      if (row === undefined) {
+        this.#sql.exec(
+          "INSERT INTO gaps (key, query, classes, missing, wrong, no_results, first_at, last_at, snapshot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          entry.key,
+          entry.query,
+          JSON.stringify(classes),
+          ...counts,
+          now,
+          now,
+          entry.snapshot,
+        );
+      } else {
+        this.#sql.exec(
+          "UPDATE gaps SET query = ?, classes = ?, missing = missing + ?, wrong = wrong + ?, no_results = no_results + ?, last_at = ?, snapshot = ? WHERE key = ?",
+          entry.query,
+          JSON.stringify(classes),
+          ...counts,
+          now,
+          entry.snapshot,
+          entry.key,
+        );
+      }
+      added += 1;
+    }
+    return added;
+  }
+
+  listGaps(after: number, limit: number): Gap[] {
+    checkLimit(limit, 1000);
+    check(Number.isInteger(after) && after >= 0, "after is a gap number");
+    return this.#sql
+      .exec("SELECT * FROM gaps WHERE seq > ? ORDER BY seq LIMIT ?", after, limit)
+      .map((row) => ({
+        seq: asNumber(row.seq),
+        key: asString(row.key),
+        query: asString(row.query),
+        counts: {
+          missing: asNumber(row.missing),
+          wrong: asNumber(row.wrong),
+          no_results: asNumber(row.no_results),
+        },
+        classes: parseJson(asString(row.classes)) as string[],
+        firstAt: asNumber(row.first_at),
+        lastAt: asNumber(row.last_at),
+        snapshot: asString(row.snapshot),
       }));
   }
 

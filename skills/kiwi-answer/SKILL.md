@@ -63,8 +63,9 @@ read the same ids again without `after`.
 
 ## Cite
 
-Cite every atom you use as `kiwi://atom/{id}@{snapshot}`: a read's `cite` field, or an id
-from its `sections` list with the answer's `snapshot`. When the server also serves record
+Cite every atom you use as `kiwi://atom/{id}@{snapshot}`, the id percent-encoded (as
+`encodeURIComponent` does: `guide%2Fa%23b`): a read's `cite` field is one; for an id from
+its `sections` list, encode the id and add the answer's `snapshot`. When the server also serves record
 corpora, ids from them come qualified (`namespace:id`), `filters.namespace` picks
 corpora, and `snapshots` gives each corpus's snapshot. The same URI is an MCP resource
 that returns that atom as it was at that snapshot. State answers in your own words;
@@ -81,7 +82,8 @@ quote sparingly. If atoms disagree, say so and prefer the approved and newer one
   information exists; name the owner to ask and never probe for it.
 - After answering, call `kiwi_feedback` once: `useful` with the ids that answered,
   `wrong` with misleading ones (say why in `note`), `missing` when the knowledge base
-  lacks the answer. Kiwi keeps each verdict with the corpus.
+  lacks the answer. `missing` and `wrong`, like searches that found nothing, become
+  knowledge gaps the deployment's admins read.
 
 ## On errors
 

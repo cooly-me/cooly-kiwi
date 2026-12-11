@@ -44,6 +44,20 @@ reaching GitHub through Kiwi Connect or a GitHub App of your own.
   operator CLI, each in `SHA256SUMS` with a build-provenance attestation.
 - `kiwi_token` and `kiwi_admin` tools; sealed cursors for reading on (`more.next`) and
   literal pages (`next`), bound to the caller and the snapshot.
+- **Knowledge gaps.** Ranked searches nothing answered and `missing` or `wrong` feedback are
+  kept per query with their askers' views; `kiwi_admin gaps` pages through those an admin
+  may read.
+- Policy tests can ask what a model may be sent: a case whose principal is
+  `plugin:<name>`, on the channel `network` or `local`.
+
+### Changed
+
+- A read's `cite` percent-encodes the atom id (`kiwi://atom/guide%2Fa%23b@<commit>`), so the
+  id's `/` and `#` are never a path or a fragment; the resource decodes it.
+- A query or a literal is at most 512 characters, as the engine counts them.
+- `kiwi_propose` and `kiwi_feedback` take no `namespace`: a proposal changes the knowledge
+  repository, whose ids it accepts bare or qualified as a federated answer gives them, and
+  refuses a record corpus's.
 
 ### Removed
 

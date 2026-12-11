@@ -6,6 +6,8 @@ import { clientStamp } from "./identity/caller.js";
 import { SCOPES, isScope, within } from "./identity/scopes.js";
 import { resourceOf } from "./config.js";
 import { pauseSubject } from "./telemetry/webhooks.js";
+import { GAPS_PAGE, gapsPage } from "./gaps.js";
+import type { CallScope } from "./orchestration.js";
 
 const DAY_MS = 86_400_000;
 /** The longest a personal token lives; agent tokens live at most a year. */
@@ -283,7 +285,11 @@ async function telemetry(context: CallContext, args: AdminArgs): Promise<CallOut
 }
 
 /** `kiwi_admin`: the deployment's administration, for admins holding `kiwi:admin`. */
-export async function adminTool(context: CallContext, args: AdminArgs): Promise<CallOutcome> {
+export async function adminTool(
+  context: CallContext,
+  args: AdminArgs,
+  scope: () => CallScope,
+): Promise<CallOutcome> {
   const { caller, runtime } = context;
   if (!caller.admin || !caller.scopes.includes(SCOPES.admin)) {
     throw new ToolRefusal(
@@ -393,6 +399,8 @@ export async function adminTool(context: CallContext, args: AdminArgs): Promise<
       });
       return { answer: page as unknown as JsonValue };
     }
+    case "gaps":
+      return gapsPage(context, scope(), args.after ?? 0, args.limit ?? GAPS_PAGE);
     case "rotate_cursor_key": {
       // The previous key still opens the cursors it sealed for a day, then they stop.
       await runtime.coordinator.rotateSecret("cursor", CURSOR_KEY_KEPT_MS);

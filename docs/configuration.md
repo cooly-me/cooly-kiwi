@@ -13,7 +13,7 @@ deployment up step by step; [design.md](design.md) explains why each rule is wha
 | --- | --- |
 | `.kiwi/kiwi.toml` | the configuration below (every key optional) |
 | `.kiwi/policy.cedar` | the Cedar policy |
-| `.kiwi/policy.tests.yaml` | its unit tests, run by `kiwi policy test` and `kiwi check` |
+| `.kiwi/policy.tests.yaml` | its unit tests, run by `kiwi policy test` and `kiwi check` (a case names `principal`, `label`, `expect`, and optionally `groups`, `client`, `channel`, `action`; a `plugin:<name>` principal is asked as that model on `network` or `local`) |
 | `.kiwi/principals.yaml` | people, agents, clients and admins |
 | `KIWIOWNERS` | access and default owner by path |
 | `.kiwi/build/` | the `kiwi` CLI's local blob directory: segments, manifests, the compile cache and `HEAD` (keep it out of the repository) |
@@ -291,8 +291,21 @@ principal.
 `replay` a destination; a paused destination's events wait on the bus, and a pause
 expires after 24 hours), `register_client` (`client_name`, `redirect_uris`; answers the client id to
 list), `connect_audit` (every token Kiwi Connect minted for the deployment, and every
-registration change), and `rotate_cursor_key` (a new generated cursor key; the previous one
-opens the cursors it sealed for a day).
+registration change), `rotate_cursor_key` (a new generated cursor key; the previous one
+opens the cursors it sealed for a day), and `gaps` (the knowledge gaps, below; `after` and
+`limit`, at most 100, default 50).
+
+## Knowledge gaps
+
+A ranked `kiwi_search` that returns nothing records each of its queries as a gap
+(`no_results`), and a `kiwi_feedback` verdict of `missing` or `wrong` records its query
+(`useful` records none). Gaps are kept in the corpus coordinator, one per query folded to
+NFC, lower case and single spaces, with how often each kind occurred, when it was first and
+last seen, and the last snapshot. A query tells what its asker was reading, so a gap keeps
+the union of every asker's view (the classes each could read), and `kiwi_admin gaps` shows
+a gap only to an admin who may read all of them; the others in the page are counted as
+`withheld`. Pages come in the order gaps were first seen; `next` is the `after` of the next
+page, `null` at the end.
 
 ## Operator CLI
 

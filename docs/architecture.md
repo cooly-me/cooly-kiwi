@@ -489,7 +489,7 @@ complete when it passes every suite.
 | --- | --- | --- | --- |
 | `BlobStore` | immutable content-addressed objects (verified per key family: BLAKE3 or SHA-256); range reads; conditional put; list by prefix; delete for GC | R2 | filesystem or S3 |
 | `ShardHost` | addressable single-threaded shard actors per `(corpus, shard)`: query phases, hydrate, memtable ingest, audit batch append | Durable Object `ShardDO` (SQLite) | in-process actors, one SQLite file per shard |
-| `CorpusCoordinator` | write lease, pointer CAS with lineage (naming the governance's hash), commit → manifest, lint state, feedback, token hashes, deny-list, single-use claims (replay guards), audit anchors, audit notes | Durable Object `CorpusDO` | SQLite |
+| `CorpusCoordinator` | write lease, pointer CAS with lineage (naming the governance's hash), commit → manifest, lint state, feedback and knowledge gaps, token hashes, deny-list, single-use claims (replay guards), audit anchors, audit notes | Durable Object `CorpusDO` | SQLite |
 | `JobRunner` | durable, idempotent jobs by id with retried steps; step outputs are hashes and keys | Workflows | SQLite job table and a worker loop |
 | `EventBus` | at-least-once topics with one consumer per destination | Queues | SQLite outbox |
 | `Scheduler` | periodic ticks | cron triggers | intervals |
@@ -506,7 +506,7 @@ How the ports are built:
   (`SqlStore`) that both platforms provide natively (a Durable Object's `ctx.storage.sql`,
   Node's `node:sqlite`): the shard actor (hydration into 64 KiB blocks, the `BlockSource`,
   the memtable, the audit chain), the corpus coordinator (lease with fencing tokens,
-  pointer compare-and-set with lineage, commit → manifest, lint state, feedback, token
+  pointer compare-and-set with lineage, commit → manifest, lint state, feedback and knowledge gaps, token
   hashes, deny-list, audit anchors), the job table, the outbox, the tick dispatcher, the AI
   lanes and the OpenAI-compatible transports. Adapters provide storage and transport only.
 - **Actors speak one versioned call.** The shard and corpus actors take a request envelope

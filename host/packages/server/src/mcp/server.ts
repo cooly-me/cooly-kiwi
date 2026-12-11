@@ -1,6 +1,7 @@
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
 import type { JsonValue } from "@kiwi/ports";
 import { adminTool, tokenTool } from "../admin.js";
+import { matchedNothing, recordGaps } from "../gaps.js";
 import { canRead, readLabels, SCOPES } from "../identity/scopes.js";
 import {
   ToolRefusal,
@@ -33,7 +34,8 @@ export const INSTRUCTIONS =
   "own results), then read whole documents with kiwi_read. Budgets are parameters: raise " +
   "`budget` when an answer is too small. A read the budget cut has `more`: call kiwi_read with " +
   "`more.next` to read on. Follow why-chains with kiwi_trace. Every answer is pinned to a " +
-  "snapshot; cite kiwi://atom/{id}@{snapshot} (a read's `cite`). Report gaps with " +
+  "snapshot; cite kiwi://atom/{id}@{snapshot}, the id percent-encoded (a read's `cite`). " +
+  "Report gaps with " +
   "kiwi_feedback; change knowledge only through kiwi_propose (it opens a branch and a pull " +
   "request). kiwi_token issues your own tokens for clients without OAuth.";
 
@@ -106,10 +108,25 @@ export function buildMcpServer(context: CallContext): McpServer {
       annotations: READ_ONLY,
     },
     (args) =>
-      read("kiwi_search", async (call, telemetry) => ({
-        ...(await query.search(callScope(context, call, telemetry), args)),
-        queries: args.literal === undefined ? (args.queries ?? []) : [args.literal],
-      })),
+      read("kiwi_search", async (call, telemetry) => {
+        const scope = callScope(context, call, telemetry);
+        const answer = await query.search(scope, args);
+        if (args.literal === undefined && matchedNothing(answer.answer)) {
+          // A search whose words matched nothing is a knowledge gap; recording it never fails
+          // the call.
+          await recordGaps(context, scope, "no_results", args.queries ?? []).catch(
+            (error: unknown) => {
+              telemetry.log("warn", "a search with no result was not recorded as a gap", {
+                "error.message": error instanceof Error ? error.message : String(error),
+              });
+            },
+          );
+        }
+        return {
+          ...answer,
+          queries: args.literal === undefined ? (args.queries ?? []) : [args.literal],
+        };
+      }),
   );
 
   server.registerTool(
@@ -193,14 +210,20 @@ export function buildMcpServer(context: CallContext): McpServer {
       title: "Feedback",
       description:
         "Record whether atoms answered a query: useful, wrong, or missing (knowledge that should " +
-        "exist). Kiwi keeps each verdict with the corpus.",
+        "exist). Missing and wrong answers, like searches that found nothing, join the knowledge " +
+        "gaps the deployment's admins read.",
       inputSchema: feedbackSchema,
       annotations: WRITE,
     },
     (args) =>
-      runCall(context, "kiwi_feedback", async (call) => {
+      runCall(context, "kiwi_feedback", async (call, telemetry) => {
         requireRead(context);
         const snapshot = requireSnapshot(context);
+        if (args.verdict !== "useful") {
+          await recordGaps(context, callScope(context, call, telemetry), args.verdict, [
+            args.query,
+          ]);
+        }
         const data: JsonValue = {
           query: args.query,
           ids: args.ids ?? [],
@@ -254,11 +277,16 @@ export function buildMcpServer(context: CallContext): McpServer {
           "minutes, `allow`); telemetry destinations (`telemetry` pause|resume|replay with " +
           "destination, from_seq; a pause expires after 24 hours); `register_client` (a " +
           "pre-registered OAuth client, to list in principals.yaml); `connect_audit` (Kiwi Connect's token mints); " +
-          "`rotate_cursor_key` (cursors sealed before still open for a day).",
+          "`rotate_cursor_key` (cursors sealed before still open for a day); `gaps` (queries " +
+          "nothing or a wrong answer met, one per query with its counts, only those whose askers' " +
+          "views you may read; page with after = next).",
         inputSchema: adminSchema,
         annotations: WRITE,
       },
-      (args) => runCall(context, "kiwi_admin", () => adminTool(context, args)),
+      (args) =>
+        runCall(context, "kiwi_admin", (call, telemetry) =>
+          adminTool(context, args, () => callScope(context, call, telemetry)),
+        ),
     );
   }
 

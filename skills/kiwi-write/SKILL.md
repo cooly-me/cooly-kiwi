@@ -98,8 +98,9 @@ directory one (`kiwi_read` shows a document's owner).
 - **Add a glossary term.** Add `## Term {#term}` to the glossary with a first line
   `Aliases: alias one, alias two` and a 2-4 sentence definition. A term or alias defined
   twice is a lint error.
-- **Fill a knowledge gap.** Write the missing section where a reader would look for it
-  (`kiwi_map` the area first) and quote the unanswered question in the rationale.
+- **Fill a knowledge gap.** An admin lists the questions agents found nothing for with
+  `kiwi_admin` `{"action": "gaps"}`. Write the missing section where a reader would look
+  for it (`kiwi_map` the area first) and quote the unanswered question in the rationale.
 - **Restrict a section.** Heading attributes narrow it: `## Pricing {#pricing
   access=finance}` or `{#x label=restricted groups=exec}`. A change of access always needs
   review. Directory-wide access lives in `KIWIOWNERS`, which proposals cannot change.

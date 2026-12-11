@@ -683,9 +683,13 @@ glossary and through the findings' own keys; `review-overdue` rescans the docume
 publishing; `kiwi lint` and `kiwi check` exit with 1 on errors.
 
 `kiwi_feedback` records `useful`, `wrong` or `missing` verdicts, with the query, the ids
-and the snapshot, in the corpus coordinator, once per call. A query tells what its asker
-was reading, so feedback is kept with the corpus and never sent to a telemetry
-destination.
+and the snapshot, in the corpus coordinator, once per call. `missing` and `wrong` verdicts,
+and ranked searches nothing answered, become **knowledge gaps**: one per query (folded to
+NFC, lower case and single spaces), counted by kind, so writers see where agents found
+nothing. A query tells what its asker was reading, so each gap keeps the union of its
+askers' views, and `kiwi_admin gaps` shows a gap only to an admin who may read every class
+of it, counting the others as withheld. Neither feedback nor gaps is ever sent to a
+telemetry destination.
 
 ## Embeddings and rerank
 
@@ -724,9 +728,9 @@ more often.
 | `kiwi_read` | `ids[]`, `level`, `context`, `budget`, `after` | Whole documents or sections at L2 (or L0/L1), typed links, optional parent, siblings and children; `more` when the budget cut it |
 | `kiwi_trace` | `id`, `relation`, `direction`, `depth` | A walk of the typed graph |
 | `kiwi_propose` | `changes[]`, `rationale`, `title` | The pull request, whether review is needed, lint findings |
-| `kiwi_feedback` | `query`, `ids`, `verdict`, `note` | Records the verdict |
+| `kiwi_feedback` | `query`, `ids`, `verdict`, `note` | Records the verdict; `missing` and `wrong` become knowledge gaps |
 | `kiwi_token` | `action` (`issue`, `list`, `revoke`), `scopes`, `expires_in_days`, `client` | The caller's own Kiwi tokens |
-| `kiwi_admin` | `action` | Admins through a client listed with `admin: true`: status, agent tokens, deny and allow, telemetry pause, resume and replay, client registration, Connect's audit, cursor key rotation |
+| `kiwi_admin` | `action` | Admins through a client listed with `admin: true`: status, agent tokens, deny and allow, telemetry pause, resume and replay, client registration, Connect's audit, cursor key rotation, knowledge gaps |
 
 Every response carries `snapshot`, and when relevant `warnings` (overdue review,
 unapproved, deprecated or redirected atoms, a degraded tier) and, in stub mode,

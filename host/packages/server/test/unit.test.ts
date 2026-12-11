@@ -23,6 +23,10 @@ import {
   within,
 } from "../src/index.js";
 import { SUITE_FILES } from "../src/testing/index.js";
+import { LIMITS, searchSchema } from "../src/mcp/schemas.js";
+import { repositoryChanges } from "../src/builds/proposals.js";
+import { matchedNothing } from "../src/gaps.js";
+import { ToolRefusal } from "../src/mcp/calls.js";
 
 const governance = new FakeEngine().governance({
   ".kiwi/kiwi.toml": SUITE_FILES[".kiwi/kiwi.toml"],
@@ -100,6 +104,53 @@ describe("configuration", () => {
     ).toThrow(SettingsError);
     expect(eventMatches(["kiwi.build.*"], "kiwi.build.published")).toBe(true);
     expect(eventMatches(["kiwi.build.*"], "kiwi.audit")).toBe(false);
+  });
+});
+
+describe("tool arguments", () => {
+  it("limits a query and a literal to the engine's characters, counted as code points", () => {
+    const at = "q".repeat(LIMITS.maxQueryChars);
+    expect(searchSchema.safeParse({ queries: [at] }).success).toBe(true);
+    expect(searchSchema.safeParse({ queries: [`${at}q`] }).success).toBe(false);
+    expect(searchSchema.safeParse({ literal: `${at}q` }).success).toBe(false);
+    // An astral character is two UTF-16 units and one character, as the engine counts it.
+    expect(searchSchema.safeParse({ literal: "😀".repeat(LIMITS.maxQueryChars) }).success).toBe(
+      true,
+    );
+  });
+});
+
+describe("knowledge gaps", () => {
+  it("count a search whose words matched nothing, dense neighbours or not", () => {
+    expect(matchedNothing({ results: [] })).toBe(true);
+    expect(matchedNothing({ results: [{ id: "a", why: ["vec", "graph"] }] })).toBe(true);
+    expect(
+      matchedNothing({
+        results: [
+          { id: "a", why: ["vec"] },
+          { id: "b", why: ["bm25"] },
+        ],
+      }),
+    ).toBe(false);
+    expect(matchedNothing({ matches: [] })).toBe(false);
+  });
+});
+
+describe("proposals", () => {
+  it("take sections as the repository names them, and never a record's", () => {
+    const changes = [
+      { section: "acme:guide/a#b", content: "x" },
+      { section: "guide/c", content: "y" },
+      { path: "guide/d.md" },
+    ];
+    expect(repositoryChanges(changes, "acme", ["tickets"])).toEqual([
+      { section: "guide/a#b", content: "x" },
+      { section: "guide/c", content: "y" },
+      { path: "guide/d.md" },
+    ]);
+    expect(() =>
+      repositoryChanges([{ section: "tickets:tickets/1", content: "z" }], "acme", ["tickets"]),
+    ).toThrow(ToolRefusal);
   });
 });
 

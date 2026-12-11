@@ -63,6 +63,9 @@ forward anything beyond its minimal signals is a vulnerability.
   confidential, and that it then reaches every destination. Records are hash-chained in
   batches whose Merkle roots the corpus coordinator anchors, refusing gaps and forks,
   before the call is answered.
+- **Knowledge gaps keep their askers' views.** A query nothing answered tells what its
+  asker was reading, so `kiwi_admin gaps` shows a gap only to an admin who may read every
+  class any of its askers could read when they asked.
 - **Errors do not leak.** An internal error reaches the caller as a reference only; the
   details go to the deployment's logs.
 - **Writes go through review.** `kiwi_propose` writes a branch and a pull request, never
