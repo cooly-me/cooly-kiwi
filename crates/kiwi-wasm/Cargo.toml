@@ -16,7 +16,7 @@ crate-type = ["cdylib", "rlib"]
 default = ["build"]
 # The build-side calls (plan, compile, passages, assemble, backfill, merge). Without
 # it the module holds the query-side calls only and no compiler (no tokenizer data).
-build = ["dep:js-sys", "kiwi-compile/compile", "kiwi-engine/compile"]
+build = ["kiwi-compile/compile", "kiwi-engine/compile"]
 
 [dependencies]
 kiwi-core.workspace = true
@@ -31,7 +31,7 @@ serde_json.workspace = true
 blake3.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-js-sys = { workspace = true, optional = true }
+js-sys.workspace = true
 wasm-bindgen.workspace = true
 
 [lints]

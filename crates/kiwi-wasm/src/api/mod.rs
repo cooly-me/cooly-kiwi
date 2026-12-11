@@ -2,8 +2,8 @@
 //! Plain Rust, so they are tested natively.
 //!
 //! The query-side calls here (`view`, `embedder_classes`, `manifest_summary`,
-//! `revision`) are in every module; the build-side calls ([`build`]) only with the
-//! `build` feature.
+//! `revision`) and in [`query`] (the shard engine and the stepped coordinator) are in
+//! every module; the build-side calls ([`build`]) only with the `build` feature.
 
 #[cfg(feature = "build")]
 use std::collections::BTreeMap;
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "build")]
 pub mod build;
+pub mod query;
 #[cfg(feature = "build")]
 pub use build::*;
 
@@ -52,12 +53,17 @@ pub struct IdentityJson {
 }
 
 /// The classes `identity` (`{principal, client, channel, session_labels?}`) may read in
-/// a manifest, under the governance it carries: `{"classes": ["<hex>", …]}`. Hosts cache
-/// it per governance hash.
-pub fn view(manifest: &[u8], identity: &str) -> ApiResult<String> {
+/// a manifest: `{"classes": ["<hex>", …]}`. They are judged by the governance
+/// `governance` carries when it is given (a pinned snapshot read under the current
+/// policy), else by the manifest's own. Hosts cache it per governance hash.
+pub fn view(manifest: &[u8], identity: &str, governance: Option<&[u8]>) -> ApiResult<String> {
     let manifest = Manifest::decode(manifest).map_err(text)?;
+    let judge = match governance {
+        Some(bytes) => Some(Manifest::decode(bytes).map_err(text)?),
+        None => None,
+    };
     let identity: IdentityJson = serde_json::from_str(identity).map_err(text)?;
-    let governance = manifest_governance(&manifest)?;
+    let governance = manifest_governance(judge.as_ref().unwrap_or(&manifest))?;
     let classes: Vec<ClassId> = match &governance.gate {
         Some(gate) => gate
             .allowed_classes(
@@ -158,4 +164,74 @@ pub fn manifest_summary(manifest: &[u8]) -> ApiResult<String> {
 /// The engine's compile revision.
 pub fn revision() -> String {
     compile_revision()
+}
+
+#[cfg(all(test, feature = "build"))]
+pub(crate) mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use kiwi_core::manifest::{MergePolicy, SourceKind};
+    use kiwi_engine::{Commit, MemoryBlocks, MemoryCache, NoVectors, TreeEntry, build};
+
+    /// A built snapshot: its manifest's bytes and its segments.
+    pub struct Fixture {
+        pub manifest: Vec<u8>,
+        pub blocks: MemoryBlocks,
+    }
+
+    /// The example corpus, built.
+    pub fn acme_snapshot() -> Fixture {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/acme-kb");
+        let mut files = std::collections::BTreeMap::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let rel = path
+                        .strip_prefix(&root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    files.insert(rel, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let tree = files
+            .iter()
+            .map(|(path, bytes)| TreeEntry {
+                path: path.clone(),
+                blob: blake3::hash(bytes).to_hex().to_string(),
+            })
+            .collect();
+        let fetch =
+            |path: &str| -> kiwi_engine::Result<Vec<u8>> { Ok(files.get(path).cloned().unwrap_or_default()) };
+        let mut blocks = MemoryBlocks::new();
+        let built = build(
+            None,
+            &blocks,
+            &MemoryCache::new(),
+            Commit {
+                source: SourceKind::Git,
+                commit: "c1".into(),
+                as_of: "2026-11-23".into(),
+                tree,
+                fetch: &fetch,
+                records: None,
+                embedder: None,
+            },
+            &NoVectors,
+            MergePolicy::default(),
+        )
+        .unwrap();
+        for (_, bytes) in built.segments {
+            blocks.insert(bytes);
+        }
+        Fixture {
+            manifest: built.manifest_bytes,
+            blocks,
+        }
+    }
 }
