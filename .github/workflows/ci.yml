@@ -16,17 +16,7 @@ jobs:
   check:
     # Runs once the repository is public, where hosted runners are free.
     if: ${{ !github.event.repository.private }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: all features
-            features: --all-features
-          - name: linux release set
-            features: --no-default-features --features bm25,vec,openai,rerank,wasm,http
-          - name: no features
-            features: --no-default-features
-    name: ${{ matrix.name }}
+    name: rust
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -34,12 +24,18 @@ jobs:
         with:
           toolchain: "1.95"
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.name }}
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets ${{ matrix.features }} -- -D warnings
-      - run: cargo test ${{ matrix.features }}
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      # Every engine crate builds for wasm32 (no threads, file system, clock or
+      # randomness), and the bindings pass clippy there.
+      - run: >-
+          cargo clippy --target wasm32-unknown-unknown
+          -p kiwi-core -p kiwi-compile -p kiwi-policy -p kiwi-index -p kiwi-lint
+          -p kiwi-engine -p kiwi-wasm -- -D warnings
+      - run: cargo build --release --target wasm32-unknown-unknown -p kiwi-wasm
 
   host:
     if: ${{ !github.event.repository.private }}
