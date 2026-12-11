@@ -2,11 +2,14 @@
 //!
 //! The layouts of the index sections (kinds from `kiwi_core::segment::section`):
 //!
-//! - **postings** (7): a [keyed table](crate::keyed) from term to its partitions,
-//!   `count varint`, then per partition sorted by `(class, field)`: `class varint`,
-//!   `field u8`, `postings varint`, `bytes varint`, and `(atom delta varint, tf
-//!   varint)` pairs by local atom id. Document frequency per class is the partition's
-//!   length before tombstones; queries count only live postings.
+//! - **postings** (7): a [keyed table](crate::keyed) from term to its partitions:
+//!   `count varint`, then the directory, per partition sorted by `(class, field)`:
+//!   `class varint`, `field u8`, `postings varint`, `bytes varint`; then each
+//!   partition's `(atom delta varint, tf varint)` pairs by local atom id, in directory
+//!   order. A reader reads the directory alone, then only the partitions it wants
+//!   ([`postings_directory`]). Document frequency per class is the partition's length
+//!   before tombstones; queries count only live postings. (Revision 2 interleaved each
+//!   partition's pairs after its directory entry.)
 //! - **field lengths** (6): `atoms × 4 × u32`, read by range for one atom.
 //! - **vectors** (8): see [`crate::vectors`].
 //! - **trigrams** (9): `count u32`, sorted trigrams `count × u32`, offsets
@@ -20,6 +23,8 @@
 //! - **reverse edges** (13): a keyed table from target key to `count varint` and the
 //!   delta-varint indexes of the edges that name it.
 //! - **glossary** (14): a record table of `(atom u32, term, aliases)` by atom.
+//! - **paragraph index** (15): a keyed table from a paragraph hash (32 hex digits) to
+//!   `count varint` and the delta-varint local ids of the atoms holding it.
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
@@ -29,7 +34,8 @@ use kiwi_core::codec::{Reader, RecordTableWriter, Writer};
 use kiwi_core::container::{ContainerHeader, ContainerWriter, FIXED_HEADER, SEGMENT_MAGIC};
 use kiwi_core::model::{AccessDecl, EdgeKind, GlossaryDef, ResolveMode, SymEdge};
 use kiwi_core::segment::{
-    self as fmt, AtomRow, Bodies, DocRow, FIELDS, NO_ATOM, SEGMENT_REVISION, SegmentMeta, section,
+    self as fmt, AtomRow, Bodies, DocRow, FIELDS, NO_ATOM, SEGMENT_REVISION, SEGMENT_REVISION_READ,
+    SegmentMeta, section,
 };
 use kiwi_core::{ClassId, KiwiError, Result};
 
@@ -107,6 +113,7 @@ pub fn build_segment(docs: &[IndexedDoc], compile_revision: &str) -> Result<Vec<
     let mut edge_starts: Vec<u32> = Vec::with_capacity(atom_count + 1);
     let mut reverse: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
     let mut glossary = RecordTableWriter::new();
+    let mut paragraph_index: BTreeMap<[u8; 16], Vec<u32>> = BTreeMap::new();
     let mut edge_count = 0u32;
 
     let mut first = 0u32;
@@ -181,6 +188,10 @@ pub fn build_segment(docs: &[IndexedDoc], compile_revision: &str) -> Result<Vec<
             }
             for hash in &atom.paragraphs {
                 paragraphs.raw(hash);
+                let holders = paragraph_index.entry(*hash).or_default();
+                if holders.last() != Some(&local) {
+                    holders.push(local);
+                }
             }
             let total = paragraph_offsets.last().copied().unwrap_or(0) + atom.paragraphs.len() as u32;
             paragraph_offsets.push(total);
@@ -253,6 +264,7 @@ pub fn build_segment(docs: &[IndexedDoc], compile_revision: &str) -> Result<Vec<
             }
         }
         w.varint(partitions.len() as u64);
+        let mut data = Writer::new();
         for (class, field, items) in partitions {
             let mut pairs = Writer::new();
             let mut last = 0u32;
@@ -261,11 +273,14 @@ pub fn build_segment(docs: &[IndexedDoc], compile_revision: &str) -> Result<Vec<
                 put_varint_u32(&mut pairs, *tf);
                 last = *atom;
             }
+            let pairs = pairs.into_bytes();
             put_varint_u32(&mut w, class);
             w.u8(field);
             w.varint(items.len() as u64);
-            w.bytes(&pairs.into_bytes());
+            w.varint(pairs.len() as u64);
+            data.raw(&pairs);
         }
+        w.raw(&data.into_bytes());
         table.push(term, &w.into_bytes())?;
     }
     c.section(section::POSTINGS, table.finish()?)?;
@@ -338,7 +353,120 @@ pub fn build_segment(docs: &[IndexedDoc], compile_revision: &str) -> Result<Vec<
     }
     c.section(section::REVERSE_EDGES, table.finish()?)?;
     c.section(section::GLOSSARY, glossary.finish())?;
+    let mut table = KeyedTableWriter::new();
+    for (hash, atoms) in &paragraph_index {
+        let mut w = Writer::new();
+        w.varint(atoms.len() as u64);
+        let mut last = 0u32;
+        for atom in atoms {
+            put_varint_u32(&mut w, atom - last);
+            last = *atom;
+        }
+        table.push(&kiwi_core::ids::hex(hash), &w.into_bytes())?;
+    }
+    c.section(section::PARAGRAPH_INDEX, table.finish()?)?;
     Ok(c.finish())
+}
+
+/// One partition of a term's postings, as its directory gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionHead {
+    /// The class's index in the segment's class table.
+    pub class: u32,
+    /// The field.
+    pub field: u8,
+    /// Its postings.
+    pub len: u32,
+    /// Where its pairs start, from the record's start.
+    pub offset: u64,
+    /// Their bytes.
+    pub bytes: u64,
+}
+
+/// The partition directory of a postings record of segment revision `revision`, from
+/// the record's first bytes: `None` when `prefix` is too short to hold the directory
+/// (revision 3), or is not the whole record (revision 2, whose directory is interleaved
+/// with the pairs).
+pub fn postings_directory(
+    prefix: &[u8],
+    revision: u32,
+    record_len: u64,
+) -> Result<Option<Vec<PartitionHead>>> {
+    let mut r = Reader::new(prefix);
+    let Ok(count) = r.varint() else {
+        return Ok(None);
+    };
+    let count = usize::try_from(count).map_err(|_| corrupt("a postings directory"))?;
+    if count as u64 > record_len {
+        return Err(corrupt("a postings directory is longer than its record"));
+    }
+    let mut heads = Vec::with_capacity(count.min(1_024));
+    if revision >= 3 {
+        let mut sizes = Vec::with_capacity(count.min(1_024));
+        for _ in 0..count {
+            let entry = (|| -> Result<(u32, u8, u32, u64)> {
+                Ok((r.varint_u32()?, r.u8()?, r.varint_u32()?, r.varint()?))
+            })();
+            let Ok((class, field, len, bytes)) = entry else {
+                return Ok(None);
+            };
+            sizes.push((class, field, len, bytes));
+        }
+        let mut offset = r.position() as u64;
+        for (class, field, len, bytes) in sizes {
+            if usize::from(field) >= FIELDS {
+                return Err(corrupt("a postings field is out of range"));
+            }
+            heads.push(PartitionHead {
+                class,
+                field,
+                len,
+                offset,
+                bytes,
+            });
+            offset = offset
+                .checked_add(bytes)
+                .filter(|end| *end <= record_len)
+                .ok_or_else(|| corrupt("a postings partition is out of its record"))?;
+        }
+        return Ok(Some(heads));
+    }
+    if (prefix.len() as u64) < record_len {
+        return Ok(None);
+    }
+    for _ in 0..count {
+        let class = r.varint_u32()?;
+        let field = r.u8()?;
+        let len = r.varint_u32()?;
+        let bytes = r.count()? as u64;
+        if usize::from(field) >= FIELDS {
+            return Err(corrupt("a postings field is out of range"));
+        }
+        heads.push(PartitionHead {
+            class,
+            field,
+            len,
+            offset: r.position() as u64,
+            bytes,
+        });
+        r.take(bytes as usize)?;
+    }
+    r.finish("postings")?;
+    Ok(Some(heads))
+}
+
+/// Calls `each(local atom, tf)` for each of a partition's `len` pairs.
+pub fn postings_pairs(pairs: &[u8], len: u32, mut each: impl FnMut(u32, u32) -> Result<()>) -> Result<()> {
+    let mut r = Reader::new(pairs);
+    let mut atom = 0u32;
+    for _ in 0..len {
+        atom = atom
+            .checked_add(r.varint_u32()?)
+            .ok_or_else(|| corrupt("a posting overflows"))?;
+        let tf = r.varint_u32()?;
+        each(atom, tf)?;
+    }
+    r.finish("posting pairs")
 }
 
 /// One edge of a segment, as stored.
@@ -372,7 +500,14 @@ pub struct StoredDoc {
     pub vectors: Vec<Option<Quantized>>,
 }
 
-const KINDS: usize = 15;
+const KINDS: usize = 16;
+
+/// The decompressed body block a scan read last (see [`SegmentReader::body_cached`]).
+#[derive(Debug, Default)]
+pub struct BodyBlock {
+    index: Option<u64>,
+    bytes: Vec<u8>,
+}
 
 /// Reads a segment through a [`RangeSource`]: the header first, then single records and
 /// keys by range. Every lookup a build or a query makes per key or per atom reads a
@@ -380,6 +515,7 @@ const KINDS: usize = 15;
 /// [`SegmentReader::section`] read whole sections, which are then kept.
 pub struct SegmentReader<'s, S: RangeSource<'s>> {
     source: S,
+    revision: u32,
     header: ContainerHeader,
     sections: [OnceCell<Cow<'s, [u8]>>; KINDS],
     counts: RefCell<BTreeMap<(u32, u64), u32>>,
@@ -419,15 +555,16 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
     pub fn open(source: S, total: u64) -> Result<Self> {
         let prefix = source.read(0, FIXED_HEADER)?;
         let (revision, count) = ContainerHeader::section_count(&prefix, SEGMENT_MAGIC)?;
-        if revision != SEGMENT_REVISION {
+        if !(SEGMENT_REVISION_READ..=SEGMENT_REVISION).contains(&revision) {
             return Err(KiwiError::Format(format!(
-                "segment revision {revision} (this engine reads {SEGMENT_REVISION})"
+                "segment revision {revision} (this engine reads {SEGMENT_REVISION_READ} and {SEGMENT_REVISION})"
             )));
         }
         let head = source.read(0, FIXED_HEADER + ContainerHeader::table_len(count))?;
         let header = ContainerHeader::parse(&head, SEGMENT_MAGIC, total)?;
         Ok(Self {
             source,
+            revision,
             header,
             sections: Default::default(),
             counts: RefCell::default(),
@@ -437,6 +574,11 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
     /// The container header (section offsets).
     pub fn header(&self) -> &ContainerHeader {
         &self.header
+    }
+
+    /// The segment format revision it was written in.
+    pub fn revision(&self) -> u32 {
+        self.revision
     }
 
     /// The whole bytes of section `kind`, read once and kept.
@@ -516,6 +658,13 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
 
     /// The L2 body of atom `local`, read by range (one block).
     pub fn body(&self, local: u32) -> Result<String> {
+        self.body_cached(local, &mut BodyBlock::default())
+    }
+
+    /// The body of atom `local`, reusing the decompressed block `last` holds when the
+    /// body is in it, and leaving its own block there: a scan in atom order then reads
+    /// and decompresses each block once.
+    pub fn body_cached(&self, local: u32, last: &mut BodyBlock) -> Result<String> {
         let kind = section::BODIES;
         let (atoms, blocks) = (u64::from(self.u32_in(kind, 0)?), u64::from(self.u32_in(kind, 4)?));
         if u64::from(local) >= atoms {
@@ -530,19 +679,22 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
         if block >= blocks {
             return Err(corrupt("a body names a missing block"));
         }
-        let info = self.range(kind, 8 + 12 * atoms + 16 * block, 16)?;
-        let mut r = Reader::new(&info);
-        let (offset, compressed, raw) = (r.u64()?, r.u32()?, r.u32()?);
-        let data_start = 8 + 12 * atoms + 16 * blocks;
-        let data = self.range(
-            kind,
-            data_start
-                .checked_add(offset)
-                .ok_or_else(|| corrupt("a body block is out of range"))?,
-            u64::from(compressed),
-        )?;
-        let block = fmt::decompress_block(&data, raw as usize)?;
-        fmt::slice_body(&block, start as usize, len as usize)
+        if last.index != Some(block) {
+            let info = self.range(kind, 8 + 12 * atoms + 16 * block, 16)?;
+            let mut r = Reader::new(&info);
+            let (offset, compressed, raw) = (r.u64()?, r.u32()?, r.u32()?);
+            let data_start = 8 + 12 * atoms + 16 * blocks;
+            let data = self.range(
+                kind,
+                data_start
+                    .checked_add(offset)
+                    .ok_or_else(|| corrupt("a body block is out of range"))?,
+                u64::from(compressed),
+            )?;
+            last.bytes = fmt::decompress_block(&data, raw as usize)?;
+            last.index = Some(block);
+        }
+        fmt::slice_body(&last.bytes, start as usize, len as usize)
     }
 
     /// The field lengths of atom `local`.
@@ -637,6 +789,37 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
     /// The postings record of `term` (its partitions), by range.
     pub fn postings(&self, term: &str) -> Result<Option<Vec<u8>>> {
         self.keyed(section::POSTINGS, term)
+    }
+
+    /// Where the postings record of `term` is in the postings section: `(offset,
+    /// length)`, found by range without reading it.
+    pub fn postings_location(&self, term: &str) -> Result<Option<(u64, u64)>> {
+        let range = self.header.require(section::POSTINGS)?;
+        let read = |offset: u64, len: u64| self.range(section::POSTINGS, offset, len);
+        keyed::locate(&read, range.len, term)
+    }
+
+    /// The local ids of the atoms holding paragraph `hash`, from the paragraph index;
+    /// `None` for a segment of a revision without one.
+    pub fn paragraph_holders(&self, hash: &[u8; 16]) -> Result<Option<Vec<u32>>> {
+        if self.header.get(section::PARAGRAPH_INDEX).is_none() {
+            return Ok(None);
+        }
+        let Some(record) = self.keyed(section::PARAGRAPH_INDEX, &kiwi_core::ids::hex(hash))? else {
+            return Ok(Some(Vec::new()));
+        };
+        let mut r = Reader::new(&record);
+        let count = r.count()?;
+        let mut out = Vec::with_capacity(count);
+        let mut last = 0u32;
+        for _ in 0..count {
+            last = last
+                .checked_add(r.varint_u32()?)
+                .ok_or_else(|| corrupt("a paragraph index overflows"))?;
+            out.push(last);
+        }
+        r.finish("paragraph holders")?;
+        Ok(Some(out))
     }
 
     /// The glossary definitions of the atoms `first..first + count`, as
@@ -798,27 +981,22 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
         let mut terms: Vec<Vec<(String, u8, u32)>> = vec![Vec::new(); n];
         let postings = KeyedTable::parse(self.section(section::POSTINGS)?)?;
         for (term, record) in postings.entries()? {
-            let mut r = Reader::new(record);
-            let partitions = r.count()?;
-            for _ in 0..partitions {
-                let _class = r.varint_u32()?;
-                let field = r.u8()?;
-                let count = r.count()?;
-                let mut pairs = Reader::new(r.bytes()?);
-                let mut atom = 0u32;
-                for _ in 0..count {
-                    atom = atom
-                        .checked_add(pairs.varint_u32()?)
-                        .ok_or_else(|| corrupt("a posting overflows"))?;
-                    let tf = pairs.varint_u32()?;
+            let heads = postings_directory(record, self.revision, record.len() as u64)?
+                .ok_or_else(|| corrupt("a postings record is truncated"))?;
+            for head in heads {
+                let start = usize::try_from(head.offset).map_err(|_| corrupt("a postings offset"))?;
+                let end = start + usize::try_from(head.bytes).map_err(|_| corrupt("a postings length"))?;
+                let pairs = record
+                    .get(start..end)
+                    .ok_or_else(|| corrupt("a postings partition"))?;
+                postings_pairs(pairs, head.len, |atom, tf| {
                     terms
                         .get_mut(atom as usize)
                         .ok_or_else(|| corrupt("a posting names a missing atom"))?
-                        .push((term.clone(), field, tf));
-                }
-                pairs.finish("postings")?;
+                        .push((term.clone(), head.field, tf));
+                    Ok(())
+                })?;
             }
-            r.finish("term")?;
         }
         for list in &mut terms {
             list.sort();
@@ -1000,6 +1178,89 @@ mod tests {
 
     use super::*;
     use crate::analyzer::Analyzer;
+
+    /// Partitions as `(class, field, pairs)`.
+    type Parts = Vec<(u32, u8, Vec<(u32, u32)>)>;
+
+    fn pairs_bytes(pairs: &[(u32, u32)]) -> Vec<u8> {
+        let mut w = kiwi_core::codec::Writer::new();
+        let mut last = 0;
+        for (atom, tf) in pairs {
+            w.varint(u64::from(atom - last));
+            w.varint(u64::from(*tf));
+            last = *atom;
+        }
+        w.into_bytes()
+    }
+
+    fn decoded(record: &[u8], revision: u32) -> Parts {
+        postings_directory(record, revision, record.len() as u64)
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|head| {
+                let start = head.offset as usize;
+                let mut pairs = Vec::new();
+                postings_pairs(&record[start..start + head.bytes as usize], head.len, |a, tf| {
+                    pairs.push((a, tf));
+                    Ok(())
+                })
+                .unwrap();
+                (head.class, head.field, pairs)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn both_postings_revisions_read_the_same_partitions() {
+        let parts: Parts = vec![
+            (0, 0, vec![(1, 2), (5, 1), (300, 4)]),
+            (0, 3, vec![(2, 1)]),
+            (7, 1, vec![(9, 9), (10, 1)]),
+        ];
+        // Revision 2: each partition's head, then its pairs.
+        let mut v2 = kiwi_core::codec::Writer::new();
+        v2.varint(parts.len() as u64);
+        for (class, field, pairs) in &parts {
+            let bytes = pairs_bytes(pairs);
+            v2.varint(u64::from(*class));
+            v2.u8(*field);
+            v2.varint(pairs.len() as u64);
+            v2.bytes(&bytes);
+        }
+        // Revision 3: the directory, then every partition's pairs.
+        let mut v3 = kiwi_core::codec::Writer::new();
+        v3.varint(parts.len() as u64);
+        for (class, field, pairs) in &parts {
+            v3.varint(u64::from(*class));
+            v3.u8(*field);
+            v3.varint(pairs.len() as u64);
+            v3.varint(pairs_bytes(pairs).len() as u64);
+        }
+        for (_, _, pairs) in &parts {
+            v3.raw(&pairs_bytes(pairs));
+        }
+        let (v2, v3) = (v2.into_bytes(), v3.into_bytes());
+        assert_eq!(decoded(&v2, 2), parts);
+        assert_eq!(decoded(&v3, 3), parts);
+        // The revision-3 directory reads from a prefix; revision 2 needs the record.
+        let directory = 1 + parts.len() * 4;
+        assert!(
+            postings_directory(&v3[..directory], 3, v3.len() as u64)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            postings_directory(&v2[..directory], 2, v2.len() as u64)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            postings_directory(&v3[..2], 3, v3.len() as u64)
+                .unwrap()
+                .is_none()
+        );
+    }
     use crate::indexed::{analyze_fields, paragraph_hashes, trigrams};
 
     fn atom(analyzer: &mut Analyzer, id: &str, parent: Option<u32>, label: &str, body: &str) -> IndexedAtom {

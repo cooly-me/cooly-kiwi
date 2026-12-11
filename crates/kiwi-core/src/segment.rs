@@ -23,6 +23,7 @@
 //! | 12 | edges | symbolic outgoing edges by source atom |
 //! | 13 | reverse edges | a keyed table from target key to the edges that name it |
 //! | 14 | glossary | the glossary definitions by atom |
+//! | 15 | paragraph index | a keyed table from paragraph hash to the atoms holding it (revision 3) |
 
 use crate::codec::{Reader, RecordTable, Writer};
 use crate::error::{KiwiError, Result};
@@ -30,9 +31,14 @@ use crate::ids::{ClassId, decode_chain, encode_chain};
 use crate::model::{AccessDecl, Meta, Tokens};
 
 /// The revision of the segment format (how segments are read). Revision 2 replaced the
-/// FST tables of revision 1, which never shipped, with keyed tables read by range; from
-/// the first released revision on, a reader also reads the revision before it.
-pub const SEGMENT_REVISION: u32 = 2;
+/// FST tables of revision 1, which never shipped, with keyed tables read by range.
+/// Revision 3 puts a postings record's partition directory ahead of its pairs, so a
+/// reader reads the directory alone and then only the partitions it wants, and adds the
+/// paragraph index. A reader also reads the revision before its own.
+pub const SEGMENT_REVISION: u32 = 3;
+
+/// The oldest segment revision this engine reads.
+pub const SEGMENT_REVISION_READ: u32 = SEGMENT_REVISION - 1;
 
 /// Sentinel for "no atom" in `u32` fields (no parent).
 pub const NO_ATOM: u32 = u32::MAX;
@@ -67,6 +73,8 @@ pub mod section {
     pub const REVERSE_EDGES: u32 = 13;
     /// Glossary definitions.
     pub const GLOSSARY: u32 = 14;
+    /// Paragraph hashes to the atoms holding them (revision 3).
+    pub const PARAGRAPH_INDEX: u32 = 15;
 }
 
 /// The BM25F fields, in their stored order.

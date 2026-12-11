@@ -129,6 +129,19 @@ pub fn lookup<'s>(
     len: u64,
     key: &str,
 ) -> Result<Option<Vec<u8>>> {
+    match locate(read, len, key)? {
+        Some((offset, record_len)) => Ok(Some(read(offset, record_len)?.into_owned())),
+        None => Ok(None),
+    }
+}
+
+/// Where the record of `key` is in the keyed table: `(offset, length)`, found by range
+/// without reading the record.
+pub fn locate<'s>(
+    read: &dyn Fn(u64, u64) -> Result<Cow<'s, [u8]>>,
+    len: u64,
+    key: &str,
+) -> Result<Option<(u64, u64)>> {
     if len < HEADER {
         return Err(KiwiError::Corrupt("a keyed table is truncated".into()));
     }
@@ -187,7 +200,7 @@ pub fn lookup<'s>(
             .filter(|e| *e <= end)
             .ok_or_else(|| KiwiError::Corrupt("a keyed record is out of its block".into()))?;
         match found.as_ref().cmp(key.as_bytes()) {
-            std::cmp::Ordering::Equal => return Ok(Some(read(record_start, record_len)?.into_owned())),
+            std::cmp::Ordering::Equal => return Ok(Some((record_start, record_len))),
             std::cmp::Ordering::Greater => return Ok(None),
             std::cmp::Ordering::Less => at = record_end,
         }
