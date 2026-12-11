@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 
 use kiwi_core::ClassId;
+use kiwi_core::codec::Writer;
+use kiwi_core::markdown;
 use kiwi_core::model::{AccessDecl, GlossaryDef, Meta, SymEdge, Tokens};
 use kiwi_core::segment::FIELDS;
 use kiwi_core::text;
@@ -88,6 +90,72 @@ impl IndexedAtom {
     }
 }
 
+/// The revision of everything indexed from an atom besides the analyzer: the plain
+/// text, trigrams, paragraph hashes, passages, quantisation and the key dictionary. It
+/// is part of the engine's compile revision, so a change re-indexes every document.
+pub const INDEX_REVISION: &str = "index-2";
+
+/// What an atom's index is derived from: its stored fields and body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtomBase {
+    /// Atom id.
+    pub id: String,
+    /// Anchor (empty for the root).
+    pub anchor: String,
+    /// Parent index within the document.
+    pub parent: Option<u32>,
+    /// Depth.
+    pub depth: u8,
+    /// Content hash.
+    pub hash: [u8; 32],
+    /// Heading text.
+    pub title: String,
+    /// L0.
+    pub l0: String,
+    /// L1.
+    pub l1: String,
+    /// Token counts.
+    pub tokens: Tokens,
+    /// Access chain.
+    pub chain: Vec<AccessDecl>,
+    /// Ids of sections merged into it.
+    pub aliases: Vec<String>,
+    /// Heading line.
+    pub line: u32,
+    /// L2 Markdown.
+    pub body: String,
+}
+
+/// Indexes one atom: the same function for a freshly compiled atom and for one read
+/// back from a segment, so a document can be indexed again (with other vectors)
+/// without its source.
+pub fn derive_atom(analyzer: &mut Analyzer, base: AtomBase, vector: Option<Quantized>) -> IndexedAtom {
+    let plain = markdown::plain_text(&base.body);
+    let (terms, lengths) = analyze_fields(analyzer, [&base.title, &base.l0, &base.l1, &plain]);
+    let trigrams = trigrams(&base.body);
+    let paragraphs = paragraph_hashes(&base.body);
+    IndexedAtom {
+        id: base.id,
+        anchor: base.anchor,
+        parent: base.parent,
+        depth: base.depth,
+        hash: base.hash,
+        title: base.title,
+        l0: base.l0,
+        l1: base.l1,
+        tokens: base.tokens,
+        chain: base.chain,
+        aliases: base.aliases,
+        line: base.line,
+        body: base.body,
+        terms,
+        lengths,
+        vector,
+        trigrams,
+        paragraphs,
+    }
+}
+
 /// Analyses the four BM25F fields of an atom: its terms with their frequency per
 /// field, sorted by term then field, and the number of terms of each field.
 pub fn analyze_fields(
@@ -113,17 +181,23 @@ pub fn analyze_fields(
 /// section, at a bounded cost.
 pub const PASSAGE_CHARS: usize = 1_000;
 
-/// The text an embedder receives for an atom: its breadcrumb and the start of its plain
-/// body.
-pub fn passage(l0: &str, plain: &str) -> String {
-    let text = format!("{l0}\n{plain}");
+/// The text an embedder receives for an atom: its breadcrumb and the start of the plain
+/// text of its body.
+pub fn passage(l0: &str, body: &str) -> String {
+    let text = format!("{l0}\n{}", markdown::plain_text(body));
     text.chars().take(PASSAGE_CHARS).collect()
 }
 
-/// The key under which an atom's vector is supplied: BLAKE3 of its passage, so an atom
-/// whose passage did not change keeps its vector.
-pub fn passage_hash(passage: &str) -> [u8; 32] {
-    *blake3::hash(passage.as_bytes()).as_bytes()
+/// The key under which an atom's vector is supplied: BLAKE3 of the embedder's model,
+/// the vectors' dimensions and the passage, so a vector is never taken for another
+/// model, another size or another text.
+pub fn passage_hash(model: &str, dims: u32, passage: &str) -> [u8; 32] {
+    let mut w = Writer::new();
+    w.str("kiwi-passage-1");
+    w.str(model);
+    w.u32(dims);
+    w.str(passage);
+    *blake3::hash(&w.into_bytes()).as_bytes()
 }
 
 /// The literal-search trigrams of a body: every three consecutive bytes of each

@@ -116,7 +116,10 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<(u32, u32, Quantized)>> {
         classes.push((r.u32()?, r.u32()? as usize, r.u32()? as usize));
     }
     let total = r.u32()? as usize;
-    if total.saturating_mul(4 + CODE_BYTES + DIMS + 4) > r.remaining() {
+    if total
+        .checked_mul(4 + CODE_BYTES + DIMS + 4)
+        .is_none_or(|n| n > r.remaining())
+    {
         return Err(KiwiError::Corrupt("the vectors section is truncated".into()));
     }
     let mut atoms = Vec::with_capacity(total);
@@ -133,10 +136,14 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<(u32, u32, Quantized)>> {
     let mut out = Vec::with_capacity(total);
     let mut expected = 0usize;
     for (class, first, count) in classes {
+        let end = first
+            .checked_add(count)
+            .filter(|end| *end <= total)
+            .ok_or_else(|| KiwiError::Corrupt("vector classes are out of range".into()))?;
         if first != expected {
             return Err(KiwiError::Corrupt("vector classes are out of order".into()));
         }
-        for index in first..first + count {
+        for index in first..end {
             let mut code = [0u8; CODE_BYTES];
             code.copy_from_slice(&codes[index * CODE_BYTES..(index + 1) * CODE_BYTES]);
             let mut vals = [0i8; DIMS];
@@ -156,7 +163,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<(u32, u32, Quantized)>> {
                 },
             ));
         }
-        expected = first + count;
+        expected = end;
     }
     if expected != total {
         return Err(KiwiError::Corrupt(

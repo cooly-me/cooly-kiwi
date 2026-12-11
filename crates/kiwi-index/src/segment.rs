@@ -2,7 +2,7 @@
 //!
 //! The layouts of the index sections (kinds from `kiwi_core::segment::section`):
 //!
-//! - **postings** (7): a [keyed table](crate::fsttable) from term to its partitions,
+//! - **postings** (7): a [keyed table](crate::keyed) from term to its partitions,
 //!   `count varint`, then per partition sorted by `(class, field)`: `class varint`,
 //!   `field u8`, `postings varint`, `bytes varint`, and `(atom delta varint, tf
 //!   varint)` pairs by local atom id. Document frequency per class is the partition's
@@ -22,10 +22,10 @@
 //! - **glossary** (14): a record table of `(atom u32, term, aliases)` by atom.
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
-use kiwi_core::codec::{Reader, RecordTable, RecordTableWriter, Writer};
+use kiwi_core::codec::{Reader, RecordTableWriter, Writer};
 use kiwi_core::container::{ContainerHeader, ContainerWriter, FIXED_HEADER, SEGMENT_MAGIC};
 use kiwi_core::model::{AccessDecl, EdgeKind, GlossaryDef, ResolveMode, SymEdge};
 use kiwi_core::segment::{
@@ -33,8 +33,8 @@ use kiwi_core::segment::{
 };
 use kiwi_core::{ClassId, KiwiError, Result};
 
-use crate::fsttable::{FstTable, FstTableWriter};
 use crate::indexed::{IndexedAtom, IndexedDoc, doc_keys};
+use crate::keyed::{self, KeyedTable, KeyedTableWriter, record_by_range};
 use crate::vectors::{self, Quantized};
 
 /// Reads ranges of one segment's bytes, borrowed for `'s` where the bytes are in
@@ -240,7 +240,7 @@ pub fn build_segment(docs: &[IndexedDoc], compile_revision: &str) -> Result<Vec<
     c.section(section::BODIES, fmt::encode_bodies(&bodies))?;
     c.section(section::FIELD_LENGTHS, lengths.into_bytes())?;
 
-    let mut table = FstTableWriter::new();
+    let mut table = KeyedTableWriter::new();
     for (term, mut list) in postings {
         list.sort_unstable();
         let mut w = Writer::new();
@@ -305,7 +305,7 @@ pub fn build_segment(docs: &[IndexedDoc], compile_revision: &str) -> Result<Vec<
     w.raw(&paragraphs.into_bytes());
     c.section(section::PARAGRAPHS, w.into_bytes())?;
 
-    let mut table = FstTableWriter::new();
+    let mut table = KeyedTableWriter::new();
     for (key, targets) in &keys {
         let mut w = Writer::new();
         w.varint(targets.len() as u64);
@@ -325,7 +325,7 @@ pub fn build_segment(docs: &[IndexedDoc], compile_revision: &str) -> Result<Vec<
     w.raw(&edges_table.finish());
     c.section(section::EDGES, w.into_bytes())?;
 
-    let mut table = FstTableWriter::new();
+    let mut table = KeyedTableWriter::new();
     for (key, list) in reverse {
         let mut w = Writer::new();
         w.varint(list.len() as u64);
@@ -353,15 +353,36 @@ pub struct StoredEdge {
     pub edge: SymEdge,
 }
 
+/// One document of a segment, read by range: everything its index derives from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredDoc {
+    /// Its row.
+    pub row: DocRow,
+    /// Its atoms' rows.
+    pub atoms: Vec<AtomRow>,
+    /// Each atom's access chain.
+    pub chains: Vec<Vec<AccessDecl>>,
+    /// Each atom's L2 body.
+    pub bodies: Vec<String>,
+    /// Its edges (`from` is the atom's index in the document).
+    pub edges: Vec<SymEdge>,
+    /// Its glossary definitions (`atom` is an index in the document).
+    pub glossary: Vec<GlossaryDef>,
+    /// Each atom's stored vector.
+    pub vectors: Vec<Option<Quantized>>,
+}
+
 const KINDS: usize = 15;
 
-/// Reads a segment through a [`RangeSource`]: the header first, then sections or
-/// single records on demand. Whole sections read once are kept.
+/// Reads a segment through a [`RangeSource`]: the header first, then single records and
+/// keys by range. Every lookup a build or a query makes per key or per atom reads a
+/// few small ranges; only [`SegmentReader::decode_all`] (a merge) and
+/// [`SegmentReader::section`] read whole sections, which are then kept.
 pub struct SegmentReader<'s, S: RangeSource<'s>> {
     source: S,
     header: ContainerHeader,
     sections: [OnceCell<Cow<'s, [u8]>>; KINDS],
-    counts: [OnceCell<u32>; KINDS],
+    counts: RefCell<BTreeMap<(u32, u64), u32>>,
 }
 
 impl<'s, S: RangeSource<'s>> std::fmt::Debug for SegmentReader<'s, S> {
@@ -373,12 +394,24 @@ impl<'s, S: RangeSource<'s>> std::fmt::Debug for SegmentReader<'s, S> {
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Result<u32> {
+    let end = at
+        .checked_add(4)
+        .ok_or_else(|| KiwiError::Corrupt("an offset".into()))?;
     let slot = bytes
-        .get(at..at + 4)
+        .get(at..end)
         .ok_or_else(|| KiwiError::Corrupt("a u32 is out of range".into()))?;
     let mut out = [0u8; 4];
     out.copy_from_slice(slot);
     Ok(u32::from_le_bytes(out))
+}
+
+fn corrupt(what: &str) -> KiwiError {
+    KiwiError::Corrupt(what.to_owned())
+}
+
+/// `a × b` for sizes read from untrusted bytes.
+fn mul(a: usize, b: usize) -> Result<usize> {
+    a.checked_mul(b).ok_or_else(|| corrupt("a size overflows"))
 }
 
 impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
@@ -386,10 +419,9 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
     pub fn open(source: S, total: u64) -> Result<Self> {
         let prefix = source.read(0, FIXED_HEADER)?;
         let (revision, count) = ContainerHeader::section_count(&prefix, SEGMENT_MAGIC)?;
-        if revision != SEGMENT_REVISION && revision + 1 != SEGMENT_REVISION {
+        if revision != SEGMENT_REVISION {
             return Err(KiwiError::Format(format!(
-                "segment revision {revision} (this engine reads {} and {SEGMENT_REVISION})",
-                SEGMENT_REVISION - 1
+                "segment revision {revision} (this engine reads {SEGMENT_REVISION})"
             )));
         }
         let head = source.read(0, FIXED_HEADER + ContainerHeader::table_len(count))?;
@@ -398,7 +430,7 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
             source,
             header,
             sections: Default::default(),
-            counts: Default::default(),
+            counts: RefCell::default(),
         })
     }
 
@@ -407,11 +439,8 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
         &self.header
     }
 
-    /// The whole bytes of section `kind`, read once.
+    /// The whole bytes of section `kind`, read once and kept.
     pub fn section(&self, kind: u32) -> Result<&[u8]> {
-        if kind as usize >= KINDS {
-            return Err(KiwiError::Corrupt(format!("section kind {kind}")));
-        }
         let slot = self
             .sections
             .get(kind as usize)
@@ -424,7 +453,8 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
         Ok(slot.get_or_init(|| bytes))
     }
 
-    fn range(&self, kind: u32, offset: u64, len: u64) -> Result<Cow<'s, [u8]>> {
+    /// `len` bytes at `offset` of section `kind`.
+    pub fn range(&self, kind: u32, offset: u64, len: u64) -> Result<Cow<'s, [u8]>> {
         let range = self.header.require(kind)?;
         if offset.checked_add(len).is_none_or(|end| end > range.len) {
             return Err(KiwiError::Corrupt(format!("a read past section {kind}")));
@@ -432,31 +462,31 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
         self.source.read(range.offset + offset, len)
     }
 
+    fn u32_in(&self, kind: u32, offset: u64) -> Result<u32> {
+        u32_at(&self.range(kind, offset, 4)?, 0)
+    }
+
+    fn count(&self, kind: u32, base: u64) -> Result<u32> {
+        if let Some(count) = self.counts.borrow().get(&(kind, base)) {
+            return Ok(*count);
+        }
+        let count = self.u32_in(kind, base)?;
+        self.counts.borrow_mut().insert((kind, base), count);
+        Ok(count)
+    }
+
     /// Record `index` of the record table that starts at `base` within section `kind`,
     /// read by range (two small reads).
     fn record(&self, kind: u32, base: u64, index: u32) -> Result<Cow<'s, [u8]>> {
-        let slot = self
-            .counts
-            .get(kind as usize)
-            .ok_or_else(|| KiwiError::Corrupt(format!("section kind {kind}")))?;
-        let count = match slot.get() {
-            Some(count) => *count,
-            None => {
-                let count = u32_at(&self.range(kind, base, 4)?, 0)?;
-                *slot.get_or_init(|| count)
-            }
-        };
-        if index >= count {
-            return Err(KiwiError::Corrupt(format!(
-                "record {index} of {count} in section {kind}"
-            )));
-        }
-        let offsets = self.range(kind, base + 4 + 4 * u64::from(index), 8)?;
-        let (start, end) = (u64::from(u32_at(&offsets, 0)?), u64::from(u32_at(&offsets, 4)?));
-        if end < start {
-            return Err(KiwiError::Corrupt("record offsets out of order".into()));
-        }
-        self.range(kind, base + 4 + 4 * (u64::from(count) + 1) + start, end - start)
+        let count = self.count(kind, base)?;
+        let read = |offset: u64, len: u64| self.range(kind, offset, len);
+        record_by_range(&read, base, count, index)
+    }
+
+    fn keyed(&self, kind: u32, key: &str) -> Result<Option<Vec<u8>>> {
+        let range = self.header.require(kind)?;
+        let read = |offset: u64, len: u64| self.range(kind, offset, len);
+        keyed::lookup(&read, range.len, key)
     }
 
     /// The meta section.
@@ -484,15 +514,63 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
         AtomRow::decode(&self.record(section::ATOMS, 0, local)?)
     }
 
-    /// The edges whose index is in `first..first + count`, read by range.
-    pub fn edges(&self, first: u32, count: u32) -> Result<Vec<StoredEdge>> {
-        let atoms = u64::from(u32_at(&self.range(section::EDGES, 0, 4)?, 0)?);
-        let base = 4 + 4 * (atoms + 1);
-        let mut out = Vec::with_capacity(count as usize);
-        for index in first..first + count {
-            out.push(self.edge_at(base, index)?);
+    /// The L2 body of atom `local`, read by range (one block).
+    pub fn body(&self, local: u32) -> Result<String> {
+        let kind = section::BODIES;
+        let (atoms, blocks) = (u64::from(self.u32_in(kind, 0)?), u64::from(self.u32_in(kind, 4)?));
+        if u64::from(local) >= atoms {
+            return Err(KiwiError::Corrupt(format!("body {local} of {atoms}")));
+        }
+        let entry = self.range(kind, 8 + 12 * u64::from(local), 12)?;
+        let (block, start, len) = (
+            u64::from(u32_at(&entry, 0)?),
+            u32_at(&entry, 4)?,
+            u32_at(&entry, 8)?,
+        );
+        if block >= blocks {
+            return Err(corrupt("a body names a missing block"));
+        }
+        let info = self.range(kind, 8 + 12 * atoms + 16 * block, 16)?;
+        let mut r = Reader::new(&info);
+        let (offset, compressed, raw) = (r.u64()?, r.u32()?, r.u32()?);
+        let data_start = 8 + 12 * atoms + 16 * blocks;
+        let data = self.range(
+            kind,
+            data_start
+                .checked_add(offset)
+                .ok_or_else(|| corrupt("a body block is out of range"))?,
+            u64::from(compressed),
+        )?;
+        let block = fmt::decompress_block(&data, raw as usize)?;
+        fmt::slice_body(&block, start as usize, len as usize)
+    }
+
+    /// The field lengths of atom `local`.
+    pub fn lengths(&self, local: u32) -> Result<[u32; FIELDS]> {
+        let bytes = self.range(
+            section::FIELD_LENGTHS,
+            u64::from(local) * (FIELDS as u64) * 4,
+            FIELDS as u64 * 4,
+        )?;
+        let mut out = [0u32; FIELDS];
+        for (f, slot) in out.iter_mut().enumerate() {
+            *slot = u32_at(&bytes, f * 4)?;
         }
         Ok(out)
+    }
+
+    fn edges_base(&self) -> Result<u64> {
+        let atoms = u64::from(self.u32_in(section::EDGES, 0)?);
+        Ok(4 + 4 * (atoms + 1))
+    }
+
+    /// The edges whose index is in `first..first + count`, read by range.
+    pub fn edges(&self, first: u32, count: u32) -> Result<Vec<StoredEdge>> {
+        let base = self.edges_base()?;
+        let end = first
+            .checked_add(count)
+            .ok_or_else(|| corrupt("an edge range overflows"))?;
+        (first..end).map(|index| self.edge_at(base, index)).collect()
     }
 
     fn edge_at(&self, base: u64, index: u32) -> Result<StoredEdge> {
@@ -518,13 +596,12 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
         })
     }
 
-    /// The atoms, with their kinds, that key `key` names in this segment.
+    /// The atoms, with their kinds, that key `key` names in this segment (by range).
     pub fn lookup(&self, key: &str) -> Result<Vec<(u32, u8)>> {
-        let table = FstTable::parse(self.section(section::KEYS)?)?;
-        let Some(record) = table.get(key)? else {
+        let Some(record) = self.keyed(section::KEYS, key)? else {
             return Ok(Vec::new());
         };
-        let mut r = Reader::new(record);
+        let mut r = Reader::new(&record);
         let count = r.count()?;
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
@@ -534,38 +611,47 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
         Ok(out)
     }
 
-    /// The edges of this segment whose target key is `key`.
+    /// The edges of this segment whose target key is `key` (by range).
     pub fn incoming(&self, key: &str) -> Result<Vec<StoredEdge>> {
-        let table = FstTable::parse(self.section(section::REVERSE_EDGES)?)?;
-        let Some(record) = table.get(key)? else {
+        let Some(record) = self.keyed(section::REVERSE_EDGES, key)? else {
             return Ok(Vec::new());
         };
-        let mut r = Reader::new(record);
+        let mut r = Reader::new(&record);
         let count = r.count()?;
         let mut indexes = Vec::with_capacity(count);
         let mut last = 0u32;
         for _ in 0..count {
-            last += r.varint_u32()?;
+            last = last
+                .checked_add(r.varint_u32()?)
+                .ok_or_else(|| corrupt("an edge index overflows"))?;
             indexes.push(last);
         }
         r.finish("reverse edges")?;
-        let atoms = u64::from(u32_at(&self.range(section::EDGES, 0, 4)?, 0)?);
-        let base = 4 + 4 * (atoms + 1);
+        let base = self.edges_base()?;
         indexes
             .into_iter()
             .map(|index| self.edge_at(base, index))
             .collect()
     }
 
+    /// The postings record of `term` (its partitions), by range.
+    pub fn postings(&self, term: &str) -> Result<Option<Vec<u8>>> {
+        self.keyed(section::POSTINGS, term)
+    }
+
     /// The glossary definitions of the atoms `first..first + count`, as
-    /// `(local atom, term, aliases)`.
+    /// `(local atom, term, aliases)`, by range.
     pub fn glossary(&self, first: u32, count: u32) -> Result<Vec<(u32, String, Vec<String>)>> {
-        let table = RecordTable::parse(self.section(section::GLOSSARY)?)?;
-        let atom_of = |index: usize| -> Result<u32> { u32_at(table.get(index)?, 0) };
+        let kind = section::GLOSSARY;
+        let entries = self.count(kind, 0)?;
+        let end = first
+            .checked_add(count)
+            .ok_or_else(|| corrupt("a glossary range overflows"))?;
+        let atom_of = |index: u32| -> Result<u32> { u32_at(&self.record(kind, 0, index)?, 0) };
         // Entries are sorted by atom: find the first at or after `first`.
-        let (mut lo, mut hi) = (0usize, table.len());
+        let (mut lo, mut hi) = (0u32, entries);
         while lo < hi {
-            let mid = (lo + hi) / 2;
+            let mid = lo + (hi - lo) / 2;
             if atom_of(mid)? < first {
                 lo = mid + 1;
             } else {
@@ -573,10 +659,11 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
             }
         }
         let mut out = Vec::new();
-        for index in lo..table.len() {
-            let mut r = Reader::new(table.get(index)?);
+        for index in lo..entries {
+            let record = self.record(kind, 0, index)?;
+            let mut r = Reader::new(&record);
             let atom = r.u32()?;
-            if atom >= first + count {
+            if atom >= end {
                 break;
             }
             out.push((atom, r.string()?, r.strings()?));
@@ -584,22 +671,132 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
         Ok(out)
     }
 
-    /// Decodes every document back into its indexed form (for a merge).
+    /// The stored vector of atom `local`, whose class index in the segment is `class`,
+    /// by range.
+    pub fn vector(&self, local: u32, class: u32) -> Result<Option<Quantized>> {
+        let kind = section::VECTORS;
+        if self.u32_in(kind, 0)? as usize != vectors::DIMS {
+            return Err(corrupt("vectors of another dimension"));
+        }
+        let classes = u64::from(self.u32_in(kind, 4)?);
+        let table = self.range(kind, 8, 12 * classes)?;
+        let mut entry = None;
+        for i in 0..classes as usize {
+            if u32_at(&table, i * 12)? == class {
+                entry = Some((u32_at(&table, i * 12 + 4)?, u32_at(&table, i * 12 + 8)?));
+                break;
+            }
+        }
+        let Some((first, count)) = entry else {
+            return Ok(None);
+        };
+        let total = u64::from(self.u32_in(kind, 8 + 12 * classes)?);
+        let atoms_base = 12 + 12 * classes;
+        let end = first
+            .checked_add(count)
+            .filter(|end| u64::from(*end) <= total)
+            .ok_or_else(|| corrupt("vector classes are out of range"))?;
+        let (mut lo, mut hi) = (first, end);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let atom = self.u32_in(kind, atoms_base + 4 * u64::from(mid))?;
+            match atom.cmp(&local) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let i = u64::from(mid);
+                    let (cb, dims) = (vectors::CODE_BYTES as u64, vectors::DIMS as u64);
+                    let codes = atoms_base + 4 * total;
+                    let values = codes + cb * total;
+                    let scales = values + dims * total;
+                    let code = self.range(kind, codes + cb * i, cb)?;
+                    let vals = self.range(kind, values + dims * i, dims)?;
+                    let scale = self.range(kind, scales + 4 * i, 4)?;
+                    let mut out = Quantized {
+                        code: [0; vectors::CODE_BYTES],
+                        values: [0; vectors::DIMS],
+                        scale: f32::from_bits(u32_at(&scale, 0)?),
+                    };
+                    out.code.copy_from_slice(&code);
+                    for (slot, byte) in out.values.iter_mut().zip(vals.iter()) {
+                        *slot = *byte as i8;
+                    }
+                    return Ok(Some(out));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Document `index` with everything its index derives from, read by range: a
+    /// document can be indexed again (new vectors) without its source or a compile.
+    pub fn stored_doc(&self, index: u32) -> Result<StoredDoc> {
+        let row = self.doc(index)?;
+        let classes = self.classes()?;
+        let end = row
+            .first_atom
+            .checked_add(row.atom_count)
+            .ok_or_else(|| corrupt("a document's atoms overflow"))?;
+        let mut atoms = Vec::new();
+        let mut chains = Vec::new();
+        let mut bodies = Vec::new();
+        let mut vectors = Vec::new();
+        for local in row.first_atom..end {
+            let atom = self.atom(local)?;
+            let chain = classes
+                .get(atom.class as usize)
+                .ok_or_else(|| corrupt("an atom names a missing class"))?
+                .1
+                .clone();
+            chains.push(chain);
+            bodies.push(self.body(local)?);
+            vectors.push(self.vector(local, atom.class)?);
+            atoms.push(atom);
+        }
+        let edges = self
+            .edges(row.first_edge, row.edge_count)?
+            .into_iter()
+            .map(|stored| relative_edge(stored, row.first_atom, row.atom_count))
+            .collect::<Result<_>>()?;
+        let glossary = self
+            .glossary(row.first_atom, row.atom_count)?
+            .into_iter()
+            .map(|(atom, term, aliases)| {
+                Ok(GlossaryDef {
+                    term,
+                    aliases,
+                    atom: relative(atom, row.first_atom, row.atom_count)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(StoredDoc {
+            row,
+            atoms,
+            chains,
+            bodies,
+            edges,
+            glossary,
+            vectors,
+        })
+    }
+
+    /// Decodes every document back into its indexed form (for a merge), from the
+    /// stored index sections.
     pub fn decode_all(&self) -> Result<Vec<IndexedDoc>> {
         let classes = self.classes()?;
         let docs = self.docs()?;
         let atoms = fmt::decode_table(self.section(section::ATOMS)?, AtomRow::decode)?;
         let bodies = Bodies::parse(self.section(section::BODIES)?)?.all()?;
         if bodies.len() != atoms.len() {
-            return Err(KiwiError::Corrupt("bodies and atoms disagree".into()));
+            return Err(corrupt("bodies and atoms disagree"));
         }
         let n = atoms.len();
         let lengths_bytes = self.section(section::FIELD_LENGTHS)?;
-        if lengths_bytes.len() != n * FIELDS * 4 {
-            return Err(KiwiError::Corrupt("field lengths and atoms disagree".into()));
+        if lengths_bytes.len() != mul(mul(n, FIELDS)?, 4)? {
+            return Err(corrupt("field lengths and atoms disagree"));
         }
         let mut terms: Vec<Vec<(String, u8, u32)>> = vec![Vec::new(); n];
-        let postings = FstTable::parse(self.section(section::POSTINGS)?)?;
+        let postings = KeyedTable::parse(self.section(section::POSTINGS)?)?;
         for (term, record) in postings.entries()? {
             let mut r = Reader::new(record);
             let partitions = r.count()?;
@@ -610,11 +807,13 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
                 let mut pairs = Reader::new(r.bytes()?);
                 let mut atom = 0u32;
                 for _ in 0..count {
-                    atom += pairs.varint_u32()?;
+                    atom = atom
+                        .checked_add(pairs.varint_u32()?)
+                        .ok_or_else(|| corrupt("a posting overflows"))?;
                     let tf = pairs.varint_u32()?;
                     terms
                         .get_mut(atom as usize)
-                        .ok_or_else(|| KiwiError::Corrupt("a posting names a missing atom".into()))?
+                        .ok_or_else(|| corrupt("a posting names a missing atom"))?
                         .push((term.clone(), field, tf));
                 }
                 pairs.finish("postings")?;
@@ -628,19 +827,15 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
         for (_, atom, vector) in vectors::decode(self.section(section::VECTORS)?)? {
             *vectors
                 .get_mut(atom as usize)
-                .ok_or_else(|| KiwiError::Corrupt("a vector names a missing atom".into()))? = Some(vector);
+                .ok_or_else(|| corrupt("a vector names a missing atom"))? = Some(vector);
         }
         let mut trigrams: Vec<Vec<u32>> = vec![Vec::new(); n];
         {
             let bytes = self.section(section::TRIGRAMS)?;
             let mut r = Reader::new(bytes);
             let count = r.u32()? as usize;
-            let grams = r.take(
-                count
-                    .checked_mul(4)
-                    .ok_or_else(|| KiwiError::Corrupt("trigrams".into()))?,
-            )?;
-            let offsets = r.take((count + 1) * 4)?;
+            let grams = r.take(mul(count, 4)?)?;
+            let offsets = r.take(mul(count.checked_add(1).ok_or_else(|| corrupt("trigrams"))?, 4)?)?;
             let data = &bytes[r.position()..];
             for i in 0..count {
                 let gram = u32_at(grams, i * 4)?;
@@ -650,14 +845,16 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
                 );
                 let mut list = Reader::new(
                     data.get(start..end)
-                        .ok_or_else(|| KiwiError::Corrupt("a trigram list is out of range".into()))?,
+                        .ok_or_else(|| corrupt("a trigram list is out of range"))?,
                 );
                 let mut atom = 0u32;
                 while !list.is_done() {
-                    atom += list.varint_u32()?;
+                    atom = atom
+                        .checked_add(list.varint_u32()?)
+                        .ok_or_else(|| corrupt("a trigram list overflows"))?;
                     trigrams
                         .get_mut(atom as usize)
-                        .ok_or_else(|| KiwiError::Corrupt("a trigram names a missing atom".into()))?
+                        .ok_or_else(|| corrupt("a trigram names a missing atom"))?
                         .push(gram);
                 }
             }
@@ -667,48 +864,54 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
             let bytes = self.section(section::PARAGRAPHS)?;
             let mut r = Reader::new(bytes);
             if r.u32()? as usize != n {
-                return Err(KiwiError::Corrupt("paragraphs and atoms disagree".into()));
+                return Err(corrupt("paragraphs and atoms disagree"));
             }
-            let offsets = r.take((n + 1) * 4)?;
+            let offsets = r.take(mul(n + 1, 4)?)?;
             let data = &bytes[r.position()..];
             for i in 0..n {
                 let (start, end) = (
                     u32_at(offsets, i * 4)? as usize,
                     u32_at(offsets, i * 4 + 4)? as usize,
                 );
-                let mut list = Vec::with_capacity(end.saturating_sub(start));
-                for k in start..end {
-                    let mut hash = [0u8; 16];
-                    hash.copy_from_slice(
-                        data.get(k * 16..k * 16 + 16)
-                            .ok_or_else(|| KiwiError::Corrupt("a paragraph hash is out of range".into()))?,
-                    );
-                    list.push(hash);
-                }
-                paragraphs.push(list);
+                let slice = data
+                    .get(mul(start, 16)?..mul(end, 16)?)
+                    .ok_or_else(|| corrupt("paragraph hashes are out of range"))?;
+                paragraphs.push(slice.as_chunks::<16>().0.to_vec());
             }
         }
         let mut out = Vec::with_capacity(docs.len());
         for row in docs {
             let (first, count) = (row.first_atom as usize, row.atom_count as usize);
-            let mut doc_atoms = Vec::with_capacity(count);
-            for local in first..first + count {
+            let end = first
+                .checked_add(count)
+                .ok_or_else(|| corrupt("a document overflows"))?;
+            let mut doc_atoms = Vec::with_capacity(count.min(n));
+            for local in first..end {
                 let atom = atoms
                     .get(local)
-                    .ok_or_else(|| KiwiError::Corrupt("a document's atoms are out of range".into()))?;
+                    .ok_or_else(|| corrupt("a document's atoms are out of range"))?;
                 let chain = classes
                     .get(atom.class as usize)
-                    .ok_or_else(|| KiwiError::Corrupt("an atom names a missing class".into()))?
+                    .ok_or_else(|| corrupt("an atom names a missing class"))?
                     .1
                     .clone();
                 let mut lengths = [0u32; FIELDS];
                 for (f, slot) in lengths.iter_mut().enumerate() {
                     *slot = u32_at(lengths_bytes, (local * FIELDS + f) * 4)?;
                 }
+                let parent = if atom.parent == NO_ATOM {
+                    None
+                } else {
+                    let parent = relative(atom.parent, row.first_atom, row.atom_count)?;
+                    if parent as usize >= local - first {
+                        return Err(corrupt("a parent after its child"));
+                    }
+                    Some(parent)
+                };
                 doc_atoms.push(IndexedAtom {
                     id: atom.id.clone(),
                     anchor: atom.anchor.clone(),
-                    parent: (atom.parent != NO_ATOM).then(|| atom.parent - first as u32),
+                    parent,
                     depth: atom.depth,
                     hash: atom.hash,
                     title: atom.title.clone(),
@@ -729,20 +932,19 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
             let edges = self
                 .edges(row.first_edge, row.edge_count)?
                 .into_iter()
-                .map(|stored| SymEdge {
-                    from: stored.from - row.first_atom,
-                    ..stored.edge
-                })
-                .collect();
+                .map(|stored| relative_edge(stored, row.first_atom, row.atom_count))
+                .collect::<Result<_>>()?;
             let glossary = self
                 .glossary(row.first_atom, row.atom_count)?
                 .into_iter()
-                .map(|(atom, term, aliases)| GlossaryDef {
-                    term,
-                    aliases,
-                    atom: atom - row.first_atom,
+                .map(|(atom, term, aliases)| {
+                    Ok(GlossaryDef {
+                        term,
+                        aliases,
+                        atom: relative(atom, row.first_atom, row.atom_count)?,
+                    })
                 })
-                .collect();
+                .collect::<Result<_>>()?;
             out.push(IndexedDoc {
                 path: row.path,
                 doc_id: row.doc_id,
@@ -758,6 +960,37 @@ impl<'s, S: RangeSource<'s>> SegmentReader<'s, S> {
         }
         Ok(out)
     }
+}
+
+/// A local atom id as an index within a document of `count` atoms from `first`.
+fn relative(local: u32, first: u32, count: u32) -> Result<u32> {
+    local
+        .checked_sub(first)
+        .filter(|i| *i < count)
+        .ok_or_else(|| corrupt("an atom lies outside its document"))
+}
+
+fn relative_edge(stored: StoredEdge, first: u32, count: u32) -> Result<SymEdge> {
+    Ok(SymEdge {
+        from: relative(stored.from, first, count)?,
+        ..stored.edge
+    })
+}
+
+/// The live document frequency of one postings partition: its postings minus those of
+/// tombstoned atoms. A partition stores its length, so a segment without tombstones
+/// answers at once; otherwise the walk is bounded by the partition's length (and a
+/// merge bounds the dead share of a snapshot).
+pub fn live_df(
+    partition_len: u32,
+    atoms: impl Iterator<Item = u32>,
+    dead: &dyn Fn(u32) -> bool,
+    any_dead: bool,
+) -> u32 {
+    if !any_dead {
+        return partition_len;
+    }
+    atoms.filter(|atom| !dead(*atom)).count() as u32
 }
 
 #[cfg(test)]
@@ -901,5 +1134,60 @@ mod tests {
         assert!(build_segment(&docs, "r1").is_err());
         let bytes = build_segment(&sample(), "r1").unwrap();
         assert!(SegmentReader::open(bytes.as_slice(), bytes.len() as u64 - 1).is_err());
+    }
+
+    /// A range source that counts what it reads.
+    struct Counting<'a>(&'a [u8], std::cell::Cell<u64>);
+
+    impl<'a> RangeSource<'a> for &Counting<'a> {
+        fn read(&self, offset: u64, len: u64) -> Result<Cow<'a, [u8]>> {
+            self.1.set(self.1.get() + len);
+            self.0.read(offset, len)
+        }
+    }
+
+    #[test]
+    fn lookups_read_a_few_ranges_not_whole_sections() {
+        let mut a = Analyzer::new();
+        let docs: Vec<IndexedDoc> = (0..400)
+            .map(|i| {
+                let path = format!("docs/d{i:04}");
+                let edges = vec![SymEdge {
+                    from: 0,
+                    kind: EdgeKind::Mentions,
+                    mode: ResolveMode::Link,
+                    key: format!("docs/d{:04}", (i + 1) % 400),
+                    target: String::new(),
+                }];
+                doc(
+                    &path,
+                    vec![atom(&mut a, &path, None, "internal", "Some body text.")],
+                    edges,
+                )
+            })
+            .collect();
+        let bytes = build_segment(&docs, "r1").unwrap();
+        let counting = Counting(&bytes, std::cell::Cell::new(0));
+        let reader = SegmentReader::open(&counting, bytes.len() as u64).unwrap();
+        let keys_len = reader.header().require(section::KEYS).unwrap().len;
+        counting.1.set(0);
+        assert_eq!(reader.lookup("docs/d0123").unwrap().len(), 1);
+        let read = counting.1.get();
+        assert!(read * 5 < keys_len, "a lookup read {read} of {keys_len} bytes");
+        counting.1.set(0);
+        assert_eq!(reader.incoming("docs/d0123").unwrap().len(), 1);
+        assert_eq!(reader.glossary(5, 1).unwrap().len(), 1);
+        assert!(reader.lookup("nothing").unwrap().is_empty());
+        let stored = reader.stored_doc(7).unwrap();
+        assert_eq!(stored.row.path, "docs/d0007");
+        assert_eq!(stored.bodies, vec!["Some body text.".to_owned()]);
+        assert!(counting.1.get() < bytes.len() as u64 / 10);
+    }
+
+    #[test]
+    fn live_document_frequency_skips_the_dead_and_is_free_without_them() {
+        let dead = |atom: u32| atom.is_multiple_of(2);
+        assert_eq!(live_df(4, [0, 1, 2, 3].into_iter(), &dead, true), 2);
+        assert_eq!(live_df(4, std::iter::empty(), &dead, false), 4);
     }
 }
