@@ -113,6 +113,12 @@ mod bindings {
         pub fn commit(&self) -> String {
             self.0.manifest.commit.clone()
         }
+
+        /// Its content id (hex): the BLAKE3 of the manifest's bytes.
+        #[wasm_bindgen(getter)]
+        pub fn id(&self) -> String {
+            self.0.id.to_hex()
+        }
     }
 
     /// One shard's engine over the segments it holds of one snapshot.

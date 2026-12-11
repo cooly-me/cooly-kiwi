@@ -143,6 +143,10 @@ pub struct Corpus<'a> {
     pub reranker: Option<View>,
     /// For a record corpus: the shard holding its memtable.
     pub memtable: Option<usize>,
+    /// The namespace its ids are qualified with in a federated answer, when not the
+    /// snapshot's own: a server federating record corpora that share their governance
+    /// (and so its `[corpus] namespace`) names each by its corpus.
+    pub namespace: Option<String>,
 }
 
 /// The pinned snapshot of an atom resource call.
@@ -634,7 +638,10 @@ impl<'c, 'a> Ctx<'c, 'a> {
         let audit = corpora
             .iter()
             .map(|c| AuditPart {
-                namespace: c.snapshot.manifest.namespace.clone(),
+                namespace: c
+                    .namespace
+                    .clone()
+                    .unwrap_or_else(|| c.snapshot.manifest.namespace.clone()),
                 ..AuditPart::default()
             })
             .collect();
@@ -790,7 +797,11 @@ impl<'c, 'a> Ctx<'c, 'a> {
     }
 
     fn namespace(&self, c: usize) -> &str {
-        &self.corpora[c].snapshot.manifest.namespace
+        let corpus = &self.corpora[c];
+        corpus
+            .namespace
+            .as_deref()
+            .unwrap_or(&corpus.snapshot.manifest.namespace)
     }
 
     /// Whether the caller can see anything of corpus `c`.

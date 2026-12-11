@@ -167,6 +167,7 @@ fn corpus<'a>(served: &'a Served, view: &kiwi_engine::query::View) -> Corpus<'a>
         embedder: None,
         reranker: None,
         memtable: served.memtable,
+        namespace: None,
     }
 }
 
@@ -468,4 +469,31 @@ fn the_dense_cap_counts_what_passes_and_degrades_only_its_shard_and_corpus() {
     let answer = kiwi_engine::query::run(&corpora, &dense_search(None), &mut cluster).unwrap();
     let degraded: Vec<bool> = answer.audit.iter().map(|p| p.degraded).collect();
     assert_eq!(degraded, [true, false]);
+}
+
+#[test]
+fn a_named_namespace_qualifies_a_corpus_sharing_its_governance() {
+    // Two snapshots of one governance (the same `[corpus] namespace`), as a server
+    // federating a record corpus with its repository serves them: each is named.
+    let a = big_served(1);
+    let b = serve_layered(&big("big"), "c2", &Layering::default());
+    let view_a = a.view("alice", "cli", "stdio");
+    let view_b = b.view("alice", "cli", "stdio");
+    let corpora = [
+        corpus(&a, &view_a),
+        Corpus {
+            namespace: Some("tickets".into()),
+            ..corpus(&b, &view_b)
+        },
+    ];
+    let tool = Tool::Search(SearchRequest {
+        queries: vec!["ledger".into()],
+        ..SearchRequest::default()
+    });
+    let mut cluster = LocalCluster::new(vec![a.shards.iter().collect(), b.shards.iter().collect()]);
+    let answer = kiwi_engine::query::run(&corpora, &tool, &mut cluster).unwrap();
+    let namespaces: Vec<&str> = answer.audit.iter().map(|p| p.namespace.as_str()).collect();
+    assert_eq!(namespaces, ["big", "tickets"]);
+    assert!(answer.json.contains("\"tickets:"), "{}", answer.json);
+    assert!(answer.json.contains("\"big:"), "{}", answer.json);
 }
