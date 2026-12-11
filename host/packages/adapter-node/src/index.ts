@@ -37,6 +37,8 @@ export * from "./actors.js";
 export * from "./blob-fs.js";
 export * from "./blob-s3.js";
 export * from "./platform.js";
+export * from "./public-fetch.js";
+export * from "./serve.js";
 export * from "./sqlite.js";
 export * from "./telemetry.js";
 export * from "./workers.js";
