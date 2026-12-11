@@ -2,13 +2,15 @@ import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { decodeJwt } from "jose";
 import { utf8Bytes } from "@kiwi/connect-client";
-import { SIGNAL_MAX_ATTEMPTS, signalBackoffMs, type ConnectDO } from "../src/connect-do.js";
+import { SIGNAL_MAX_ATTEMPTS, signalBackoffMs } from "../src/connect-do.js";
 import type { FakeGitHub } from "./fake-github.js";
 import {
   clientFor,
   connectFetch,
   installFakeGitHub,
   ISSUER,
+  freshInstallationId,
+  installationStub,
   registeredDeployment,
   type Deployment,
   must,
@@ -65,21 +67,7 @@ async function deliver(
   });
 }
 
-/** The installation's object, found the way Connect names it. */
-async function objectOf(installationId: number): Promise<DurableObjectStub<ConnectDO>> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    utf8Bytes(env.DO_NAME_KEY),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const mac = new Uint8Array(
-    await crypto.subtle.sign("HMAC", key, utf8Bytes(`installation:${installationId}`)),
-  );
-  const name = Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join("");
-  return env.CONNECT.get(env.CONNECT.idFromName(name));
-}
+const objectOf = installationStub;
 
 async function signalRow(deployment: Deployment, delivery: string) {
   return runInDurableObject(
@@ -159,6 +147,29 @@ describe("webhook verification", () => {
     const { deployment } = await setup();
     const response = await deliver("push", { installation: { id: deployment.installationId } });
     expect(response.status).toBe(400);
+  });
+});
+
+describe("webhook reading", () => {
+  it("refuses a relayed event larger than 1 MiB before verifying it", async () => {
+    const { deployment } = await setup();
+    const payload = {
+      ...pushPayload(deployment.installationId),
+      padding: "x".repeat(1024 * 1024),
+    };
+    const response = await deliver("push", payload, { delivery: "huge-1" });
+    expect(response.status).toBe(413);
+    expect(await signalRow(deployment, "huge-1")).toBeUndefined();
+  });
+
+  it("stores nothing for a signal about an installation nobody registered", async () => {
+    installFakeGitHub();
+    const unknown = freshInstallationId();
+    await deliver("push", pushPayload(unknown), { delivery: "nobody-1" });
+    const tables = await runInDurableObject(await objectOf(unknown), (_i, state) =>
+      state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table'").toArray(),
+    );
+    expect(tables).toEqual([]);
   });
 });
 

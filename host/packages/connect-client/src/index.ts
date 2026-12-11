@@ -22,11 +22,11 @@ export {
 } from "./device-flow.js";
 export {
   ConnectForgeCredentials,
+  answerVerification,
   connectDeployment,
   fetchConnectMetadata,
   registerDeployment,
   type ConnectCredentialsOptions,
-  type ConnectRegistrationResult,
 } from "./connect.js";
 export { GitHubAppForgeCredentials, type GitHubAppOptions } from "./own-app.js";
 export * as github from "./github.js";

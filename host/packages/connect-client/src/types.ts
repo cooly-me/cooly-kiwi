@@ -1,15 +1,27 @@
 import { z } from "zod";
 
-/** The installation permissions of the Kiwi GitHub App; no token ever exceeds them. */
-export const KIWI_APP_PERMISSIONS = {
+/** The repository permissions installation tokens carry at most; no token ever exceeds them. */
+export const KIWI_TOKEN_PERMISSIONS = {
   contents: "write",
   pull_requests: "write",
   checks: "write",
   metadata: "read",
 } as const satisfies Record<string, PermissionLevel>;
 
+/**
+ * Every permission the Kiwi GitHub App is created with: the token permissions, the
+ * organisation permission `members: read` (Connect checks that a registrant owns the
+ * installation's organisation with the person's own token, which GitHub allows only to
+ * Apps holding it) and the account permission `email_addresses: read` (sign-in).
+ */
+export const KIWI_APP_PERMISSIONS = {
+  ...KIWI_TOKEN_PERMISSIONS,
+  members: "read",
+  email_addresses: "read",
+} as const satisfies Record<string, PermissionLevel>;
+
 export type PermissionLevel = "read" | "write";
-export type PermissionName = keyof typeof KIWI_APP_PERMISSIONS;
+export type PermissionName = keyof typeof KIWI_TOKEN_PERMISSIONS;
 
 export const permissionsSchema = z
   .object({

@@ -17,5 +17,13 @@
     "bindings": [{ "name": "CONNECT", "class_name": "ConnectDO" }],
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ConnectDO"] }],
+  // Workers Rate Limiting. A namespace_id is a number chosen per account, not a resource
+  // to create; change them only if they clash with another Worker's on the account.
+  "ratelimits": [
+    { "name": "RL_IP", "namespace_id": "4801", "simple": { "limit": 300, "period": 60 } },
+    { "name": "RL_AUTH_FAIL", "namespace_id": "4802", "simple": { "limit": 30, "period": 60 } },
+    { "name": "RL_LOGIN", "namespace_id": "4803", "simple": { "limit": 30, "period": 60 } },
+    { "name": "RL_REGISTER", "namespace_id": "4804", "simple": { "limit": 5, "period": 60 } },
+  ],
   "observability": { "enabled": true, "head_sampling_rate": 1 },
 }

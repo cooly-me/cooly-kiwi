@@ -13,6 +13,14 @@ import type { ConnectDO } from "./connect-do.js";
 /** The Worker's bindings, variables and secrets (README lists how each is created). */
 export interface Env {
   CONNECT: DurableObjectNamespace<ConnectDO>;
+  /** Every request but webhooks and discovery, per client IP. */
+  RL_IP: RateLimit;
+  /** Refusals an unauthenticated caller provokes, per client IP. */
+  RL_AUTH_FAIL: RateLimit;
+  /** Sign-ins started, per client IP. */
+  RL_LOGIN: RateLimit;
+  /** Registrations, per verified GitHub user. */
+  RL_REGISTER: RateLimit;
   /** Connect's own https origin: the issuer of everything it signs. */
   CONNECT_ISSUER: string;
   /** The GitHub App's client id (also the App JWT issuer, as GitHub recommends). */

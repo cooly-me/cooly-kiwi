@@ -10,6 +10,8 @@ import {
   SIGNAL_LIFETIME_SECONDS,
   SIGNAL_PATH,
   SIGNAL_TYP,
+  VERIFY_PATH,
+  VERIFY_TYP,
   assertionNonce,
   forgeSignalSchema,
   github,
@@ -21,8 +23,11 @@ import {
   pkceChallenge,
   publicJwkSchema,
   randomToken,
+  readBodyLimited,
   requestClaimsSchema,
   signJwt,
+  timingSafeEqual,
+  verifyClaimsSchema,
   type AuditEntry,
   type Fetch,
   type ForgeSignal,
@@ -47,13 +52,16 @@ const SIGNAL_TIMEOUT_MS = 10_000;
 const SIGNAL_RETENTION_MS = 7 * 24 * 3600 * 1000;
 const LOGIN_LIFETIME_SECONDS = 600;
 
-/** Per installation, per minute (registration: per ten minutes). */
+/**
+ * Per installation, per minute, counting only requests the registered key signed; the
+ * Worker limits everything unauthenticated per client IP before it reaches an object.
+ */
 const RATE_LIMITS = {
   token: { limit: 60, windowMs: 60_000 },
   audit: { limit: 60, windowMs: 60_000 },
-  login: { limit: 30, windowMs: 60_000 },
-  register: { limit: 10, windowMs: 600_000 },
 } as const;
+const VERIFY_TIMEOUT_MS = 10_000;
+const VERIFY_MAX_BYTES = 8 * 1024;
 type RateBucket = keyof typeof RATE_LIMITS;
 
 /** The delay before attempt `n + 1` of a signal: 30 s doubling, at most an hour. */
@@ -124,10 +132,46 @@ export class ConnectDO extends DurableObject<Env> {
   private appKey: CryptoKey | null = null;
   /** Fixed-window counters; held in memory, so an evicted object starts a fresh window. */
   private readonly windows = new Map<RateBucket, { start: number; count: number }>();
+  private schemaReady = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+  }
+
+  private cfg(): Config {
+    this.config ??= readConfig(this.env);
+    return this.config;
+  }
+
+  private async keys(): Promise<ConnectKeyring> {
+    this.keyring ??= await loadKeyring(this.cfg());
+    return this.keyring;
+  }
+
+  private async appJwt(): Promise<string> {
+    this.appKey ??= await loadAppKey(this.cfg());
+    return github.createAppJwt(this.cfg().GITHUB_CLIENT_ID, this.appKey, { now: () => Date.now() });
+  }
+
+  /** Outbound fetch, resolved at call time. */
+  private readonly gh: Fetch = (input, init) => globalThis.fetch(input, init);
+
+  /**
+   * Whether this installation's tables exist. They are created only when a deployment is
+   * registered, so an object reached with an id nobody registered stores nothing.
+   */
+  private hasSchema(): boolean {
+    if (!this.schemaReady) {
+      this.schemaReady =
+        this.sql
+          .exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'registration'")
+          .toArray().length > 0;
+    }
+    return this.schemaReady;
+  }
+
+  private ensureSchema(): void {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS registration (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -170,27 +214,11 @@ export class ConnectDO extends DurableObject<Env> {
       );
       CREATE INDEX IF NOT EXISTS signals_due ON signals (status, next_at);
     `);
+    this.schemaReady = true;
   }
-
-  private cfg(): Config {
-    this.config ??= readConfig(this.env);
-    return this.config;
-  }
-
-  private async keys(): Promise<ConnectKeyring> {
-    this.keyring ??= await loadKeyring(this.cfg());
-    return this.keyring;
-  }
-
-  private async appJwt(): Promise<string> {
-    this.appKey ??= await loadAppKey(this.cfg());
-    return github.createAppJwt(this.cfg().GITHUB_CLIENT_ID, this.appKey, { now: () => Date.now() });
-  }
-
-  /** Outbound fetch, resolved at call time. */
-  private readonly gh: Fetch = (input, init) => globalThis.fetch(input, init);
 
   private registration(): RegistrationRow | null {
+    if (!this.hasSchema()) return null;
     return (
       this.sql
         .exec<RegistrationRow>("SELECT * FROM registration WHERE singleton = 1")
@@ -223,19 +251,23 @@ export class ConnectDO extends DurableObject<Env> {
   // Registration ---------------------------------------------------------------------------
 
   /**
-   * Registers or replaces the installation's deployment. The GitHub token must be a user
-   * token of this App whose user administers the installation: the installation's own
-   * account, or an active owner of its organisation.
+   * Registers or replaces the installation's deployment. The Worker has already checked
+   * that `githubToken` is a user token of this App belonging to `user`; this checks that the
+   * user administers the installation (its own account, or an active owner of its
+   * organisation) and that the deployment at `url` holds the key being registered.
    */
   async register(
     githubToken: string,
+    user: { id: number; login: string },
     request: RegistrationRequest,
   ): Promise<Ok<{ registration: Registration }> | Failure> {
     try {
-      if (!this.allow("register")) return failure("rate_limited", "too many registrations");
       const origin = parseDeploymentOrigin(request.url);
       if (origin === null) {
-        return failure("invalid_request", "url must be an https origin on a DNS name");
+        return failure(
+          "invalid_request",
+          "url must be an https origin on a DNS name and the default port",
+        );
       }
       const redirectUris = [...new Set(request.redirect_uris)];
       if (!redirectUris.every((uri) => isValidRedirectUri(uri, origin))) {
@@ -246,80 +278,119 @@ export class ConnectDO extends DurableObject<Env> {
       }
       const jwk = publicJwkSchema.parse(request.jwk);
       const publicKey = { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y };
+      let key: CryptoKey | Uint8Array;
       try {
-        await importJWK({ ...publicKey, alg: "ES256" }, "ES256");
+        key = await importJWK({ ...publicKey, alg: "ES256" }, "ES256");
       } catch {
         return failure("invalid_request", "jwk is not a valid P-256 public key");
       }
-      const cfg = this.cfg();
       const endpoints = github.GITHUB_DOT_COM;
-      const user = await github.checkUserToken(
+      const account = await github.getInstallation(
         this.gh,
         endpoints,
-        cfg.GITHUB_CLIENT_ID,
-        cfg.GITHUB_CLIENT_SECRET,
-        githubToken,
+        await this.appJwt(),
+        request.installation_id,
       );
-      if (user === null)
-        return failure("forbidden", "the GitHub token is not a user token of the Kiwi App");
-      try {
-        const account = await github.getInstallation(
-          this.gh,
-          endpoints,
-          await this.appJwt(),
-          request.installation_id,
-        );
-        if (account === null) return failure("forbidden", "the Kiwi App has no such installation");
-        if (account.suspended) return failure("forbidden", "the installation is suspended");
-        const administers =
-          account.type === "User"
-            ? account.id === user.id
-            : await github.isActiveOrgOwner(this.gh, endpoints, githubToken, account);
-        if (!administers) {
-          return failure("forbidden", "only an administrator of the installation can register it");
-        }
-        const kid = await jwkThumbprint(jwk);
-        const previous = this.registration();
-        const at = new Date().toISOString();
-        this.ctx.storage.transactionSync(() => {
-          this.sql.exec(
-            `INSERT OR REPLACE INTO registration (singleton, installation_id, url, jwk, kid, redirect_uris,
-               account_login, account_type, registered_by_id, registered_by_login, registered_at)
-             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            request.installation_id,
-            origin,
-            JSON.stringify(publicKey),
-            kid,
-            JSON.stringify(redirectUris),
-            account.login,
-            account.type,
-            user.id,
-            user.login,
-            at,
-          );
-          this.audit("register", `github:${user.id}:${user.login}`, {
-            url: origin,
-            kid,
-            redirect_uris: redirectUris,
-            previous: previous === null ? null : { url: previous.url, kid: previous.kid },
-          });
-        });
-        const row = this.registration();
-        if (row === null) return failure("upstream", "the registration was not stored");
-        return { ok: true, registration: registrationOf(row) };
-      } finally {
-        await github
-          .revokeUserToken(
-            this.gh,
-            endpoints,
-            cfg.GITHUB_CLIENT_ID,
-            cfg.GITHUB_CLIENT_SECRET,
-            githubToken,
-          )
-          .catch(() => false);
+      if (account === null) return failure("forbidden", "the Kiwi App has no such installation");
+      if (account.suspended) return failure("forbidden", "the installation is suspended");
+      const administers =
+        account.type === "User"
+          ? account.id === user.id
+          : await github.isActiveOrgOwner(this.gh, endpoints, githubToken, account);
+      if (!administers) {
+        return failure("forbidden", "only an administrator of the installation can register it");
       }
+      const kid = await jwkThumbprint(jwk);
+      if (!(await this.provesControl(origin, key, kid, request.installation_id))) {
+        return failure(
+          "forbidden",
+          `the deployment did not prove it holds the key at ${origin}${VERIFY_PATH}`,
+        );
+      }
+      const previous = this.registration();
+      const at = new Date().toISOString();
+      this.ensureSchema();
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec(
+          `INSERT OR REPLACE INTO registration (singleton, installation_id, url, jwk, kid, redirect_uris,
+             account_login, account_type, registered_by_id, registered_by_login, registered_at)
+           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          request.installation_id,
+          origin,
+          JSON.stringify(publicKey),
+          kid,
+          JSON.stringify(redirectUris),
+          account.login,
+          account.type,
+          user.id,
+          user.login,
+          at,
+        );
+        this.audit("register", `github:${user.id}:${user.login}`, {
+          url: origin,
+          kid,
+          redirect_uris: redirectUris,
+          previous: previous === null ? null : { url: previous.url, kid: previous.kid },
+        });
+      });
+      const row = this.registration();
+      if (row === null) return failure("upstream", "the registration was not stored");
+      return { ok: true, registration: registrationOf(row) };
     } catch (error) {
       return toFailure(error);
+    }
+  }
+
+  /**
+   * Sends a fresh nonce to `<origin>/connect/verify` and checks the answer is that nonce and
+   * installation, signed by the key being registered: proof that whoever runs the origin
+   * holds the key. Redirects are not followed.
+   */
+  private async provesControl(
+    origin: string,
+    key: CryptoKey | Uint8Array,
+    kid: string,
+    installationId: number,
+  ): Promise<boolean> {
+    const nonce = randomToken(32);
+    let body: string;
+    try {
+      const response = await this.gh(`${origin}${VERIFY_PATH}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "user-agent": "kiwi-connect" },
+        body: JSON.stringify({ nonce, installation_id: installationId }),
+        redirect: "manual",
+        signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS),
+      });
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        return false;
+      }
+      body = new TextDecoder().decode(await readBodyLimited(response.body, VERIFY_MAX_BYTES));
+    } catch {
+      return false;
+    }
+    try {
+      if (decodeProtectedHeader(body).kid !== kid) return false;
+      const now = Math.floor(Date.now() / 1000);
+      const { payload } = await jwtVerify(body.trim(), key, {
+        algorithms: ["ES256"],
+        typ: VERIFY_TYP,
+        issuer: origin,
+        audience: this.cfg().CONNECT_ISSUER,
+        currentDate: new Date(now * 1000),
+        clockTolerance: CLOCK_SKEW_SECONDS,
+        requiredClaims: ["iat", "exp"],
+      });
+      const claims = verifyClaimsSchema.safeParse(payload);
+      return (
+        claims.success &&
+        claims.data.exp - claims.data.iat <= REQUEST_MAX_LIFETIME_SECONDS &&
+        claims.data.installation_id === installationId &&
+        timingSafeEqual(claims.data.nonce, nonce)
+      );
+    } catch {
+      return false;
     }
   }
 
@@ -398,8 +469,8 @@ export class ConnectDO extends DurableObject<Env> {
     | Failure
   > {
     try {
-      if (!this.allow("token")) return failure("rate_limited", "too many token requests");
       const claims = await this.verifyRequest(jwt, "/token");
+      if (!this.allow("token")) return failure("rate_limited", "too many token requests");
       const permissions = narrowPermissions(claims.permissions);
       const token = await github.createInstallationToken(
         this.gh,
@@ -434,8 +505,8 @@ export class ConnectDO extends DurableObject<Env> {
     jwt: string,
   ): Promise<Ok<{ entries: AuditEntry[]; next: number | null }> | Failure> {
     try {
-      if (!this.allow("audit")) return failure("rate_limited", "too many audit reads");
       const claims = await this.verifyRequest(jwt, "/audit");
+      if (!this.allow("audit")) return failure("rate_limited", "too many audit reads");
       const limit = claims.limit ?? 50;
       const rows = this.sql
         .exec<AuditRow>(
@@ -479,7 +550,6 @@ export class ConnectDO extends DurableObject<Env> {
       if (!registered.includes(params.redirectUri)) {
         return failure("invalid_request", "redirect_uri is not registered for this installation");
       }
-      if (!this.allow("login")) return failure("rate_limited", "too many sign-ins");
       const id = randomToken(32);
       const githubVerifier = randomToken(32);
       const now = Math.floor(Date.now() / 1000);
@@ -516,6 +586,8 @@ export class ConnectDO extends DurableObject<Env> {
     code: string | null;
     error: string | null;
   }): Promise<Ok<{ location: string }> | Failure> {
+    if (!this.hasSchema())
+      return failure("invalid_request", "the sign-in is unknown, used or expired");
     const now = Math.floor(Date.now() / 1000);
     const login = this.sql
       .exec<LoginRow>(
@@ -584,6 +656,7 @@ export class ConnectDO extends DurableObject<Env> {
       iss: cfg.CONNECT_ISSUER,
       aud: row.url,
       sub: String(identity.githubId),
+      installation_id: row.installation_id,
       login: identity.login,
       email: identity.email,
       email_verified: true,
@@ -650,6 +723,7 @@ export class ConnectDO extends DurableObject<Env> {
   override async alarm(): Promise<void> {
     const now = Date.now();
     const row = this.registration();
+    if (row === null) return;
     const due = this.sql
       .exec<SignalRow>(
         "SELECT delivery, body, attempts FROM signals WHERE status = 'pending' AND next_at <= ? ORDER BY created_at LIMIT ?",
@@ -657,31 +731,29 @@ export class ConnectDO extends DurableObject<Env> {
         SIGNAL_BATCH,
       )
       .toArray();
-    if (row !== null) {
-      const results = await Promise.all(
-        due.map(async (signalRow) => {
-          const signal = forgeSignalSchema.parse(JSON.parse(signalRow.body));
-          return { signalRow, status: await this.deliver(row, signal) };
-        }),
+    const results = await Promise.all(
+      due.map(async (signalRow) => {
+        const signal = forgeSignalSchema.parse(JSON.parse(signalRow.body));
+        return { signalRow, status: await this.deliver(row, signal) };
+      }),
+    );
+    for (const { signalRow, status } of results) {
+      const attempts = signalRow.attempts + 1;
+      const permanent = status >= 400 && status < 500 && ![408, 425, 429].includes(status);
+      const delivered = status >= 200 && status < 300;
+      const state = delivered
+        ? "delivered"
+        : permanent || attempts >= SIGNAL_MAX_ATTEMPTS
+          ? "failed"
+          : "pending";
+      this.sql.exec(
+        "UPDATE signals SET status = ?, attempts = ?, next_at = ?, last_status = ? WHERE delivery = ?",
+        state,
+        attempts,
+        now + signalBackoffMs(attempts),
+        status,
+        signalRow.delivery,
       );
-      for (const { signalRow, status } of results) {
-        const attempts = signalRow.attempts + 1;
-        const permanent = status >= 400 && status < 500 && ![408, 425, 429].includes(status);
-        const delivered = status >= 200 && status < 300;
-        const state = delivered
-          ? "delivered"
-          : permanent || attempts >= SIGNAL_MAX_ATTEMPTS
-            ? "failed"
-            : "pending";
-        this.sql.exec(
-          "UPDATE signals SET status = ?, attempts = ?, next_at = ?, last_status = ? WHERE delivery = ?",
-          state,
-          attempts,
-          now + signalBackoffMs(attempts),
-          status,
-          signalRow.delivery,
-        );
-      }
     }
     this.sql.exec(
       "DELETE FROM signals WHERE status != 'pending' AND created_at < ?",
@@ -692,6 +764,6 @@ export class ConnectDO extends DurableObject<Env> {
         "SELECT MIN(next_at) AS next FROM signals WHERE status = 'pending'",
       )
       .one().next;
-    if (row !== null && next !== null) await this.ctx.storage.setAlarm(Math.max(next, Date.now()));
+    if (next !== null) await this.ctx.storage.setAlarm(Math.max(next, Date.now()));
   }
 }

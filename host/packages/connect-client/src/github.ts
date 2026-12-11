@@ -203,7 +203,10 @@ const membershipResponse = z.object({
 
 /**
  * GET /user/memberships/orgs/{org} with the user's token: whether that user is an active
- * owner (`admin`) of the organisation with the given id.
+ * owner (`admin`) of the organisation with the given id. GitHub answers this for a GitHub
+ * App user token only when the App holds the organisation permission Members (read), and
+ * answers 403 otherwise (or when the organisation blocks the App): that is a configuration
+ * problem, never an answer about the person.
  */
 export async function isActiveOrgOwner(
   fetch: Fetch,
@@ -215,7 +218,14 @@ export async function isActiveOrgOwner(
     `${endpoints.api}/user/memberships/orgs/${encodeURIComponent(org.login)}`,
     { headers: apiHeaders(`Bearer ${userToken}`) },
   );
-  if (response.status === 403 || response.status === 404) return false;
+  if (response.status === 404) return false;
+  if (response.status === 403) {
+    throw new ConnectError(
+      "misconfigured",
+      "GitHub refused the organisation membership check: the App needs the Members (read) organisation permission",
+      403,
+    );
+  }
   if (!response.ok) throw upstream(response, "the organisation membership");
   const data = await readJson(response, membershipResponse, "the organisation membership");
   return data.state === "active" && data.role === "admin" && data.organization.id === org.id;

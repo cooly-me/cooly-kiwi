@@ -11,9 +11,12 @@ import { forgeSignalSchema, permissionsSchema, repositoryNameSchema } from "./ty
 export const REQUEST_TYP = "kiwi-request+jwt";
 export const SIGNAL_TYP = "kiwi-signal+jwt";
 export const IDENTITY_TYP = "kiwi-identity+jwt";
+export const VERIFY_TYP = "kiwi-verify+jwt";
 
 /** Where on a deployment's origin Connect delivers signals. */
 export const SIGNAL_PATH = "/connect/signal";
+/** Where on a deployment's origin Connect asks it to prove it holds the key it registers. */
+export const VERIFY_PATH = "/connect/verify";
 
 /** A deployment's signed request lives at most this long. */
 export const REQUEST_MAX_LIFETIME_SECONDS = 60;
@@ -39,8 +42,9 @@ export const installationIdSchema = z.coerce.number().int().positive().max(Numbe
 const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
 
 /**
- * A deployment is identified by its origin: `https`, a DNS host name (no IP literal, no
- * localhost), no credentials, path, query or fragment. Returns the origin or `null`.
+ * A deployment is identified by its origin: `https` on the default port, a DNS host name
+ * (no IP literal, no localhost, no trailing dot), no credentials, path, query or fragment.
+ * Returns the origin or `null`.
  */
 export function parseDeploymentOrigin(value: string): string | null {
   let url: URL;
@@ -49,14 +53,15 @@ export function parseDeploymentOrigin(value: string): string | null {
   } catch {
     return null;
   }
-  if (url.protocol !== "https:") return null;
+  if (url.protocol !== "https:" || url.port !== "") return null;
   if (url.username !== "" || url.password !== "") return null;
   if (url.search !== "" || url.hash !== "" || (url.pathname !== "/" && url.pathname !== "")) {
     return null;
   }
   const host = url.hostname;
   if (host.startsWith("[") || IPV4.test(host)) return null;
-  if (host === "localhost" || host.endsWith(".localhost") || !host.includes(".")) return null;
+  if (host.endsWith(".") || host === "localhost" || host.endsWith(".localhost")) return null;
+  if (!host.includes(".")) return null;
   return url.origin;
 }
 
@@ -149,6 +154,7 @@ export const identityClaimsSchema = z.object({
   iss: z.string(),
   aud: z.string(),
   sub: z.string().regex(/^[1-9][0-9]*$/),
+  installation_id: z.number().int().positive(),
   login: z.string(),
   email: z.string(),
   email_verified: z.literal(true),
@@ -156,6 +162,21 @@ export const identityClaimsSchema = z.object({
   exp: z.number().int(),
   jti: z.string(),
   nonce: z.string(),
+});
+
+/** Connect's challenge to a registering deployment (`POST <origin>/connect/verify`). */
+export const verifyChallengeSchema = z
+  .object({ nonce: base64UrlToken(43, 43), installation_id: z.number().int().positive() })
+  .strict();
+
+/** The deployment's answer: these claims, signed with the key it registers. */
+export const verifyClaimsSchema = z.object({
+  iss: z.string(),
+  aud: z.string(),
+  iat: z.number().int(),
+  exp: z.number().int(),
+  nonce: z.string(),
+  installation_id: z.number().int().positive(),
 });
 
 export const tokenResponseSchema = z.object({
@@ -192,7 +213,11 @@ export const metadataSchema = z.object({
   audit_endpoint: z.string(),
   registration_endpoint: z.string(),
   signal_path: z.literal(SIGNAL_PATH),
+  verify_path: z.literal(VERIFY_PATH),
+  /** What the App must be created with. */
   permissions: z.record(z.string(), z.string()),
+  /** What installation tokens carry at most. */
+  token_permissions: z.record(z.string(), z.string()),
 });
 
 export type ConnectMetadata = z.infer<typeof metadataSchema>;

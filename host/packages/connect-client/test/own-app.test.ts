@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { importSPKI, jwtVerify } from "jose";
 import {
   GitHubAppForgeCredentials,
-  KIWI_APP_PERMISSIONS,
+  KIWI_TOKEN_PERMISSIONS,
   MemoryReplayGuard,
 } from "../src/index.js";
 
@@ -119,7 +119,7 @@ describe("own GitHub App: installation tokens", () => {
     expect(token).toMatchObject({
       token: "ghs_own",
       repositories: "all",
-      permissions: KIWI_APP_PERMISSIONS,
+      permissions: KIWI_TOKEN_PERMISSIONS,
     });
     const mint = gh.seen[0];
     const jwt = mint?.headers.get("authorization")?.replace("Bearer ", "") ?? "";

@@ -1,5 +1,5 @@
 import { importSPKI, jwtVerify } from "jose";
-import { sha256Base64Url } from "@kiwi/connect-client";
+import { answerVerification, sha256Base64Url, type DeploymentKey } from "@kiwi/connect-client";
 
 export interface FakeAccount {
   id: number;
@@ -38,8 +38,15 @@ export class FakeGitHub {
   readonly revoked = new Set<string>();
   readonly requests: RecordedRequest[] = [];
   readonly signals: RecordedRequest[] = [];
+  readonly verifications: RecordedRequest[] = [];
   /** Per deployment origin, the statuses it answers signals with, in order; 204 once exhausted. */
   readonly signalStatuses = new Map<string, number[]>();
+  /** The App's organisation permissions; without `members`, GitHub refuses membership checks. */
+  readonly appPermissions = new Set<string>(["members"]);
+  /** Deployments by origin: the key they hold and the installations they serve. */
+  readonly deployments = new Map<string, { key: DeploymentKey; installationIds: number[] }>();
+  /** Per origin, an answer to the proof-of-control request replacing the deployment's own. */
+  readonly verifyOverrides = new Map<string, () => Response>();
   private next = 1;
 
   constructor(
@@ -78,6 +85,19 @@ export class FakeGitHub {
     if (url.origin === "https://api.github.com" || url.origin === "https://github.com") {
       this.requests.push(recorded);
       return this.github(url, recorded);
+    }
+    if (url.pathname === "/connect/verify") {
+      this.verifications.push(recorded);
+      const override = this.verifyOverrides.get(url.origin);
+      if (override !== undefined) return override();
+      const deployment = this.deployments.get(url.origin);
+      if (deployment === undefined) return new Response(null, { status: 404 });
+      return answerVerification(new Request(request.url, { method: "POST", body }), {
+        connectUrl: "https://connect.test",
+        deploymentUrl: url.origin,
+        privateJwk: deployment.key.privateJwk,
+        installationIds: deployment.installationIds,
+      });
     }
     if (url.pathname === "/connect/signal") {
       this.signals.push(recorded);
@@ -177,6 +197,12 @@ export class FakeGitHub {
     if (membership !== null) {
       const user = this.userOf(request);
       if (user === undefined) return Response.json({ message: "Bad credentials" }, { status: 401 });
+      if (!this.appPermissions.has("members")) {
+        return Response.json(
+          { message: "Resource not accessible by integration" },
+          { status: 403 },
+        );
+      }
       const org = [...this.installations.values()].find(
         (i) => i.account.login === membership[1],
       )?.account;

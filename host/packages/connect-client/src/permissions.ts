@@ -1,6 +1,6 @@
 import { ConnectError } from "./errors.js";
 import {
-  KIWI_APP_PERMISSIONS,
+  KIWI_TOKEN_PERMISSIONS,
   permissionsSchema,
   type PermissionLevel,
   type PermissionName,
@@ -10,7 +10,7 @@ import {
 const RANK: Record<PermissionLevel, number> = { read: 1, write: 2 };
 
 function isPermissionName(name: string): name is PermissionName {
-  return Object.hasOwn(KIWI_APP_PERMISSIONS, name);
+  return Object.hasOwn(KIWI_TOKEN_PERMISSIONS, name);
 }
 
 /**
@@ -18,12 +18,15 @@ function isPermissionName(name: string): name is PermissionName {
  * otherwise exactly what was asked, refused if any exceeds the App's set.
  */
 export function narrowPermissions(requested: Permissions | undefined): Permissions {
-  if (requested === undefined) return { ...KIWI_APP_PERMISSIONS };
+  if (requested === undefined) return { ...KIWI_TOKEN_PERMISSIONS };
   const out: Partial<Record<PermissionName, PermissionLevel>> = {};
   for (const [name, level] of Object.entries(requested)) {
     if (level === undefined) continue;
-    if (!isPermissionName(name) || RANK[level] > RANK[KIWI_APP_PERMISSIONS[name]]) {
-      throw new ConnectError("forbidden", `the permission ${name}:${level} is not the App's`);
+    if (!isPermissionName(name) || RANK[level] > RANK[KIWI_TOKEN_PERMISSIONS[name]]) {
+      throw new ConnectError(
+        "forbidden",
+        `the permission ${name}:${level} is not a token permission of the App`,
+      );
     }
     out[name] = level;
   }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  KIWI_APP_PERMISSIONS,
+  KIWI_TOKEN_PERMISSIONS,
   MemoryReplayGuard,
   isValidRedirectUri,
   narrowPermissions,
@@ -13,9 +13,7 @@ describe("parseDeploymentOrigin", () => {
   it("accepts an https origin on a DNS name", () => {
     expect(parseDeploymentOrigin("https://kiwi.example.com")).toBe("https://kiwi.example.com");
     expect(parseDeploymentOrigin("https://kiwi.example.com/")).toBe("https://kiwi.example.com");
-    expect(parseDeploymentOrigin("https://kiwi.example.com:8443")).toBe(
-      "https://kiwi.example.com:8443",
-    );
+    expect(parseDeploymentOrigin("https://kiwi.example.com:443")).toBe("https://kiwi.example.com");
   });
 
   it.each([
@@ -27,6 +25,9 @@ describe("parseDeploymentOrigin", () => {
     "https://127.0.0.1",
     "https://[::1]",
     "https://localhost",
+    "https://localhost.",
+    "https://kiwi.example.com.",
+    "https://kiwi.example.com:8443",
     "https://intranet",
     "not a url",
   ])("refuses %s", (value) => {
@@ -54,7 +55,7 @@ describe("isValidRedirectUri", () => {
 
 describe("narrowPermissions", () => {
   it("gives the App's set when nothing is asked", () => {
-    expect(narrowPermissions(undefined)).toEqual(KIWI_APP_PERMISSIONS);
+    expect(narrowPermissions(undefined)).toEqual(KIWI_TOKEN_PERMISSIONS);
   });
   it("keeps exactly what is asked within the App's set", () => {
     expect(narrowPermissions({ contents: "read" })).toEqual({ contents: "read" });

@@ -4,12 +4,14 @@ import { randomToken, readBodyLimited, timingSafeEqual } from "./bytes.js";
 import { startDeviceFlow, pollDeviceFlow, type DeviceAuthorization } from "./device-flow.js";
 import { ConnectError, type ConnectErrorCode } from "./errors.js";
 import { ConnectKeys } from "./jwks.js";
-import { generateDeploymentKey, importSigningKey, signJwt, type SigningKey } from "./keys.js";
+import { importSigningKey, signJwt, type DeploymentKey, type SigningKey } from "./keys.js";
 import {
+  CLOCK_SKEW_SECONDS,
   IDENTITY_TYP,
   REQUEST_MAX_LIFETIME_SECONDS,
   REQUEST_TYP,
   SIGNAL_TYP,
+  VERIFY_TYP,
   assertionNonce,
   auditResponseSchema,
   errorResponseSchema,
@@ -20,6 +22,7 @@ import {
   registrationResponseSchema,
   signalClaimsSchema,
   tokenResponseSchema,
+  verifyChallengeSchema,
   type AuditEntry,
   type ConnectMetadata,
   type Registration,
@@ -139,29 +142,26 @@ export async function registerDeployment(options: {
   return parseOk(response, registrationResponseSchema, "the registration");
 }
 
-export interface ConnectRegistrationResult {
-  registration: Registration;
-  /** The deployment's private key: store it as the deployment's secret. */
-  privateJwk: JWK;
-}
-
 /**
- * What `npx kiwi connect` runs: a new key, GitHub's device flow (the person approves in
- * their browser), then the registration with Connect.
+ * What `npx kiwi connect` runs once the deployment already holds `key` (generated with
+ * `generateDeploymentKey` and stored as its secret) and answers `VERIFY_PATH` with it:
+ * GitHub's device flow (the person approves in their browser), then the registration,
+ * during which Connect asks the deployment to prove it holds the key.
  */
 export async function connectDeployment(options: {
   connectUrl: string;
   installationId: number;
   deploymentUrl: string;
   redirectUris: string[];
+  key: DeploymentKey;
   onUserCode: (authorization: DeviceAuthorization) => void | Promise<void>;
   fetch?: Fetch;
   clock?: Clock;
   sleep?: (ms: number) => Promise<void>;
-}): Promise<ConnectRegistrationResult> {
+}): Promise<Registration> {
   const fetch = options.fetch ?? globalThis.fetch;
   const metadata = await fetchConnectMetadata(options.connectUrl, fetch);
-  const key = await generateDeploymentKey();
+  const { key } = options;
   const authorization = await startDeviceFlow({ clientId: metadata.client_id, fetch });
   await options.onUserCode(authorization);
   const githubToken = await pollDeviceFlow({
@@ -171,7 +171,7 @@ export async function connectDeployment(options: {
     ...(options.clock !== undefined ? { clock: options.clock } : {}),
     ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
   });
-  const registration = await registerDeployment({
+  return registerDeployment({
     connectUrl: metadata.issuer,
     githubToken,
     registration: {
@@ -182,7 +182,53 @@ export async function connectDeployment(options: {
     },
     fetch,
   });
-  return { registration, privateJwk: key.privateJwk };
+}
+
+const VERIFY_MAX_BYTES = 4 * 1024;
+
+/**
+ * Answers Connect's proof-of-control challenge at `VERIFY_PATH`: the nonce and
+ * installation, signed with the deployment's key. Only installations the deployment serves
+ * are answered, so nobody can register this origin for an installation it does not serve.
+ */
+export async function answerVerification(
+  request: Request,
+  options: {
+    connectUrl: string;
+    deploymentUrl: string;
+    privateJwk: JWK;
+    installationIds: readonly number[];
+    clock?: Clock;
+  },
+): Promise<Response> {
+  const refuse = (status: number) => new Response(null, { status });
+  if (request.method !== "POST") return refuse(405);
+  const origin = parseDeploymentOrigin(options.deploymentUrl);
+  if (origin === null) return refuse(500);
+  let body: unknown;
+  try {
+    body = JSON.parse(
+      new TextDecoder().decode(await readBodyLimited(request.body, VERIFY_MAX_BYTES)),
+    );
+  } catch {
+    return refuse(400);
+  }
+  const challenge = verifyChallengeSchema.safeParse(body);
+  if (!challenge.success) return refuse(400);
+  if (!options.installationIds.includes(challenge.data.installation_id)) return refuse(403);
+  const now = Math.floor((options.clock ?? systemClock).now() / 1000);
+  const jwt = await signJwt(await importSigningKey(options.privateJwk), VERIFY_TYP, {
+    iss: origin,
+    aud: issuerOf(options.connectUrl),
+    iat: now,
+    exp: now + REQUEST_MAX_LIFETIME_SECONDS,
+    nonce: challenge.data.nonce,
+    installation_id: challenge.data.installation_id,
+  });
+  return new Response(jwt, {
+    status: 200,
+    headers: { "content-type": "application/jwt", "cache-control": "no-store" },
+  });
 }
 
 export interface ConnectCredentialsOptions {
@@ -297,7 +343,7 @@ export class ConnectForgeCredentials implements ForgeCredentials {
     if (signal.installationId !== this.options.installationId || jti !== signal.delivery) {
       throw new ConnectError("forbidden", "the signal is for another installation");
     }
-    if (!(await this.options.replayGuard.claim(`signal:${jti}`, exp))) {
+    if (!(await this.options.replayGuard.claim(`signal:${jti}`, exp + CLOCK_SKEW_SECONDS))) {
       throw new ConnectError("replay", "the signal was already received");
     }
     return signal;
@@ -340,7 +386,11 @@ export class ConnectForgeCredentials implements ForgeCredentials {
     if (!timingSafeEqual(claims.data.nonce, expected)) {
       throw new ConnectError("sign_in_failed", "the assertion belongs to another sign-in");
     }
-    if (!(await this.options.replayGuard.claim(`identity:${claims.data.jti}`, claims.data.exp))) {
+    if (claims.data.installation_id !== this.options.installationId) {
+      throw new ConnectError("sign_in_failed", "the assertion is for another installation");
+    }
+    const until = claims.data.exp + CLOCK_SKEW_SECONDS;
+    if (!(await this.options.replayGuard.claim(`identity:${claims.data.jti}`, until))) {
       throw new ConnectError("replay", "the assertion was already used");
     }
     return {

@@ -1,3 +1,4 @@
+import { runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { decodeJwt } from "jose";
 import { sha256Base64Url } from "@kiwi/connect-client";
@@ -5,6 +6,11 @@ import type { FakeGitHub, FakeUser } from "./fake-github.js";
 import {
   clientFor,
   connectFetch,
+  expectLimitedAfter,
+  untilLimited,
+  freshInstallationId,
+  installationStub,
+  newCallerIp,
   installFakeGitHub,
   ISSUER,
   registeredDeployment,
@@ -200,5 +206,71 @@ describe("sign-in", () => {
       { redirect: "manual" },
     );
     expect(response.status).toBe(404);
+  });
+
+  it("limits sign-ins per client IP, not per installation", async () => {
+    const fake = installFakeGitHub();
+    const deployment = await registeredDeployment(fake);
+    const client = clientFor(deployment);
+    const redirectUri = deployment.registration.redirect_uris[0] ?? "";
+    const statuses = await untilLimited(30, async () => {
+      const start = await client.beginSignIn(redirectUri);
+      return (await connectFetch(start.url, { redirect: "manual" })).status;
+    });
+    expectLimitedAfter(statuses, 30, 302);
+    newCallerIp();
+    const start = await client.beginSignIn(redirectUri);
+    expect((await connectFetch(start.url, { redirect: "manual" })).status).toBe(302);
+  }, 30_000);
+
+  it("refuses an assertion issued for another installation of the same deployment", async () => {
+    const fake = installFakeGitHub();
+    const deployment = await registeredDeployment(fake);
+    const { start, callback } = await signIn(fake, deployment, user(12, "fay"));
+    const location = new URL(callback.headers.get("location") ?? "");
+    expect(decodeJwt(location.searchParams.get("assertion") ?? "")).toMatchObject({
+      installation_id: deployment.installationId,
+    });
+    const other = clientFor(deployment, { installationId: deployment.installationId + 1 });
+    await expect(other.completeSignIn(location, start.session)).rejects.toMatchObject({
+      code: "sign_in_failed",
+    });
+  });
+
+  it("remembers a used assertion for as long as it would still verify", async () => {
+    const fake = installFakeGitHub();
+    const deployment = await registeredDeployment(fake);
+    const { start, callback } = await signIn(fake, deployment, user(13, "gus"));
+    const location = new URL(callback.headers.get("location") ?? "");
+    const exp = decodeJwt(location.searchParams.get("assertion") ?? "").exp ?? 0;
+    let now = Date.now();
+    const client = clientFor(deployment, { clock: { now: () => now } });
+    await client.completeSignIn(location, start.session);
+    now = (exp + 20) * 1000;
+    await expect(client.completeSignIn(location, start.session)).rejects.toMatchObject({
+      code: "replay",
+    });
+  });
+
+  it("stores nothing for a sign-in naming an installation nobody registered", async () => {
+    installFakeGitHub();
+    const unknown = freshInstallationId();
+    const challenge = await sha256Base64Url("x");
+    const login = await connectFetch(
+      `${ISSUER}/login?installation_id=${unknown}&redirect_uri=https%3A%2F%2Fa.example.com%2Fcb&state=${"s".repeat(32)}&code_challenge=${challenge}&code_challenge_method=S256`,
+      { redirect: "manual" },
+    );
+    expect(login.status).toBe(404);
+    const callback = await connectFetch(
+      `${ISSUER}/callback?code=x&state=${unknown}.${"a".repeat(43)}`,
+      {
+        redirect: "manual",
+      },
+    );
+    expect(callback.status).toBe(400);
+    const tables = await runInDurableObject(await installationStub(unknown), (_i, state) =>
+      state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table'").toArray(),
+    );
+    expect(tables).toEqual([]);
   });
 });

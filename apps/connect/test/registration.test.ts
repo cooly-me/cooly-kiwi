@@ -1,3 +1,4 @@
+import { runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { generateDeploymentKey } from "@kiwi/connect-client";
 import {
@@ -6,9 +7,13 @@ import {
   freshInstallationId,
   installFakeGitHub,
   ISSUER,
+  expectLimitedAfter,
+  installationStub,
+  must,
+  untilLimited,
+  newCallerIp,
   register,
   user,
-  must,
 } from "./helpers.js";
 
 afterEach(() => vi.restoreAllMocks());
@@ -157,6 +162,9 @@ describe("registration", () => {
     ["http URL", { url: "http://kiwi.example.com" }],
     ["IP literal", { url: "https://203.0.113.7" }],
     ["localhost", { url: "https://localhost" }],
+    ["trailing-dot localhost", { url: "https://localhost." }],
+    ["trailing-dot host", { url: "https://kiwi.example.com." }],
+    ["non-default port", { url: "https://kiwi.example.com:8443" }],
     ["URL with a path", { url: "https://kiwi.example.com/app" }],
     ["redirect on another origin", { redirectUris: ["https://evil.example.net/cb"] }],
     ["redirect over http", { redirectUris: ["http://kiwi-x.example.com/cb"] }],
@@ -203,13 +211,101 @@ describe("registration", () => {
     expect(response.status).toBe(403);
   });
 
-  it("rate-limits registrations per installation", async () => {
+  it("limits registrations per verified user, and unverified tokens never spend that limit", async () => {
     const fake = installFakeGitHub();
-    const { installationId, member } = orgInstallation(fake);
-    const statuses: number[] = [];
-    for (let i = 0; i < 11; i++)
-      statuses.push((await register(fake, { installationId, admin: member })).response.status);
-    expect(statuses.slice(0, 10).every((s) => s === 403)).toBe(true);
-    expect(statuses[10]).toBe(429);
+    const { installationId, member, owner } = orgInstallation(fake);
+    for (let i = 0; i < 10; i++) {
+      newCallerIp();
+      const forged = await connectFetch(`${ISSUER}/register`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ghu_forged${"x".repeat(30)}${i}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          installation_id: installationId,
+          url: "https://kiwi.example.com",
+          jwk: (await generateDeploymentKey()).publicJwk,
+          redirect_uris: ["https://kiwi.example.com/cb"],
+        }),
+      });
+      expect(forged.status).toBe(403);
+    }
+    expect((await register(fake, { installationId, admin: owner })).response.status).toBe(201);
+    const statuses = await untilLimited(5, async () => {
+      return (await register(fake, { installationId, admin: member })).response.status;
+    });
+    expectLimitedAfter(statuses, 5, 403);
+  });
+
+  it("answers misconfigured, not 'not an owner', when GitHub refuses the membership check", async () => {
+    const fake = installFakeGitHub();
+    fake.appPermissions.delete("members");
+    const { installationId, owner } = orgInstallation(fake);
+    const { response } = await register(fake, { installationId, admin: owner });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ error: "misconfigured" });
+  });
+
+  it("refuses a URL whose deployment does not prove it holds the key", async () => {
+    const fake = installFakeGitHub();
+    const installationId = freshInstallationId();
+    const owner = user(installationId, `solo${installationId}`);
+    fake.addInstallation(installationId, { id: owner.id, login: owner.login, type: "User" });
+    const victim = "https://victim.example.com";
+
+    // Nothing answers at the origin.
+    expect(
+      (await register(fake, { installationId, admin: owner, url: victim, serve: false })).response
+        .status,
+    ).toBe(403);
+
+    // The origin answers with another key: registering someone else's site with one's own key.
+    fake.deployments.set(victim, {
+      key: await generateDeploymentKey(),
+      installationIds: [installationId],
+    });
+    expect(
+      (await register(fake, { installationId, admin: owner, url: victim, serve: false })).response
+        .status,
+    ).toBe(403);
+
+    // The origin holds the key but does not serve this installation.
+    const key = await generateDeploymentKey();
+    fake.deployments.set(victim, { key, installationIds: [installationId + 1] });
+    expect(
+      (await register(fake, { installationId, admin: owner, url: victim, key, serve: false }))
+        .response.status,
+    ).toBe(403);
+
+    // The origin redirects the challenge elsewhere.
+    fake.verifyOverrides.set(victim, () =>
+      Response.redirect("https://attacker.example.net/connect/verify", 302),
+    );
+    expect(
+      (await register(fake, { installationId, admin: owner, url: victim })).response.status,
+    ).toBe(403);
+    fake.verifyOverrides.delete(victim);
+
+    expect(
+      (await register(fake, { installationId, admin: owner, url: victim })).response.status,
+    ).toBe(201);
+    const challenge = JSON.parse(fake.verifications.at(-1)?.body ?? "{}") as {
+      installation_id?: number;
+    };
+    expect(challenge.installation_id).toBe(installationId);
+  });
+
+  it("stores nothing for an installation nobody registered", async () => {
+    const fake = installFakeGitHub();
+    const owner = user(77, "nobody");
+    const unknown = freshInstallationId();
+    expect((await register(fake, { installationId: unknown, admin: owner })).response.status).toBe(
+      403,
+    );
+    const tables = await runInDurableObject(await installationStub(unknown), (_instance, state) =>
+      state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table'").toArray(),
+    );
+    expect(tables).toEqual([]);
   });
 });

@@ -1,8 +1,8 @@
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { importSPKI, jwtVerify } from "jose";
 import {
-  KIWI_APP_PERMISSIONS,
+  KIWI_TOKEN_PERMISSIONS,
   REQUEST_TYP,
   generateDeploymentKey,
   importSigningKey,
@@ -13,6 +13,11 @@ import {
 import {
   clientFor,
   connectFetch,
+  expectLimitedAfter,
+  untilLimited,
+  freshInstallationId,
+  installationStub,
+  newCallerIp,
   installFakeGitHub,
   ISSUER,
   registeredDeployment,
@@ -55,7 +60,7 @@ describe("installation tokens", () => {
     const token = await clientFor(deployment).installationToken();
     expect(token.repositories).toBe("all");
     const mint = fake.requests.find((r) => r.url.endsWith("/access_tokens"));
-    expect(JSON.parse(mint?.body ?? "{}")).toEqual({ permissions: KIWI_APP_PERMISSIONS });
+    expect(JSON.parse(mint?.body ?? "{}")).toEqual({ permissions: KIWI_TOKEN_PERMISSIONS });
     const appJwt = /^Bearer (.+)$/.exec(mint?.headers.get("authorization") ?? "")?.[1] ?? "";
     const { payload } = await jwtVerify(
       appJwt,
@@ -107,7 +112,7 @@ describe("installation tokens", () => {
     expect(mint?.actor).toBe(`${deployment.url}#${deployment.key.kid}`);
     expect(mint?.detail).toMatchObject({
       repositories: [{ id: 1000, name: `${deployment.owner.login}/knowledge` }],
-      permissions: KIWI_APP_PERMISSIONS,
+      permissions: KIWI_TOKEN_PERMISSIONS,
     });
     expect(JSON.stringify(audit)).not.toContain(minted.token);
   });
@@ -231,5 +236,57 @@ describe("installation tokens", () => {
     for (let i = 0; i < 61; i++)
       last = (await post("/token", await signedRequest(deployment))).status;
     expect(last).toBe(429);
+  });
+
+  it("never spends an installation's bucket on unauthenticated requests", async () => {
+    const fake = installFakeGitHub();
+    const deployment = await registeredDeployment(fake);
+    const stranger = await generateDeploymentKey();
+    for (let i = 0; i < 70; i++) {
+      if (i % 10 === 0) newCallerIp();
+      const response = await post("/token", await signedRequest(deployment, {}, { key: stranger }));
+      expect(response.status).toBe(401);
+    }
+    newCallerIp();
+    const statuses: number[] = [];
+    for (let i = 0; i < 61; i++)
+      statuses.push((await post("/token", await signedRequest(deployment))).status);
+    expect(statuses.slice(0, 60).every((s) => s === 200)).toBe(true);
+    expect(statuses[60]).toBe(429);
+  });
+
+  it("limits unauthenticated failures per client IP", async () => {
+    const fake = installFakeGitHub();
+    const deployment = await registeredDeployment(fake);
+    const stranger = await generateDeploymentKey();
+    const statuses = await untilLimited(30, async () => {
+      return (await post("/token", await signedRequest(deployment, {}, { key: stranger }))).status;
+    });
+    expectLimitedAfter(statuses, 30, 401);
+    newCallerIp();
+    expect((await post("/token", await signedRequest(deployment))).status).toBe(200);
+  });
+
+  it("limits every caller per IP before routing", async () => {
+    installFakeGitHub();
+    const statuses = await untilLimited(300, async () => {
+      return (await connectFetch(`${ISSUER}/nothing-here`)).status;
+    });
+    expectLimitedAfter(statuses, 300, 404);
+    newCallerIp();
+    expect((await connectFetch(`${ISSUER}/nothing-here`)).status).toBe(404);
+  }, 60_000);
+
+  it("stores nothing for a request about an installation nobody registered", async () => {
+    const fake = installFakeGitHub();
+    const deployment = await registeredDeployment(fake);
+    const unknown = freshInstallationId();
+    expect(
+      (await post("/token", await signedRequest(deployment, { installation_id: unknown }))).status,
+    ).toBe(404);
+    const tables = await runInDurableObject(await installationStub(unknown), (_i, state) =>
+      state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table'").toArray(),
+    );
+    expect(tables).toEqual([]);
   });
 });

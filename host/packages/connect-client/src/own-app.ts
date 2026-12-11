@@ -14,6 +14,7 @@ import { importRsaPrivateKey } from "./pem.js";
 import { narrowPermissions } from "./permissions.js";
 import { pkceChallenge } from "./protocol.js";
 import {
+  SIGNAL_KINDS,
   systemClock,
   tokenRequestSchema,
   type Clock,
@@ -96,6 +97,12 @@ export class GitHubAppForgeCredentials implements ForgeCredentials {
 
   async verifySignal(request: Request): Promise<ForgeSignal | null> {
     if (request.method !== "POST") throw new ConnectError("invalid_request", "a webhook is a POST");
+    if (
+      !(SIGNAL_KINDS as readonly string[]).includes(request.headers.get("x-github-event") ?? "")
+    ) {
+      await request.body?.cancel();
+      return null;
+    }
     const body = await readBodyLimited(request.body, GITHUB_WEBHOOK_MAX_BYTES);
     const valid = await verifyGitHubWebhookSignature(
       this.options.webhookSecret,
