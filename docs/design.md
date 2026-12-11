@@ -779,9 +779,9 @@ stand-in for a model, so `bm25+vec` measures the dense machinery, not a model's 
 
 | Mode | recall@5 | recall@10 | MRR | tokens / question | p50 | p95 | p99 | leaks |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| navigation (no index) | 0.621 | 0.621 | 0.491 | 7,140 | 1.13 ms | 1.18 ms | 1.24 ms | 0 |
-| bm25 | 0.848 | 0.936 | 0.678 | 2,987 | 0.61 ms | 0.98 ms | 1.04 ms | 0 |
-| bm25 + vec (`hash`) | 0.871 | 0.913 | 0.727 | 3,085 | 1.77 ms | 2.17 ms | 2.24 ms | 0 |
+| navigation (no index) | 0.621 | 0.621 | 0.491 | 7,146 | 1.13 ms | 1.18 ms | 1.24 ms | 0 |
+| bm25 | 0.848 | 0.936 | 0.678 | 2,994 | 0.61 ms | 0.98 ms | 1.04 ms | 0 |
+| bm25 + vec (`hash`) | 0.871 | 0.913 | 0.727 | 3,093 | 1.77 ms | 2.17 ms | 2.24 ms | 0 |
 
 *leaks*: hidden answers returned to someone who may not see them. Full build 72 ms.
 
@@ -794,9 +794,9 @@ detection among many short, similar records.
 
 | Mode | recall@5 | recall@10 | MRR | tokens / question | p50 | p95 | p99 | leaks |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| navigation | 0.254 | 0.254 | 0.411 | 9,399 | 2.23 ms | 2.39 ms | 2.48 ms | 0 |
-| bm25 | 0.530 | 0.564 | 0.753 | 1,551 | 1.10 ms | 1.65 ms | 1.93 ms | 0 |
-| bm25 + vec (`hash`) | 0.336 | 0.492 | 0.516 | 1,552 | 2.46 ms | 4.18 ms | 8.27 ms | 0 |
+| navigation | 0.254 | 0.254 | 0.411 | 9,408 | 2.23 ms | 2.39 ms | 2.48 ms | 0 |
+| bm25 | 0.530 | 0.564 | 0.753 | 1,559 | 1.10 ms | 1.65 ms | 1.93 ms | 0 |
+| bm25 + vec (`hash`) | 0.336 | 0.492 | 0.516 | 1,561 | 2.46 ms | 4.18 ms | 8.27 ms | 0 |
 
 A rewording that shares no word with the query (`làm MC` for `dẫn chương trình`) is out
 of reach of any lexical method, which bounds recall here; the `hash` embedder only adds
