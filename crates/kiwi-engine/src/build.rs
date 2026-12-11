@@ -189,3 +189,66 @@ pub fn build(
         counts,
     })
 }
+
+/// Vectors by passage hash.
+struct HashedVectors(std::collections::BTreeMap<[u8; 32], Vec<f32>>);
+
+impl VectorSource for HashedVectors {
+    fn vector(&self, passage_hash: &[u8; 32]) -> Option<&[f32]> {
+        self.0.get(passage_hash).map(Vec::as_slice)
+    }
+}
+
+/// Builds a commit as [`build`] does, embedding the passages its embedder may read
+/// (of compiled documents and of kept ones whose vectors are due) with `embed` first, as
+/// a host does through its `Embedder` port.
+pub fn build_embedded(
+    previous: Option<&Manifest>,
+    blocks: &dyn BlockSource,
+    cache: &dyn CompileCache,
+    commit: Commit<'_>,
+    embed: &dyn Fn(&[String]) -> Vec<Vec<f32>>,
+    policy: MergePolicy,
+) -> Result<Built> {
+    let Some(embedder) = commit.embedder.clone() else {
+        return build(previous, blocks, cache, commit, &crate::NoVectors, policy);
+    };
+    let mut governance_files = Vec::new();
+    for entry in &commit.tree {
+        if is_governance(&entry.path) {
+            governance_files.push((entry.path.clone(), (commit.fetch)(&entry.path)?));
+        }
+    }
+    let governance = Governance::parse(governance_files)?;
+    let planned = plan(previous, &commit.tree, &governance, Some(&embedder))?;
+    let mut passages = Vec::new();
+    for doc in &planned.compile {
+        let (compiled, _) = compile_cached(
+            &doc.file,
+            &doc.key,
+            &doc.defaults,
+            &governance,
+            cache,
+            commit.fetch,
+        )?;
+        passages.extend(crate::passages::passages(&compiled, &governance, &embedder));
+    }
+    if let Some(previous) = previous
+        && !planned.full
+    {
+        passages.extend(crate::passages::kept_passages(
+            previous,
+            blocks,
+            &governance,
+            &embedder,
+            &planned.refresh,
+        )?);
+    }
+    let texts: Vec<String> = passages.iter().map(|p| p.text.clone()).collect();
+    let vectors = embed(&texts);
+    let mut map = std::collections::BTreeMap::new();
+    for (passage, vector) in passages.iter().zip(vectors) {
+        map.insert(kiwi_core::ids::unhex::<32>(&passage.hash)?, vector);
+    }
+    build(previous, blocks, cache, commit, &HashedVectors(map), policy)
+}

@@ -1,6 +1,6 @@
 [package]
 name = "kiwi-cli"
-description = "The kiwi authoring CLI: build, lint, check and policy test on a directory or a commit"
+description = "The kiwi authoring CLI: build, lint, check, policy test, query and bench on a directory or a commit"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,12 +17,16 @@ path = "src/main.rs"
 kiwi-core.workspace = true
 kiwi-policy.workspace = true
 kiwi-engine = { workspace = true, features = ["compile"] }
+kiwi-compile = { workspace = true, features = ["compile"] }
+kiwi-index.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 clap.workspace = true
 gix = { workspace = true, features = ["revision", "sha1"] }
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

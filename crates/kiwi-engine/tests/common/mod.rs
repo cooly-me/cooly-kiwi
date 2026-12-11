@@ -240,6 +240,16 @@ pub fn ask(
     views: &[kiwi_engine::query::View],
     tool: &kiwi_engine::query::Tool<'_>,
 ) -> String {
+    ask_with(served, views, tool, true)
+}
+
+/// [`ask`], with the dense tier only when `dense`.
+pub fn ask_with(
+    served: &[&Served],
+    views: &[kiwi_engine::query::View],
+    tool: &kiwi_engine::query::Tool<'_>,
+    dense: bool,
+) -> String {
     let corpora: Vec<kiwi_engine::query::Corpus<'_>> = served
         .iter()
         .zip(views)
@@ -248,7 +258,8 @@ pub fn ask(
             layout: &s.layout,
             view: view.clone(),
             config: kiwi_engine::query::QueryConfig::default(),
-            embedder: Some(kiwi_engine::query::embedder_view(&s.snapshot.manifest, &embedder("m1")).unwrap()),
+            embedder: dense
+                .then(|| kiwi_engine::query::embedder_view(&s.snapshot.manifest, &embedder("m1")).unwrap()),
             reranker: None,
         })
         .collect();

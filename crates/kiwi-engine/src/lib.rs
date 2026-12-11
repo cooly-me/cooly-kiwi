@@ -35,7 +35,7 @@ pub use assemble::{
     Vectoring, assemble, backfill, index_doc, reindex,
 };
 #[cfg(feature = "compile")]
-pub use build::{BuildCounts, Built, Commit, build, compile_cached};
+pub use build::{BuildCounts, Built, Commit, build, build_embedded, compile_cached};
 pub use error::{EngineError, KeyConflict, Result};
 pub use governance::{EmbedderSpec, Governance, compile_revision};
 pub use io::{BlockSource, CompileCache, MemoryBlocks, MemoryCache, SegmentRange};

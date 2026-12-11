@@ -30,6 +30,7 @@ thiserror.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 serde_yaml_ng.workspace = true
+unicode-normalization.workspace = true
 
 [[bench]]
 name = "build"

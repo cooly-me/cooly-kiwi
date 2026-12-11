@@ -4,7 +4,7 @@
 /// BM25 `k1`.
 pub const K1: f64 = 1.2;
 /// The weight of each BM25F field: title, breadcrumb, abstract, body.
-pub const FIELD_WEIGHTS: [f64; 4] = [3.0, 1.5, 1.0, 1.0];
+pub const FIELD_WEIGHTS: [f64; 4] = [3.0, 1.5, 0.5, 1.0];
 /// The length normalisation of each field: titles and breadcrumbs are a few words, and
 /// the body's 0.75 would rank a short title missing a word above a longer one with all.
 pub const FIELD_B: [f64; 4] = [0.3, 0.3, 0.5, 0.75];

@@ -1741,12 +1741,16 @@ dependencies = [
  "blake3",
  "clap",
  "gix",
+ "kiwi-compile",
  "kiwi-core",
  "kiwi-engine",
+ "kiwi-index",
  "kiwi-policy",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -1794,6 +1798,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "thiserror",
+ "unicode-normalization",
 ]
 
 [[package]]
