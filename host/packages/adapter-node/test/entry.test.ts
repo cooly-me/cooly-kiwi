@@ -12,7 +12,14 @@ import {
   harnessSecrets,
   publishFakeSnapshot,
 } from "@kiwi/server/testing";
-import { KiwiNode, PublicAddressPolicy, useStrictlyPublicFetch } from "../src/index.js";
+import {
+  KiwiNode,
+  NotPublicError,
+  PublicAddressPolicy,
+  assertPublicEndpoint,
+  useStrictlyPublicFetch,
+} from "../src/index.js";
+import { readSettings } from "@kiwi/server";
 
 const root = mkdtempSync(join(tmpdir(), "kiwi-node-entry-"));
 const cleanup: (() => Promise<void>)[] = [];
@@ -140,6 +147,11 @@ describe("strictly public fetch", () => {
       "fd00::1",
       "fe80::1",
       "::ffff:127.0.0.1",
+      "::7f00:1",
+      "64:ff9b::a00:1",
+      "64:ff9b::7f00:1",
+      "2002:7f00:1::1",
+      "2002:a00:1::1",
       "not an address",
     ]) {
       expect(policy.isPublic(address), address).toBe(false);
@@ -165,5 +177,18 @@ describe("strictly public fetch", () => {
       restore();
       await new Promise((resolve) => server.close(resolve));
     }
+  });
+});
+
+describe("OTLP destinations named in governance", () => {
+  it("are checked for public addresses before any exporter is built", async () => {
+    await expect(assertPublicEndpoint("https://127.0.0.1:4318")).rejects.toThrow(NotPublicError);
+    await expect(assertPublicEndpoint("https://[::1]:4318")).rejects.toThrow(NotPublicError);
+    await expect(assertPublicEndpoint("http://localhost:4318")).rejects.toThrow(NotPublicError);
+    await expect(assertPublicEndpoint("https://8.8.8.8")).resolves.toBeUndefined();
+    const node = await deployment();
+    const settings = readSettings('[telemetry.otlp]\nendpoint = "https://127.0.0.1:4318"\n');
+    // Refused: the deployment keeps its own telemetry and builds no exporter to it.
+    expect(await node.server.runtime.telemetryFor(settings)).toBe(node.host.telemetry);
   });
 });

@@ -169,7 +169,7 @@ export const tokenSchema = z
       .describe("issue: days until it expires (1 to 90; required)."),
     client: nonEmpty(512)
       .optional()
-      .describe("issue: the client the token is used from, as listed in principals.yaml."),
+      .describe("issue: the client you call from; a token always keeps it."),
     id: z
       .string()
       .regex(/^[0-9a-f]{24}$/)
@@ -203,9 +203,11 @@ export const adminSchema = z
       .describe("revoke_token: the token's id."),
     subject: z
       .string()
-      .regex(/^(principal|client|token):[^\s]{1,256}$/)
+      .regex(/^(principal|client|token|credential):[^\s]{1,256}$/)
       .optional()
-      .describe("deny/allow: `principal:<id>`, `client:<id>` or `token:<id>`."),
+      .describe(
+        "deny/allow: `principal:<id>`, `client:<id>`, `token:<id>` or `credential:<grant id>`.",
+      ),
     minutes: z.number().int().min(1).max(525_600).optional().describe("deny: how long."),
     reason: z.string().min(1).max(1_000).optional(),
     telemetry: z.enum(["pause", "resume", "replay"]).optional(),

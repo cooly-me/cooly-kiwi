@@ -40,6 +40,7 @@ principals:
 # Clients, an allow-list: each with the most its grant covers, whoever it acts for.
 clients:
   - id: claude-code
+    admin: true             # may carry kiwi:admin for an admin
   - id: cursor
   - id: cli                 # the kiwi command line
   - id: summarizer
@@ -47,11 +48,9 @@ clients:
   - id: untrusted-bot
     labels: [public]
 
-# Any other client, and a credential that names no client, reads nothing; so do
-# dynamically registered clients.
+# Only these clients sign anyone in. A credential that names no listed client reads
+# nothing.
 default_client:
-  labels: []
-dynamic:
   labels: []
 
 admins: [paul]

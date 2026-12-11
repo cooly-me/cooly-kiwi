@@ -1,6 +1,7 @@
 import {
   DeferredEventBus,
   KiwiServer,
+  TELEMETRY_DELIVERY,
   readConfig,
   type KiwiComponents,
   type OtlpTarget,
@@ -91,6 +92,7 @@ export function workerServer(
           await server.consumers(),
           deadLettersToBlobStore(ports.blobs, ports.clock),
           ports.clock,
+          TELEMETRY_DELIVERY,
         ),
     ),
     oauthKV: ports.oauthKV,
@@ -139,6 +141,7 @@ export async function handleQueue(
     await server.consumers(),
     deadLettersToBlobStore(ports.blobs, ports.clock),
     ports.clock,
+    TELEMETRY_DELIVERY,
   );
   try {
     await bus.handleBatch(batch);

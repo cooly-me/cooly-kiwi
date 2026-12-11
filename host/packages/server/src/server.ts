@@ -33,6 +33,9 @@ import type { JWK } from "jose";
 import { FORGE_SECRETS, resourceOf } from "./config.js";
 import {
   CallerRefused,
+  grantSubjects,
+  listedClient,
+  mayAdminister,
   personOf,
   resolveCaller,
   stdioCaller,
@@ -61,7 +64,6 @@ export const PATHS = Object.freeze({
   authorize: "/authorize",
   callback: "/oauth/callback",
   token: "/oauth/token",
-  register: "/oauth/register",
   ingest: "/ingest/",
   health: "/healthz",
   signal: SIGNAL_PATH,
@@ -186,7 +188,6 @@ export class KiwiServer {
       },
       authorizeEndpoint: PATHS.authorize,
       tokenEndpoint: PATHS.token,
-      clientRegistrationEndpoint: PATHS.register,
       scopesSupported: scopesSupported(snapshot?.governance.labels ?? []),
       requiredScopes: [SCOPES.read],
       resourceMetadata: {
@@ -229,38 +230,48 @@ export class KiwiServer {
       tokenKind: record.kind,
       principal: record.owner,
       scopes: [...record.scopes],
+      expiresAt: record.expiresAt,
     };
     return { props, audience: resourceOf(this.runtime.config) };
   }
 
-  /** A refresh re-checks the person against the current governance and the deny-list. */
+  /**
+   * A refresh re-checks the person, the client and the deny-list. A person or client gone
+   * from governance ends the grant (`invalid_grant`); a deny is temporary, so it refuses
+   * this refresh (`access_denied`) and keeps the grant; without a served snapshot nothing
+   * can be checked, so the refresh is refused for now (`temporarily_unavailable`).
+   */
   async #onTokenExchange(
     options: TokenExchangeCallbackOptions<ProviderEnv>,
   ): Promise<TokenExchangeCallbackResult | undefined> {
     if (options.grantType !== GrantType.REFRESH_TOKEN) {
       return undefined;
     }
-    const props = grantPropsSchema.safeParse(options.props);
     const snapshot = await this.runtime.snapshots.current(this.runtime.config.corpus);
-    const person =
-      props.success && snapshot !== null
-        ? personOf(snapshot.governance.directory, props.data)
-        : null;
-    if (person === null || snapshot === null) {
-      throw new OAuthError("invalid_grant", { description: "The person may no longer sign in." });
+    if (snapshot === null) {
+      throw new OAuthError("temporarily_unavailable", {
+        description: "The knowledge base is not served yet.",
+        statusCode: 503,
+      });
     }
-    if (
-      (
-        await this.runtime.coordinator.denied([
-          `principal:${person.id}`,
-          `client:${options.clientId}`,
-        ])
-      ).length > 0
-    ) {
-      throw new OAuthError("invalid_grant", { description: "Access was revoked." });
+    const { directory } = snapshot.governance;
+    const props = grantPropsSchema.safeParse(options.props);
+    const person = props.success ? personOf(directory, props.data) : null;
+    if (person === null || listedClient(directory, options.clientId) === null) {
+      throw new OAuthError("invalid_grant", {
+        description: "The person or client may no longer sign in.",
+      });
     }
-    const admin = snapshot.governance.directory.admins.includes(person.id);
-    return admin
+    const denied = await this.runtime.coordinator.denied(
+      grantSubjects(person.id, options.clientId, options.grantId),
+    );
+    if (denied.length > 0) {
+      throw new OAuthError("access_denied", {
+        description: "Access is denied for now.",
+        statusCode: 403,
+      });
+    }
+    return mayAdminister(directory, person, options.clientId)
       ? undefined
       : { accessTokenScope: options.requestedScope.filter((scope) => scope !== SCOPES.admin) };
   }
@@ -288,6 +299,10 @@ export class KiwiServer {
         {
           scopes: token.success ? token.data.scopes : (ctx.auth?.scope ?? []),
           clientId: ctx.auth?.clientId ?? null,
+          grantId: token.success ? null : grantIdOf(ctx.auth?.token ?? ""),
+          grantEndsAt: token.success
+            ? null
+            : this.#deps.clock.now() + OAUTH_LIFETIMES.refreshTokenSeconds * 1000,
         },
         snapshot.governance.directory,
         this.runtime.coordinator,
@@ -388,15 +403,23 @@ export class KiwiServer {
   }
 
   /**
-   * `/authorize`: consent is automatic (a client's grant is governance, in principals.yaml),
-   * so the person goes straight to sign-in upstream. The OAuth library's browser-bound
-   * transaction handle is the upstream `state`; the PKCE verifier stays in the transaction.
+   * `/authorize`: there is no consent page, so only a client listed in principals.yaml may
+   * start an authorization: its grant is governance, reviewed like any change. An unlisted
+   * client (an unknown CIMD URL, an id nobody listed) is refused here, before anything is
+   * fetched or anyone is sent upstream, so no one can lure a person into authorizing a
+   * client of their own; with every client known, the OAuth library's guidance allows
+   * going upstream without asking. The library's browser-bound transaction handle is the
+   * upstream `state`; the PKCE verifier stays in the transaction.
    */
   async #authorize(
     request: Request,
     oauth: OAuthHelpers,
     snapshot: ServedSnapshot | null,
   ): Promise<Response> {
+    const clientId = new URL(request.url).searchParams.get("client_id") ?? "";
+    if (snapshot === null || listedClient(snapshot.governance.directory, clientId) === null) {
+      return localError("this client is not one this knowledge base lets sign in");
+    }
     let authRequest;
     try {
       authRequest = await oauth.parseAuthRequest(request);
@@ -471,11 +494,18 @@ export class KiwiServer {
       throw error;
     }
     const { directory, labels } = snapshot.governance;
+    if (listedClient(directory, authRequest.clientId) === null) {
+      return deny("This client may no longer sign in.");
+    }
     const person = personOf(directory, identity);
     if (person === null) {
       return deny("You are not a person of this knowledge base who may sign in.");
     }
-    if ((await this.runtime.coordinator.denied([`principal:${person.id}`])).length > 0) {
+    const denied = await this.runtime.coordinator.denied([
+      `principal:${person.id}`,
+      `client:${authRequest.clientId}`,
+    ]);
+    if (denied.length > 0) {
       return deny("Your access is revoked.");
     }
     const props: GrantProps = {
@@ -493,7 +523,7 @@ export class KiwiServer {
       scope: grantedScopes(
         authRequest.scope,
         scopesSupported(labels),
-        directory.admins.includes(person.id),
+        mayAdminister(directory, person, authRequest.clientId),
       ),
       props,
     });
@@ -520,7 +550,7 @@ export class KiwiServer {
     try {
       caller = await resolveCaller(
         props,
-        { scopes: props.scopes, clientId: null },
+        { scopes: props.scopes, clientId: null, grantId: null, grantEndsAt: null },
         snapshot.governance.directory,
         this.runtime.coordinator,
       );
@@ -692,12 +722,18 @@ export class KiwiServer {
           origin: this.runtime.config.origin,
           corpus: this.runtime.config.corpus,
           coordinator: this.#deps.coordinator,
-          secrets: this.#deps.secrets,
+          secrets: this.runtime.governanceSecrets,
           clock: this.#deps.clock,
           fetch: this.#deps.fetch,
         }),
     );
   }
+}
+
+/** The grant id of an access token this library issued (`<user>:<grant>:<secret>`). */
+function grantIdOf(token: string): string | null {
+  const parts = token.split(":");
+  return parts.length === 3 && parts[1] !== undefined && parts[1] !== "" ? parts[1] : null;
 }
 
 /** Routes the MCP SDK's diagnostics to the telemetry's logs. */

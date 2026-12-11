@@ -55,7 +55,8 @@ describeKiwiServer("Cloudflare", async (): Promise<ServerHarness> => {
     }
     return new Response(null, { status: 404 });
   };
-  const queue = new ManualQueue();
+  // max_retries as in wrangler.template.jsonc.
+  const queue = new ManualQueue({ maxRetries: 15 });
   const deployment = (originOf: string): KiwiEnv =>
     ({
       ...env,
@@ -117,6 +118,24 @@ describeKiwiServer("Cloudflare", async (): Promise<ServerHarness> => {
         });
         await waitOnExecutionContext(ctx);
       });
+    },
+    async attempt() {
+      const { server } = workerServer(components(deployment(origin)), deployment(origin), {
+        fetch: outbound,
+        queue,
+      });
+      await server.runtime.audit.flush(corpus, true);
+      const handle = async (batch: Parameters<Parameters<ManualQueue["step"]>[0]>[0]) => {
+        const ctx = createExecutionContext();
+        await handleQueue(components(deployment(origin)), batch, deployment(origin), ctx, {
+          fetch: outbound,
+          queue,
+        });
+        await waitOnExecutionContext(ctx);
+      };
+      // The fan-out, then one attempt of each destination's delivery.
+      await queue.step(handle);
+      await queue.step(handle);
     },
     async tick(task) {
       const { server } = workerServer(components(deployment(origin)), deployment(origin), {

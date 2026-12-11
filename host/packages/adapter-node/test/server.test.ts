@@ -115,17 +115,22 @@ describeKiwiServer("Node", async (): Promise<ServerHarness> => {
     webhooks,
     async deliver() {
       await node.idle();
-      for (let round = 0; round < 20; round++) {
+      for (let round = 0; round < 50; round++) {
         await node.server.runtime.audit.flush(corpus, true);
-        const report = await node.host.events.deliverDue();
-        if (node.host.events.pending() === 0) {
+        await node.host.events.deliverDue();
+        const due = node.host.events.nextDue();
+        if (due === null) {
           return;
         }
-        if (report.delivered + report.retried + report.deadLettered === 0) {
-          clock.advance(16 * 60_000);
-        }
+        // Waits out a retry's backoff.
+        clock.advance(Math.max(0, due - clock.now()));
       }
       throw new Error("telemetry did not drain");
+    },
+    async attempt() {
+      await node.idle();
+      await node.server.runtime.audit.flush(corpus, true);
+      await node.host.events.deliverDue();
     },
     async tick(task) {
       const found = node.server.tasks().find((candidate) => candidate.name === task);

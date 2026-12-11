@@ -4,6 +4,7 @@ import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { IntervalScheduler, type NodeHost, type NodeHostConfig, createNodeHost } from "./index.js";
 import {
   KiwiServer,
+  TELEMETRY_DELIVERY,
   readConfig,
   type DeploymentConfig,
   type KiwiComponents,
@@ -18,6 +19,7 @@ import {
   type Telemetry,
 } from "@kiwi/ports";
 import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
+import { assertPublicEndpoint, publicHttpAgents } from "./public-fetch.js";
 import { OtelTelemetry, otlpExporters } from "./telemetry.js";
 
 /** The components of a deployment on Node, with the engine its shards open. */
@@ -71,6 +73,7 @@ export class KiwiNode {
       jobs: options.components.jobs.definitions,
       consumers: [],
       tasks: [],
+      delivery: TELEMETRY_DELIVERY,
       env: options.env,
       telemetry,
       ...(options.secretPrefix === undefined ? {} : { secretPrefix: options.secretPrefix }),
@@ -91,8 +94,22 @@ export class KiwiNode {
       events: host.events,
       oauthKV: host.oauthKV,
       telemetry,
-      telemetryWith: (target: OtlpTarget) =>
-        new OtelTelemetry({ serviceName: "kiwi", ...otlpExporters(target) }),
+      // A destination named in governance is checked like any outbound request: public
+      // addresses only, at setup and on every connection.
+      telemetryWith: async (target: OtlpTarget) => {
+        try {
+          await assertPublicEndpoint(target.endpoint);
+        } catch (error) {
+          telemetry.log("warn", "OTLP destination refused", {
+            "exception.message": errorMessage(error),
+          });
+          return telemetry;
+        }
+        return new OtelTelemetry({
+          serviceName: "kiwi",
+          ...otlpExporters({ ...target, agents: publicHttpAgents() }),
+        });
+      },
       fetch: options.fetch ?? ((input, init) => globalThis.fetch(input, init)),
     });
     this.#scheduler = new IntervalScheduler(

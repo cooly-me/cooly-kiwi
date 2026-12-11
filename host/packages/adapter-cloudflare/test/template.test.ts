@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { FORGE_SECRETS } from "@kiwi/server";
+import { FORGE_SECRETS, TELEMETRY_DELIVERY } from "@kiwi/server";
 import template from "../wrangler.template.jsonc?raw";
 import testConfig from "./wrangler.jsonc?raw";
 import { kiwiCrons, type KiwiEnv } from "../src/index.js";
@@ -40,7 +40,8 @@ describe("wrangler template", () => {
     expect(config.migrations).toEqual([
       { tag: "v1", new_sqlite_classes: ["ShardDO", "CorpusDO", "JobIndexDO", "AiGateDO"] },
     ]);
-    expect(config.queues).toMatchObject({ consumers: [{ queue: "kiwi-events", max_retries: 10 }] });
+    const retries = (config.queues as { consumers: { max_retries: number }[] }).consumers[0];
+    expect(retries?.max_retries).toBeGreaterThanOrEqual(TELEMETRY_DELIVERY.maxAttempts);
   });
 
   it("fires every cron the server's tasks need, and documents every secret", () => {

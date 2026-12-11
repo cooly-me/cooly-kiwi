@@ -2,6 +2,7 @@ import { ConnectForgeCredentials } from "@kiwi/connect-client";
 import { mintToken, type JsonValue, type TokenKind, type TokenRecord } from "@kiwi/ports";
 import { ToolRefusal, type CallContext, type CallOutcome } from "./mcp/calls.js";
 import type { AdminArgs, TokenArgs } from "./mcp/schemas.js";
+import { clientStamp } from "./identity/caller.js";
 import { SCOPES, isScope, within } from "./identity/scopes.js";
 import { resourceOf } from "./config.js";
 import { pauseSubject } from "./telemetry/webhooks.js";
@@ -12,7 +13,6 @@ export const PERSONAL_TOKEN_MAX_DAYS = 90;
 export const AGENT_TOKEN_MAX_DAYS = 365;
 /** A telemetry pause expires on its own. */
 export const PAUSE_MS = DAY_MS;
-const CLIENT_ID = /^[A-Za-z0-9._-]{1,128}$/;
 
 function tokenView(record: TokenRecord): JsonValue {
   return {
@@ -27,30 +27,36 @@ function tokenView(record: TokenRecord): JsonValue {
   };
 }
 
+/**
+ * Mints a token stamped with `client` (a listed client's id, or `null` for none), living
+ * `days` days but never past `until`.
+ */
 async function issue(
   context: CallContext,
   owner: string,
   kind: TokenKind,
   scopes: readonly string[],
   days: number,
-  client: string | undefined,
+  client: string | null,
+  until: number | null,
 ): Promise<CallOutcome> {
   const { runtime } = context;
-  const directory = context.snapshot?.governance.directory;
-  if (
-    client !== undefined &&
-    (!CLIENT_ID.test(client) || !directory?.clients.some((c) => c.id === client))
-  ) {
+  const now = runtime.deps.clock.now();
+  const expiresAt = now + days * DAY_MS;
+  // A minute's slack: the limit was read when the request was resolved, a moment earlier.
+  if (until !== null && expiresAt > until + 60_000) {
+    const most = Math.floor((until - now) / DAY_MS);
     throw new ToolRefusal(
-      "unknown_client",
-      `The client ${client} is not listed in principals.yaml.`,
+      "expiry_too_long",
+      most < 1
+        ? "The credential you call with expires within a day; it cannot issue a token."
+        : `A token cannot outlive the credential that issues it: at most ${most} days.`,
     );
   }
   const all = [
-    ...new Set([...scopes, ...(client === undefined ? [] : [SCOPES.client(client)])]),
+    ...new Set([...scopes, ...(client === null ? [] : [SCOPES.client(clientStamp(client))])]),
   ].sort();
   const minted = mintToken(runtime.deps.random);
-  const expiresAt = runtime.deps.clock.now() + days * DAY_MS;
   await runtime.coordinator.putToken({
     id: minted.id,
     secretHash: minted.secretHash,
@@ -65,6 +71,7 @@ async function issue(
       token: minted.token,
       owner,
       kind,
+      client,
       scopes: all,
       expires_at: new Date(expiresAt).toISOString(),
       notice: "The token is shown once; Kiwi keeps only its hash.",
@@ -123,6 +130,20 @@ export async function tokenTool(context: CallContext, args: TokenArgs): Promise<
           "A token must expire: give expires_in_days (1 to 90).",
         );
       }
+      // A token is used from the client that issued it, so it never reads beyond that
+      // client's grant; a credential that names no listed client issues nothing.
+      if (caller.clientId === null) {
+        throw new ToolRefusal(
+          "unlisted_client",
+          "Tokens are issued from a client listed in principals.yaml, which they keep.",
+        );
+      }
+      if (args.client !== undefined && args.client !== caller.clientId) {
+        throw new ToolRefusal(
+          "other_client",
+          "A token keeps the client that issues it; issue it from that client.",
+        );
+      }
       const scopes = checkScopes(args.scopes, (scope) =>
         within(scope, caller.scopes, caller.admin),
       );
@@ -132,7 +153,8 @@ export async function tokenTool(context: CallContext, args: TokenArgs): Promise<
         "personal",
         scopes,
         args.expires_in_days,
-        args.client,
+        caller.clientId,
+        caller.issuableUntil,
       );
     }
     case "list":
@@ -285,8 +307,25 @@ export async function adminTool(context: CallContext, args: AdminArgs): Promise<
           `A token must expire: give expires_in_days (1 to ${AGENT_TOKEN_MAX_DAYS}).`,
         );
       }
-      const scopes = checkScopes(args.scopes, () => true);
-      return issue(context, agent.id, "agent", scopes, args.expires_in_days, args.client);
+      const directory = context.snapshot?.governance.directory;
+      const client =
+        args.client === undefined
+          ? null
+          : (directory?.clients.find((c) => c.id === args.client) ?? null);
+      if (args.client !== undefined && client === null) {
+        throw new ToolRefusal("unknown_client", "Name a client listed in principals.yaml.");
+      }
+      // An agent never administers (admins are people), so its tokens never carry kiwi:admin.
+      const scopes = checkScopes(args.scopes, (scope) => scope !== SCOPES.admin);
+      return issue(
+        context,
+        agent.id,
+        "agent",
+        scopes,
+        args.expires_in_days,
+        client === null ? null : client.id,
+        null,
+      );
     }
     case "list_tokens":
       return {

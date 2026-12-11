@@ -13,6 +13,7 @@ import {
   type BlobStore,
   type Clock,
   type CorpusCoordinator,
+  type DeliveryPolicy,
   type Embedder,
   type EventConsumer,
   type JobDefinition,
@@ -51,6 +52,8 @@ export interface NodeHostConfig {
   readonly engines: ShardEngineFactory;
   readonly jobs: readonly JobDefinition[];
   readonly consumers: readonly EventConsumer[];
+  /** How the outbox retries and dead-letters (the ports' default otherwise). */
+  readonly delivery?: DeliveryPolicy;
   readonly tasks: readonly ScheduledTask[];
   /** An OpenAI-compatible embedding endpoint and the vector length; none for lexical only. */
   readonly embedder?: OpenAIEmbeddingOptions & { readonly dimensions: number };
@@ -114,6 +117,7 @@ export function createNodeHost(config: NodeHostConfig): NodeHost {
     deadLetter: deadLettersToBlobStore(blobs, clock),
     clock,
     telemetry,
+    ...(config.delivery === undefined ? {} : { policy: config.delivery }),
   });
   const scheduler = new IntervalScheduler(config.tasks, clock, telemetry);
   const kvStore = new NodeSqlStore(join(config.dataDir, "oauth.sqlite"));

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { utf8 } from "@kiwi/ports";
-import { DYNAMIC_CLIENT, UNIDENTIFIED_CLIENT } from "../src/index.js";
+import { UNIDENTIFIED_CLIENT } from "../src/index.js";
 import {
   FakeEngine,
   decodeFakeManifest,
@@ -52,7 +52,10 @@ describe("the fake engine", () => {
     expect(view("claude-code", null)).toEqual(["finance", "internal", "public"]);
     expect(view("https://client.example/cimd.json", null)).toEqual(["public"]);
     expect(view(UNIDENTIFIED_CLIENT, null)).toEqual(["internal", "public"]);
-    expect(view(DYNAMIC_CLIENT, null)).toEqual([]);
+    expect(view("https://unlisted.example/c.json", null)).toEqual(["internal", "public"]);
+    expect(() =>
+      engine.governance({ ".kiwi/principals.yaml": "dynamic:\n  labels: []\n" }),
+    ).toThrow(/unknown key dynamic/);
     expect(view("claude-code", ["finance"])).toEqual(["finance"]);
     expect(
       engine.view(governance, {

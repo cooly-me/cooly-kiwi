@@ -1,11 +1,11 @@
 import {
-  DYNAMIC_CLIENT,
   UNIDENTIFIED_CLIENT,
   type Channel,
+  type ClientGrant,
   type Directory,
   type DirectoryPrincipal,
 } from "@kiwi/engine";
-import type { CorpusClient } from "@kiwi/ports";
+import { sha256Hex, type CorpusClient } from "@kiwi/ports";
 import { z } from "zod";
 import { tokenClient } from "./scopes.js";
 
@@ -36,6 +36,8 @@ export const tokenPropsSchema = z.object({
   tokenKind: z.enum(["personal", "agent"]),
   principal: z.string(),
   scopes: z.array(z.string()),
+  /** When the token expires (ms since the epoch). */
+  expiresAt: z.number(),
 });
 
 export type TokenProps = z.infer<typeof tokenPropsSchema>;
@@ -63,10 +65,21 @@ export interface Caller {
   readonly admin: boolean;
   /** A Kiwi token's id, when the credential is one. */
   readonly token: string | null;
+  /**
+   * The latest a credential this caller issues may live to (ms): the issuing token's
+   * expiry, or the end of the OAuth grant's policy; `null` sets no limit beyond the
+   * token kind's own.
+   */
+  readonly issuableUntil: number | null;
 }
 
 export type CallerRefusal =
-  "unknown_principal" | "not_allowed_to_sign_in" | "orphaned_agent" | "denied" | "bad_credential";
+  | "unknown_principal"
+  | "not_allowed_to_sign_in"
+  | "orphaned_agent"
+  | "denied"
+  | "unlisted_client"
+  | "bad_credential";
 
 export class CallerRefused extends Error {
   override readonly name = "CallerRefused";
@@ -78,7 +91,9 @@ export class CallerRefused extends Error {
 
 /**
  * The person an upstream identity is: matched by GitHub's numeric id, or by a verified
- * e-mail address; only a person with `sso: true` signs in. `null` for anyone else.
+ * e-mail address; only a person with `sso: true` signs in. A GitHub identity falls back to
+ * the e-mail only for entries without a `github` id, so another GitHub account holding the
+ * same verified address never signs in as someone whose id is known. `null` for anyone else.
  */
 export function personOf(
   directory: Directory,
@@ -93,34 +108,51 @@ export function personOf(
     }
   }
   const email = identity.email?.toLowerCase() ?? null;
-  return email === null ? null : (people.find((entry) => entry.emails.includes(email)) ?? null);
-}
-
-/** Whether a client id is a Client ID Metadata Document URL. */
-function isCimd(clientId: string): boolean {
-  return /^https:\/\/[^/]+\/./.test(clientId);
+  const candidates =
+    identity.provider === "github" ? people.filter((entry) => entry.github === null) : people;
+  return email === null ? null : (candidates.find((entry) => entry.emails.includes(email)) ?? null);
 }
 
 /**
- * The client as governance names it: a listed id or CIMD URL as itself (the engine applies
- * its grant, or `default_client` to a CIMD URL not listed); any other OAuth client was
- * registered dynamically (or pre-registered without being listed) and gets the explicit
- * `dynamic` grant. `client_name` is never an identity.
+ * The listed client of an OAuth client id (a pre-registered id or a CIMD URL), or `null`.
+ * Only listed clients authorize: there is no dynamic registration, and consent is never
+ * asked, so the list in principals.yaml is what stands between a person and a client
+ * that would act for them. `client_name` is never an identity.
  */
-export function governedClient(directory: Directory, clientId: string): string {
-  if (directory.clients.some((client) => client.id === clientId) || isCimd(clientId)) {
-    return clientId;
-  }
-  return DYNAMIC_CLIENT;
+export function listedClient(directory: Directory, clientId: string): ClientGrant | null {
+  return directory.clients.find((client) => client.id === clientId) ?? null;
 }
 
-function deniedSubjects(caller: Omit<Caller, "admin">): string[] {
+/** The short, scope-safe name of a client a Kiwi token is stamped with (`kiwi:client:<it>`). */
+export function clientStamp(clientId: string): string {
+  return sha256Hex(clientId).slice(0, 32);
+}
+
+/** Whether a principal may administer through a client: an admin person, an `admin` client. */
+export function mayAdminister(
+  directory: Directory,
+  principal: DirectoryPrincipal,
+  client: string,
+): boolean {
+  return (
+    principal.kind === "person" &&
+    directory.admins.includes(principal.id) &&
+    listedClient(directory, client)?.admin === true
+  );
+}
+
+function deniedSubjects(caller: Omit<Caller, "admin">, grant: string | null): string[] {
   return [
     `principal:${caller.principal.id}`,
     `client:${caller.client}`,
-    ...(caller.clientId === null ? [] : [`client:${caller.clientId}`]),
-    ...(caller.token === null ? [] : [`token:${caller.token}`]),
+    ...(grant === null ? [] : [`credential:${grant}`]),
+    ...(caller.token === null ? [] : [`token:${caller.token}`, `credential:${caller.token}`]),
   ];
+}
+
+/** The deny-list subjects of an OAuth grant: its person, its client and the grant itself. */
+export function grantSubjects(principal: string, clientId: string, grantId: string): string[] {
+  return [`principal:${principal}`, `client:${clientId}`, `credential:${grantId}`];
 }
 
 /**
@@ -129,7 +161,14 @@ function deniedSubjects(caller: Omit<Caller, "admin">): string[] {
  */
 export async function resolveCaller(
   props: unknown,
-  auth: { readonly scopes: readonly string[]; readonly clientId: string | null },
+  auth: {
+    readonly scopes: readonly string[];
+    readonly clientId: string | null;
+    /** The OAuth grant's id, when the credential is an OAuth token. */
+    readonly grantId: string | null;
+    /** When the OAuth grant's lifetime ends at the latest (ms), for what it may issue. */
+    readonly grantEndsAt: number | null;
+  },
   directory: Directory,
   coordinator: CorpusClient,
 ): Promise<Caller> {
@@ -141,15 +180,19 @@ export async function resolveCaller(
     if (person === null) {
       throw new CallerRefused("not_allowed_to_sign_in");
     }
-    const clientId = auth.clientId ?? UNIDENTIFIED_CLIENT;
+    const client = auth.clientId === null ? null : listedClient(directory, auth.clientId);
+    if (client === null) {
+      throw new CallerRefused("unlisted_client");
+    }
     resolved = {
       principal: person,
-      credential: `oauth:${clientId}`,
-      client: governedClient(directory, clientId),
-      clientId: auth.clientId,
+      credential: `grant:${auth.grantId ?? "unknown"}`,
+      client: client.id,
+      clientId: client.id,
       channel: "oauth",
       scopes: auth.scopes,
       token: null,
+      issuableUntil: auth.grantEndsAt,
     };
   } else if (token.success) {
     const principal = directory.principals.find((entry) => entry.id === token.data.principal);
@@ -164,43 +207,54 @@ export async function resolveCaller(
     } else if (token.data.tokenKind !== "personal") {
       throw new CallerRefused("bad_credential");
     }
-    const client = tokenClient(token.data.scopes);
+    const stamp = tokenClient(token.data.scopes);
+    const client =
+      stamp === null
+        ? null
+        : (directory.clients.find((entry) => clientStamp(entry.id) === stamp) ?? undefined);
+    if (client === undefined) {
+      throw new CallerRefused("unlisted_client");
+    }
     resolved = {
       principal,
       credential: `token:${token.data.token}`,
-      client: client === null ? UNIDENTIFIED_CLIENT : client,
-      clientId: client,
+      client: client === null ? UNIDENTIFIED_CLIENT : client.id,
+      clientId: client === null ? null : client.id,
       channel: "token",
       scopes: token.data.scopes,
       token: token.data.token,
+      issuableUntil: token.data.expiresAt,
     };
   } else {
     throw new CallerRefused("bad_credential");
   }
-  if ((await coordinator.denied(deniedSubjects(resolved))).length > 0) {
+  if ((await coordinator.denied(deniedSubjects(resolved, auth.grantId))).length > 0) {
     throw new CallerRefused("denied");
   }
-  return {
-    ...resolved,
-    admin: resolved.principal.kind === "person" && directory.admins.includes(resolved.principal.id),
-  };
+  return { ...resolved, admin: mayAdminister(directory, resolved.principal, resolved.client) };
 }
 
-/** The caller of a local stdio server: a principal the operator names, with every scope. */
+/**
+ * The caller of a local stdio server: a principal the operator names, through a client
+ * the operator names (governed as unidentified unless it is listed).
+ */
 export function stdioCaller(directory: Directory, principalId: string, client: string): Caller {
   const principal = directory.principals.find((entry) => entry.id === principalId);
   if (principal === undefined) {
     throw new CallerRefused("unknown_principal");
   }
-  const admin = principal.kind === "person" && directory.admins.includes(principal.id);
+  const listed = listedClient(directory, client);
+  const governed = listed === null ? UNIDENTIFIED_CLIENT : listed.id;
+  const admin = mayAdminister(directory, principal, governed);
   return {
     principal,
     credential: "stdio",
-    client: directory.clients.some((entry) => entry.id === client) ? client : UNIDENTIFIED_CLIENT,
-    clientId: client,
+    client: governed,
+    clientId: listed === null ? null : listed.id,
     channel: "stdio",
     scopes: ["kiwi:read", "kiwi:propose", ...(admin ? ["kiwi:admin"] : [])],
     admin,
     token: null,
+    issuableUntil: null,
   };
 }

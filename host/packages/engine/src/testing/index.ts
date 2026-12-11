@@ -9,7 +9,6 @@ import {
 } from "@kiwi/ports";
 import { parse as parseYaml } from "yaml";
 import {
-  DYNAMIC_CLIENT,
   EngineError,
   type AnswerFacts,
   type AssembleOutput,
@@ -41,7 +40,7 @@ import {
  *
  * - a principal listed in `principals.yaml` reads `public` and `internal`, and every label
  *   named like one of its groups; anyone else reads nothing;
- * - a client's grant (`clients`, `default_client`, `dynamic`) and the credential's label
+ * - a client's grant (`clients`, or `default_client` for one not listed) and the label
  *   scopes narrow that;
  * - a document's label is its `KIWIOWNERS` default, or its frontmatter `label:`.
  *
@@ -171,16 +170,21 @@ function parseDirectory(text: string): Directory {
     clients.push({
       id: entry.id,
       labels: entry.labels === undefined ? null : stringList(entry.labels, "labels"),
+      admin: entry.admin === true,
     });
   }
   const grant = (value: unknown, what: string): { labels: string[] } => ({
     labels: value === undefined ? [] : stringList(record(value, what).labels, `${what} labels`),
   });
+  for (const key of Object.keys(root)) {
+    if (!["principals", "clients", "default_client", "admins"].includes(key)) {
+      throw new EngineError(`principals.yaml: unknown key ${key}`);
+    }
+  }
   return {
     principals,
     clients,
     defaultClient: grant(root.default_client, "default_client"),
-    dynamic: grant(root.dynamic, "dynamic"),
     admins: stringList(root.admins, "admins"),
   };
 }
@@ -261,12 +265,7 @@ export class FakeEngine implements KiwiEngine {
     const principal = directory.principals.find((entry) => entry.id === identity.principal);
     const known = principal === undefined ? [] : ["public", "internal", ...principal.groups];
     const listed = directory.clients.find((client) => client.id === identity.client);
-    const clientLabels =
-      listed !== undefined
-        ? listed.labels
-        : identity.client === DYNAMIC_CLIENT
-          ? directory.dynamic.labels
-          : directory.defaultClient.labels;
+    const clientLabels = listed !== undefined ? listed.labels : directory.defaultClient.labels;
     const labels = [...new Set(known)]
       .filter((label) => clientLabels === null || clientLabels.includes(label))
       .filter((label) => identity.labels === null || identity.labels.includes(label))

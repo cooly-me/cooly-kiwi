@@ -76,28 +76,26 @@ export interface DirectoryPrincipal {
   readonly owner: string | null;
 }
 
-/** A client of the allow-list: a pre-registered id or a CIMD URL. */
+/** A client of the allow-list: a pre-registered id or a CIMD URL. Only these sign in. */
 export interface ClientGrant {
   readonly id: string;
   /** The most the client reads for anyone; `null`: no limit beyond the principal's. */
   readonly labels: readonly string[] | null;
+  /** Whether the client may carry `kiwi:admin` for an admin (`admin: true`; never by default). */
+  readonly admin: boolean;
 }
 
 export interface Directory {
   readonly principals: readonly DirectoryPrincipal[];
   readonly clients: readonly ClientGrant[];
-  /** The grant of a client not listed, and of a credential that names none. */
+  /** The grant of a credential that names no listed client. */
   readonly defaultClient: { readonly labels: readonly string[] };
-  /** The grant of dynamically registered clients. */
-  readonly dynamic: { readonly labels: readonly string[] };
   /** People who administer the deployment. */
   readonly admins: readonly string[];
 }
 
-/** The client id of a credential that names no client. */
+/** The client id of a credential that names no listed client. */
 export const UNIDENTIFIED_CLIENT = "(unidentified)";
-/** The client id dynamically registered clients are governed under. */
-export const DYNAMIC_CLIENT = "(dynamic)";
 
 /** A snapshot's parsed governance. */
 export interface Governance {
@@ -122,7 +120,7 @@ export type Channel = "oauth" | "token" | "stdio" | "service";
 export interface EngineIdentity {
   /** A principal id from the directory. */
   readonly principal: string;
-  /** The client: a listed id or CIMD URL, {@link DYNAMIC_CLIENT} or {@link UNIDENTIFIED_CLIENT}. */
+  /** The client: a listed id or CIMD URL, or {@link UNIDENTIFIED_CLIENT}. */
   readonly client: string;
   readonly channel: Channel;
   /** The credential's label scopes (`kiwi:label:<l>`); `null` when it carries none. */

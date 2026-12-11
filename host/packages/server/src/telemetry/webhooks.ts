@@ -106,6 +106,21 @@ export class WebhookFailed extends Error {
   override readonly name = "WebhookFailed";
 }
 
+export class DestinationPaused extends Error {
+  override readonly name = "DestinationPaused";
+}
+
+/**
+ * How the event bus delivers telemetry: twelve attempts, backing off from 2 seconds to 6
+ * hours, about 27 hours in all, so a destination paused for its full 24 hours (or down
+ * for a day) still receives its events before they are dead-lettered.
+ */
+export const TELEMETRY_DELIVERY = Object.freeze({
+  maxAttempts: 12,
+  backoffMs: (attempt: number) => Math.min(2_000 * 4 ** (attempt - 1), 6 * 3_600_000),
+  batchSize: 50,
+});
+
 export interface WebhookDeps {
   readonly origin: string;
   readonly corpus: string;
@@ -133,7 +148,9 @@ export class WebhookConsumer implements EventConsumer {
       .corpus(this.#deps.corpus)
       .denied([pauseSubject(this.#hook.name)]);
     if (paused.length > 0) {
-      return;
+      // Paused means "later": the bus retries with backoff and delivers after the resume,
+      // or dead-letters once its attempts run out (TELEMETRY_DELIVERY outlasts a pause).
+      throw new DestinationPaused(`${this.#hook.name} is paused`);
     }
     const events = envelopes
       .filter((envelope) => {

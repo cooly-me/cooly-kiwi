@@ -226,7 +226,7 @@ export function buildMcpServer(context: CallContext): McpServer {
       title: "Personal tokens",
       description:
         "Your own Kiwi tokens, for a client without OAuth: `issue` (scopes within your own, " +
-        "expires_in_days 1 to 90, optionally the listed `client` it is used from; the token is " +
+        "expires_in_days 1 to 90 and never beyond your own credential; it keeps your client; the token is " +
         "shown once), `list`, `revoke` (by id).",
       inputSchema: tokenSchema,
       annotations: WRITE,

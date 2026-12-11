@@ -8,7 +8,8 @@ import {
   SettingsError,
   SignInFailed,
   eventMatches,
-  governedClient,
+  GovernanceSecrets,
+  listedClient,
   grantedScopes,
   personOf,
   readConfig,
@@ -57,10 +58,16 @@ describe("configuration", () => {
     expect(settings.telemetry).toMatchObject({
       archive: true,
       recordRequests: false,
-      webhooks: [{ name: "siem", secret: "SIEM_SECRET", batch: 10 }],
+      webhooks: [{ name: "siem", secret: "KIWI_USER_SIEM", batch: 10 }],
     });
     expect(() => readSettings("[telemetry]\nphone_home = true\n")).toThrow(SettingsError);
     expect(() => readSettings('[signin]\nprovider = "oidc"\n')).toThrow(SettingsError);
+    // Governance names only secrets of its own prefix, never the deployment's keys.
+    for (const name of ["KIWI_CONNECT_KEY", "KIWI_GITHUB_APP_KEY", "AWS_SECRET_ACCESS_KEY"]) {
+      expect(() =>
+        readSettings(`[telemetry.webhooks.x]\nurl = "https://x.example"\nsecret = "${name}"\n`),
+      ).toThrow(SettingsError);
+    }
     expect(() =>
       readSettings('[telemetry.webhooks.x]\nurl = "http://insecure.example"\nsecret = "S"\n'),
     ).toThrow(SettingsError);
@@ -107,21 +114,37 @@ describe("principals and clients", () => {
     ).toBe("bob");
     expect(personOf(directory, { provider: "github", subject: "1003", email: null })).toBeNull();
     expect(personOf(directory, { provider: "oidc", subject: "x", email: null })).toBeNull();
+    expect(
+      personOf(directory, { provider: "github", subject: "9", email: "dave@acme.test" }),
+    ).toBeNull();
+    expect(
+      personOf(directory, { provider: "github", subject: "9", email: "bob@acme.test" })?.id,
+    ).toBe("bob");
   });
 
-  it("govern listed clients and CIMD URLs as themselves, anything else as dynamic", () => {
-    expect(governedClient(directory, "https://client.example/kiwi.json")).toBe(
-      "https://client.example/kiwi.json",
-    );
-    expect(governedClient(directory, "https://elsewhere.example/c.json")).toBe(
-      "https://elsewhere.example/c.json",
-    );
-    expect(governedClient(directory, "aRandomDcrId")).toBe("(dynamic)");
+  it("list the only clients that authorize; admin only through an admin client", () => {
+    expect(listedClient(directory, "https://client.example/kiwi.json")?.admin).toBe(true);
+    expect(listedClient(directory, "https://narrow.example/kiwi.json")?.admin).toBe(false);
+    expect(listedClient(directory, "https://elsewhere.example/c.json")).toBeNull();
+    expect(listedClient(directory, "aRandomClientId")).toBeNull();
     expect(stdioCaller(directory, "alice", "cli")).toMatchObject({
-      admin: true,
+      admin: false,
       client: "(unidentified)",
     });
+    expect(stdioCaller(directory, "alice", "https://client.example/kiwi.json").admin).toBe(true);
     expect(() => stdioCaller(directory, "nobody", "cli")).toThrow(/unknown_principal/);
+  });
+});
+
+describe("governance secrets", () => {
+  it("reads only names with the governance prefix", async () => {
+    const secrets = new GovernanceSecrets({
+      get: async (name) => `value of ${name}`,
+      require: async (name) => `value of ${name}`,
+    });
+    expect(await secrets.get("KIWI_USER_SIEM")).toBe("value of KIWI_USER_SIEM");
+    await expect(secrets.get("KIWI_CONNECT_KEY")).rejects.toThrow(/may not name/);
+    await expect(secrets.require("KIWI_GITHUB_APP_KEY")).rejects.toThrow(/may not name/);
   });
 });
 

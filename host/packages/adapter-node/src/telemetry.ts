@@ -1,3 +1,5 @@
+import type { Agent as HttpAgent } from "node:http";
+import type { Agent as HttpsAgent } from "node:https";
 import {
   ROOT_CONTEXT,
   SeverityNumber,
@@ -184,6 +186,8 @@ export interface OtlpOptions {
   /** The collector's base URL, e.g. `https://otel.example.com`; signals go to `/v1/<signal>`. */
   readonly endpoint: string;
   readonly headers?: Readonly<Record<string, string>>;
+  /** The HTTP agents connections go through (`publicHttpAgents` for governance's endpoints). */
+  readonly agents?: (protocol: string) => HttpAgent | HttpsAgent;
 }
 
 /** Batch processors and a metric exporter that push OTLP/HTTP (JSON) to one collector. */
@@ -194,11 +198,20 @@ export function otlpExporters(options: OtlpOptions): {
 } {
   const base = options.endpoint.replace(/\/+$/, "");
   const headers = { ...options.headers };
-  const spans: SpanExporter = new OTLPTraceExporter({ url: `${base}/v1/traces`, headers });
-  const logs: LogRecordExporter = new OTLPLogExporter({ url: `${base}/v1/logs`, headers });
+  const transport = options.agents === undefined ? {} : { httpAgentOptions: options.agents };
+  const spans: SpanExporter = new OTLPTraceExporter({
+    url: `${base}/v1/traces`,
+    headers,
+    ...transport,
+  });
+  const logs: LogRecordExporter = new OTLPLogExporter({
+    url: `${base}/v1/logs`,
+    headers,
+    ...transport,
+  });
   return {
     spanProcessors: [new BatchSpanProcessor({ exporter: spans })],
     logProcessors: [new BatchLogRecordProcessor({ exporter: logs })],
-    metricExporter: new OTLPMetricExporter({ url: `${base}/v1/metrics`, headers }),
+    metricExporter: new OTLPMetricExporter({ url: `${base}/v1/metrics`, headers, ...transport }),
   };
 }

@@ -46,8 +46,9 @@
   "kv_namespaces": [{ "binding": "KIWI_OAUTH_KV" }],
   "queues": {
     "producers": [{ "binding": "KIWI_EVENTS", "queue": "kiwi-events" }],
-    // max_retries is above the bus's maxAttempts (8), so Kiwi dead-letters to R2 itself.
-    "consumers": [{ "queue": "kiwi-events", "max_batch_size": 100, "max_retries": 10 }],
+    // max_retries is above the bus's maxAttempts (TELEMETRY_DELIVERY: 12), so Kiwi
+    // dead-letters to R2 itself.
+    "consumers": [{ "queue": "kiwi-events", "max_batch_size": 100, "max_retries": 15 }],
   },
   "workflows": [{ "binding": "KIWI_JOBS", "name": "kiwi-jobs", "class_name": "KiwiJobs" }],
   "ai": { "binding": "KIWI_AI" },

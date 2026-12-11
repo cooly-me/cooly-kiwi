@@ -4,7 +4,8 @@ import { z } from "zod";
 /**
  * The server's tables of `.kiwi/kiwi.toml`. They are reviewed like any governance change and
  * applied with the snapshot that carries them, without a redeploy. Secrets are named, never
- * written: each `*secret*` key names a platform secret (`npx kiwi secret set`).
+ * written: each `*secret*` key names a platform secret (`npx kiwi secret set`) whose name
+ * starts with {@link GOVERNANCE_SECRET_PREFIX}.
  *
  * ```toml
  * [signin]
@@ -13,7 +14,7 @@ import { z } from "zod";
  * [signin.oidc]
  * issuer = "https://accounts.google.com"
  * client_id = "1234.apps.googleusercontent.com"
- * client_secret = "OIDC_CLIENT_SECRET"
+ * client_secret = "KIWI_USER_OIDC_SECRET"
  *
  * [telemetry]
  * record_requests = false        # audit records carry the queries only when true
@@ -21,11 +22,11 @@ import { z } from "zod";
  *
  * [telemetry.otlp]
  * endpoint = "https://otlp.example.com"
- * headers_secret = "OTLP_HEADERS" # "name=value,name=value"
+ * headers_secret = "KIWI_USER_OTLP_HEADERS" # "name=value,name=value"
  *
  * [telemetry.webhooks.siem]
  * url = "https://siem.example.com/kiwi"
- * secret = "SIEM_WEBHOOK_SECRET" # a Standard Webhooks secret (`whsec_…`)
+ * secret = "KIWI_USER_SIEM"      # a Standard Webhooks secret (`whsec_…`)
  * events = ["kiwi.audit", "kiwi.build.*"]
  * batch = 50
  * ```
@@ -34,7 +35,16 @@ import { z } from "zod";
  * them; any other table is an error.
  */
 
-const secretName = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/, "a secret's name: A-Z, 0-9, _");
+/**
+ * Secrets governance names start with this prefix, which no platform or adapter secret
+ * uses: a reviewed `kiwi.toml` can point a destination at a secret, never at the
+ * deployment's own keys (the Connect key, an App's private key, S3 credentials).
+ */
+export const GOVERNANCE_SECRET_PREFIX = "KIWI_USER_";
+
+const secretName = z
+  .string()
+  .regex(/^KIWI_USER_[A-Z0-9_]{1,54}$/, "a secret's name: KIWI_USER_ then A-Z, 0-9, _");
 const httpsUrl = z.url({ protocol: /^https$/ }).max(2_048);
 const destinationName = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
 const eventPattern = z.string().regex(/^kiwi(\.[a-z_]+)*(\.\*)?$/, "an event type or `prefix.*`");

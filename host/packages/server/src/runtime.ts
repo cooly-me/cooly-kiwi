@@ -1,6 +1,7 @@
 import type { ForgeCredentials } from "@kiwi/connect-client";
 import type { KiwiEngine } from "@kiwi/engine";
 import {
+  PortError,
   randomId,
   type BlobStore,
   type Clock,
@@ -29,7 +30,7 @@ import type {
   QueryOrchestrator,
   SignalRouter,
 } from "./orchestration.js";
-import type { OtlpDestination, ServerSettings } from "./settings.js";
+import { GOVERNANCE_SECRET_PREFIX, type OtlpDestination, type ServerSettings } from "./settings.js";
 import { Snapshots } from "./snapshots.js";
 import { AuditLog, type EventRecord } from "./telemetry/audit.js";
 
@@ -45,6 +46,30 @@ export interface KiwiComponents {
   readonly signals: SignalRouter | null;
   /** The job kinds the job runner registers (builds and the like). */
   readonly jobs: JobCatalog;
+}
+
+/**
+ * The secrets governance may name: only those with {@link GOVERNANCE_SECRET_PREFIX}. Any
+ * other name is refused, whatever the platform holds under it.
+ */
+export class GovernanceSecrets implements Secrets {
+  constructor(readonly secrets: Secrets) {}
+
+  #check(name: string): void {
+    if (!name.startsWith(GOVERNANCE_SECRET_PREFIX)) {
+      throw new PortError("invalid_argument", `governance may not name the secret ${name}`);
+    }
+  }
+
+  async get(name: string): Promise<string | null> {
+    this.#check(name);
+    return this.secrets.get(name);
+  }
+
+  async require(name: string): Promise<string> {
+    this.#check(name);
+    return this.secrets.require(name);
+  }
 }
 
 /** Telemetry configured with an OTLP metrics destination from `kiwi.toml`. */
@@ -69,7 +94,7 @@ export interface ServerDeps {
   /** The adapter's telemetry, without a destination from `kiwi.toml`. */
   readonly telemetry: Telemetry;
   /** The adapter's telemetry with an OTLP metrics destination (`[telemetry.otlp]`). */
-  readonly telemetryWith?: (target: OtlpTarget) => Telemetry;
+  readonly telemetryWith?: (target: OtlpTarget) => Telemetry | Promise<Telemetry>;
   /** Outbound HTTP for webhooks, OIDC and the forge. On Cloudflare, public addresses only. */
   readonly fetch: typeof globalThis.fetch;
   /**
@@ -88,11 +113,14 @@ export class Runtime {
   readonly deps: ServerDeps;
   readonly snapshots: Snapshots;
   readonly audit: AuditLog;
+  /** The secrets `kiwi.toml` may name. */
+  readonly governanceSecrets: GovernanceSecrets;
   #forge: Promise<ForgeCredentials | null> | null = null;
   readonly #telemetry = new Map<string, Telemetry>();
 
   constructor(deps: ServerDeps) {
     this.deps = deps;
+    this.governanceSecrets = new GovernanceSecrets(deps.secrets);
     this.snapshots = new Snapshots(deps.coordinator, deps.blobs, deps.components.engine);
     this.audit = new AuditLog({
       shards: deps.shards,
@@ -136,7 +164,7 @@ export class Runtime {
         return null;
       }
       const secret =
-        oidc.clientSecret === null ? null : await this.deps.secrets.get(oidc.clientSecret);
+        oidc.clientSecret === null ? null : await this.governanceSecrets.get(oidc.clientSecret);
       return new OidcSignIn(oidc, secret, this.deps.fetch, this.deps.clock);
     }
     const forge = await this.forge();
@@ -153,7 +181,7 @@ export class Runtime {
     const key = JSON.stringify(target);
     let telemetry = this.#telemetry.get(key);
     if (telemetry === undefined) {
-      telemetry = this.deps.telemetryWith(target);
+      telemetry = await this.deps.telemetryWith(target);
       this.#telemetry.set(key, telemetry);
     }
     return telemetry;
@@ -161,7 +189,7 @@ export class Runtime {
 
   async #otlpTarget(otlp: OtlpDestination): Promise<OtlpTarget> {
     const raw =
-      otlp.headersSecret === null ? null : await this.deps.secrets.get(otlp.headersSecret);
+      otlp.headersSecret === null ? null : await this.governanceSecrets.get(otlp.headersSecret);
     const headers: Record<string, string> = {};
     for (const pair of (raw ?? "").split(",")) {
       const index = pair.indexOf("=");

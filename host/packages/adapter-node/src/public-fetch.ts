@@ -1,4 +1,6 @@
 import { lookup, type LookupAddress } from "node:dns";
+import { Agent as HttpAgent } from "node:http";
+import { Agent as HttpsAgent } from "node:https";
 import { BlockList, isIP } from "node:net";
 import {
   Agent,
@@ -38,9 +40,12 @@ export class PublicAddressPolicy {
       this.#blocked.addSubnet(network, prefix, "ipv4");
     }
     for (const [network, prefix] of [
-      ["::", 128],
-      ["::1", 128],
+      // IPv4-compatible addresses (and ::, ::1); IPv4-mapped ones are checked as IPv4.
+      ["::", 96],
+      // NAT64 and 6to4 embed an IPv4 address that may be private.
+      ["64:ff9b::", 96],
       ["64:ff9b:1::", 48],
+      ["2002::", 16],
       ["100::", 64],
       ["2001:db8::", 32],
       ["fc00::", 7],
@@ -76,18 +81,13 @@ type LookupCallback = (
 ) => void;
 
 /**
- * An undici agent whose connections reach public addresses only, except to `allow`ed hosts.
- * Names are resolved once and every resolved address is checked, so DNS cannot point a
- * public name at a private address.
+ * A DNS lookup (as `net.connect` takes it) that fails unless every address a name resolves
+ * to is public, so DNS cannot point a public name at a private address.
  */
-export function strictlyPublicAgent(allow: readonly string[] = []): Agent {
-  const policy = new PublicAddressPolicy();
-  const allowed = new Set(allow.map((host) => host.toLowerCase()));
-  const publicLookup = (
-    hostname: string,
-    options: { all?: boolean },
-    callback: LookupCallback,
-  ): void => {
+export function publicLookupOf(
+  policy: PublicAddressPolicy,
+): (hostname: string, options: { all?: boolean }, callback: LookupCallback) => void {
+  return (hostname, options, callback) => {
     lookup(hostname, { all: true }, (error, addresses) => {
       if (error !== null) {
         callback(error, []);
@@ -105,6 +105,48 @@ export function strictlyPublicAgent(allow: readonly string[] = []): Agent {
       }
     });
   };
+}
+
+/**
+ * Checks that an endpoint's host is public: an IP literal directly, a name by every
+ * address it resolves to. Throws {@link NotPublicError}.
+ */
+export async function assertPublicEndpoint(endpoint: string): Promise<void> {
+  const policy = new PublicAddressPolicy();
+  const host = new URL(endpoint).hostname.replace(/^\[|\]$/g, "");
+  if (isIP(host) !== 0) {
+    if (!policy.isPublic(host)) {
+      throw new NotPublicError(`${host} is not a public address`);
+    }
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    publicLookupOf(policy)(host, { all: true }, (error) =>
+      error === null ? resolve() : reject(error),
+    );
+  });
+}
+
+/**
+ * Node HTTP agents for exporters that do not use `fetch` (the OpenTelemetry OTLP
+ * exporters): every connection's addresses are checked as the strictly public fetch checks
+ * them, so a destination named in governance never reaches the host's own network.
+ */
+export function publicHttpAgents(): (protocol: string) => HttpAgent | HttpsAgent {
+  const lookup = publicLookupOf(new PublicAddressPolicy()) as never;
+  return (protocol) =>
+    protocol === "http:" ? new HttpAgent({ lookup }) : new HttpsAgent({ lookup });
+}
+
+/**
+ * An undici agent whose connections reach public addresses only, except to `allow`ed hosts.
+ * Names are resolved once and every resolved address is checked, so DNS cannot point a
+ * public name at a private address.
+ */
+export function strictlyPublicAgent(allow: readonly string[] = []): Agent {
+  const policy = new PublicAddressPolicy();
+  const allowed = new Set(allow.map((host) => host.toLowerCase()));
+  const publicLookup = publicLookupOf(policy);
   const open = buildConnector({});
   const checked = buildConnector({ lookup: publicLookup as never });
   return new Agent({

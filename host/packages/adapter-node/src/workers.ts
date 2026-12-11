@@ -233,6 +233,11 @@ export class NodeEventBus implements EventBus {
     return this.#outbox.pending();
   }
 
+  /** When the earliest pending delivery is due, or `null`. */
+  nextDue(): number | null {
+    return this.#outbox.nextDue();
+  }
+
   run(): void {
     this.#loop.start();
   }

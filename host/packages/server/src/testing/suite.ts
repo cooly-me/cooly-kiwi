@@ -28,6 +28,8 @@ export interface ServerHarness {
   readonly webhooks: { readonly posts: WebhookPost[]; status: number };
   /** Moves audit batches out and delivers every telemetry event, retries included. */
   deliver(): Promise<void>;
+  /** Moves audit batches out and makes one delivery attempt of what is due, no retries. */
+  attempt(): Promise<void>;
   /** Runs one of the server's scheduled tasks now. */
   tick(task: string): Promise<void>;
   /** Moves the deployment's clock forward, where the adapter can (`null`: it cannot). */
@@ -45,7 +47,7 @@ export async function harnessSecrets(): Promise<Record<string, string>> {
   const key = await generateDeploymentKey();
   return {
     KIWI_CONNECT_KEY: JSON.stringify(key.privateJwk),
-    SIEM_SECRET: `whsec_${btoa("kiwi-test-webhook-secret-32bytes")}`,
+    KIWI_USER_SIEM: `whsec_${btoa("kiwi-test-webhook-secret-32bytes")}`,
   };
 }
 
@@ -68,18 +70,22 @@ principals:
   - id: carol
     groups: [finance]
     github: 1003
+  - id: dave
+    groups: []
+    sso: true
+    github: 1004
+    emails: [dave@acme.test]
   - id: release-bot
     kind: agent
     owner: alice
     groups: [finance]
 clients:
   - id: ${CIMD}
+    admin: true
   - id: ${CIMD_PUBLIC}
     labels: [public]
 default_client:
   labels: [public, internal]
-dynamic:
-  labels: []
 admins: [alice]
 `;
 
@@ -89,7 +95,7 @@ namespace = "acme"
 
 [telemetry.webhooks.siem]
 url = "https://siem.example/hook"
-secret = "SIEM_SECRET"
+secret = "KIWI_USER_SIEM"
 events = ["kiwi.audit", "kiwi.token.*"]
 batch = 10
 `;
@@ -371,43 +377,72 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
         harness.connect.user = { githubId: 9999, login: "mallory", email: "mallory@evil.test" };
         const unknown = await authorize(harness, CIMD, "kiwi:read");
         expect(unknown.redirect.searchParams.get("error")).toBe("access_denied");
+        // Another GitHub account with Dave's verified address is not Dave: his id is known.
+        harness.connect.user = { githubId: 9998, login: "not-dave", email: "dave@acme.test" };
+        const impostor = await authorize(harness, CIMD, "kiwi:read");
+        expect(impostor.redirect.searchParams.get("error")).toBe("access_denied");
+        harness.connect.user = { githubId: 1004, login: "dave", email: "other@acme.test" };
+        expect((await signIn(harness, CIMD)).access_token).toMatch(/:/);
       });
 
-      it("narrows by a CIMD client's grant: listed, unlisted and dynamically registered", async () => {
+      it("narrows by a listed client's grant, and lets no other client authorize", async () => {
         const harness = await ready();
         harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
-        const narrow = await signIn(harness, CIMD_PUBLIC);
+        const narrow = await signIn(harness, CIMD_PUBLIC, "kiwi:read kiwi:admin");
+        expect(narrow.scope).toBe("kiwi:read");
         expect(
           ids(
             (await tool(harness, narrow.access_token, "kiwi_search", { queries: ["budget"] })).json,
           ),
         ).toEqual(["vision"]);
-        const unlisted = await signIn(harness, CIMD_UNLISTED);
-        expect(
-          ids(
-            (await tool(harness, unlisted.access_token, "kiwi_search", { queries: ["budget"] }))
-              .json,
-          ),
-        ).toEqual(["runbooks/deploy", "vision"]);
+        // An unlisted CIMD URL or client id is refused before anyone is sent to sign in.
+        const logins = harness.connect.seen.filter((path) => path === "/login").length;
+        for (const clientId of [CIMD_UNLISTED, "someRandomClientId"]) {
+          const url = new URL(`${harness.origin}/authorize`);
+          url.searchParams.set("response_type", "code");
+          url.searchParams.set("client_id", clientId);
+          url.searchParams.set("redirect_uri", REDIRECT);
+          url.searchParams.set("state", "s");
+          url.searchParams.set("code_challenge", await pkceChallenge(randomToken(32)));
+          url.searchParams.set("code_challenge_method", "S256");
+          const refused = await harness.fetch(new Request(url, { redirect: "manual" }));
+          expect(refused.status).toBe(400);
+          expect(refused.headers.get("location")).toBeNull();
+        }
+        expect(harness.connect.seen.filter((path) => path === "/login").length).toBe(logins);
+        // There is no dynamic client registration.
         const registered = await harness.fetch(
           new Request(`${harness.origin}/oauth/register`, {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              client_name: "Some app",
-              redirect_uris: [REDIRECT],
-              token_endpoint_auth_method: "none",
-            }),
+            body: JSON.stringify({ client_name: "Some app", redirect_uris: [REDIRECT] }),
           }),
         );
-        expect(registered.status).toBe(201);
-        const dynamic = (await registered.json()) as { client_id: string };
-        const tokens = await signIn(harness, dynamic.client_id);
-        expect(
-          ids(
-            (await tool(harness, tokens.access_token, "kiwi_search", { queries: ["budget"] })).json,
+        expect(registered.status).toBe(404);
+        const metadata = (await (
+          await harness.fetch(
+            new Request(`${harness.origin}/.well-known/oauth-authorization-server`),
+          )
+        ).json()) as Record<string, unknown>;
+        expect(metadata.registration_endpoint).toBeUndefined();
+      });
+
+      it("refuses a token once its client is no longer listed", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const tokens = await signIn(harness, CIMD_PUBLIC);
+        await harness.publish(fakeCommit("c2"), {
+          ...SUITE_FILES,
+          ".kiwi/principals.yaml": SUITE_PRINCIPALS.replace(
+            `  - id: ${CIMD_PUBLIC}\n    labels: [public]\n`,
+            "",
           ),
-        ).toEqual([]);
+        });
+        expect(
+          (await rpc((r) => harness.fetch(r), harness.origin, tokens.access_token, "tools/list"))
+            .status,
+        ).toBe(403);
+        expect((await refresh(harness, CIMD_PUBLIC, tokens.refresh_token ?? "")).status).toBe(400);
       });
 
       it("resolves the principal on every request and re-checks it on refresh", async () => {
@@ -433,6 +468,32 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
             .status,
         ).toBe(403);
         expect((await refresh(harness, CIMD, next.refresh_token ?? "")).status).toBe(400);
+      });
+
+      it("refuses a refresh while denied and keeps the grant; denies one grant by its id", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const admin = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
+        harness.connect.user = { githubId: 2002, login: "bob", email: "bob@acme.test" };
+        const first = await signIn(harness, CIMD);
+        const second = await signIn(harness, CIMD);
+        const deny = (subject: string) =>
+          tool(harness, admin.access_token, "kiwi_admin", { action: "deny", subject, minutes: 60 });
+        const allow = (subject: string) =>
+          tool(harness, admin.access_token, "kiwi_admin", { action: "allow", subject });
+        await deny("principal:bob");
+        expect((await refresh(harness, CIMD, first.refresh_token ?? "")).status).toBe(403);
+        await allow("principal:bob");
+        const again = await refresh(harness, CIMD, first.refresh_token ?? "");
+        expect(again.status).toBe(200);
+        const renewed = (await again.json()) as Tokens;
+        const grant = renewed.access_token.split(":")[1] ?? "";
+        expect((await deny(`credential:${grant}`)).isError).toBe(false);
+        const status = (token: string) =>
+          rpc((r) => harness.fetch(r), harness.origin, token, "tools/list").then((a) => a.status);
+        expect(await status(renewed.access_token)).toBe(403);
+        expect((await refresh(harness, CIMD, renewed.refresh_token ?? "")).status).toBe(403);
+        expect(await status(second.access_token)).toBe(200);
       });
 
       it("binds tokens to this deployment's resource", async () => {
@@ -471,6 +532,56 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
     });
 
     describe("Kiwi tokens", () => {
+      it("keeps the issuing client's grant, and never outlives the issuing credential", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const narrow = await signIn(harness, CIMD_PUBLIC);
+        const issue = (token: string, args: Record<string, unknown>) =>
+          tool(harness, token, "kiwi_token", { action: "issue", scopes: ["kiwi:read"], ...args });
+        expect(
+          (await issue(narrow.access_token, { expires_in_days: 7, client: CIMD })).isError,
+        ).toBe(true);
+        expect((await issue(narrow.access_token, { expires_in_days: 60 })).isError).toBe(true);
+        const issued = await issue(narrow.access_token, { expires_in_days: 7 });
+        expect(issued.json?.client).toBe(CIMD_PUBLIC);
+        const token = String(issued.json?.token);
+        expect(
+          ids((await tool(harness, token, "kiwi_search", { queries: ["budget"] })).json),
+        ).toEqual(["vision"]);
+        expect((await issue(token, { expires_in_days: 30 })).isError).toBe(true);
+        expect((await issue(token, { expires_in_days: 6 })).isError).toBe(false);
+      });
+
+      it("issues nothing to a credential that names no listed client", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const admin = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
+        const agent = await tool(harness, admin.access_token, "kiwi_admin", {
+          action: "issue_token",
+          agent: "release-bot",
+          scopes: ["kiwi:read"],
+          expires_in_days: 7,
+        });
+        const token = String(agent.json?.token);
+        expect(agent.json?.client).toBeNull();
+        const refused = await tool(harness, admin.access_token, "kiwi_admin", {
+          action: "issue_token",
+          agent: "release-bot",
+          scopes: ["kiwi:admin"],
+          expires_in_days: 7,
+        });
+        expect(refused.isError).toBe(true);
+        expect(
+          (
+            await tool(harness, token, "kiwi_token", {
+              action: "issue",
+              scopes: ["kiwi:read"],
+              expires_in_days: 1,
+            })
+          ).isError,
+        ).toBe(true);
+      });
+
       it("issues a personal token within the person's scopes, used on /mcp, revoked at once", async () => {
         const harness = await ready();
         harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
@@ -580,7 +691,7 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
         expect(calls[0]).toMatchObject({
           principal: "alice",
           client: CIMD,
-          credential: `oauth:${CIMD}`,
+          credential: expect.stringMatching(/^grant:/) as unknown as string,
           status: "ok",
           snapshot: fakeCommit("c1"),
           ids: ["finance/budget", "runbooks/deploy", "vision"],
@@ -618,7 +729,7 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
         expect(letters.keys.length).toBeGreaterThan(0);
       });
 
-      it("pauses and resumes a destination, and replays from a seq", async () => {
+      it("holds a paused destination's events until it resumes, and replays from a seq", async () => {
         const harness = await ready();
         harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
         const admin = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
@@ -629,13 +740,20 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
         });
         expect(paused.isError).toBe(false);
         await tool(harness, admin.access_token, "kiwi_map", {});
-        await harness.deliver();
+        await harness.attempt();
         expect(harness.webhooks.posts).toEqual([]);
         await tool(harness, admin.access_token, "kiwi_admin", {
           action: "telemetry",
           telemetry: "resume",
           destination: "siem",
         });
+        // Paused meant "later": what was held is delivered after the resume.
+        await harness.deliver();
+        const held = harness.webhooks.posts
+          .flatMap((post) => JSON.parse(post.body) as { data: { tool?: string } }[])
+          .map((event) => event.data.tool);
+        expect(held).toContain("kiwi_map");
+        harness.webhooks.posts.length = 0;
         const replay = await tool(harness, admin.access_token, "kiwi_admin", {
           action: "telemetry",
           telemetry: "replay",
