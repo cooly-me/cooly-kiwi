@@ -260,10 +260,22 @@ export function describeShardHost(
         applied: 0,
         ignored: 1,
       });
+      const version = async (): Promise<number> =>
+        (
+          parse(await shard.query("manifests/r", "memtable_version", new Uint8Array())) as {
+            version: number;
+          }
+        ).version;
+      const before = await version();
       expect(await shard.ingest([{ op: "delete", path: "rec/b", version: 3 }])).toEqual({
         applied: 1,
         ignored: 0,
       });
+      // The memtable's version moves with every applied write, and only then.
+      const after = await version();
+      expect(after).toBeGreaterThan(before);
+      await shard.ingest([{ op: "delete", path: "rec/b", version: 3 }]);
+      expect(await version()).toBe(after);
       expect(parse(await shard.query("manifests/r", "memtable", new Uint8Array()))).toEqual([
         { path: "rec/a", version: 2, deleted: false, body: "a2", vector: "va2" },
         { path: "rec/b", version: 3, deleted: true, body: null, vector: null },

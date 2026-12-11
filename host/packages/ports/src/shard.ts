@@ -62,34 +62,49 @@ export interface MemtableReader {
   /** Every row, ordered by path. */
   scan(): Iterable<MemtableRow>;
   count(): number;
+  /**
+   * Changes whenever the rows change (a write applied, rows flushed), so an engine that
+   * indexed the rows knows when to read them again. It counts within one actor's life: an
+   * engine is opened again whenever the actor is.
+   */
+  readonly version: number;
 }
 
 export interface ShardEngineContext {
   readonly ref: ShardRef;
+  /** The active manifest's blob key. */
   readonly manifest: string;
   /** The active segments, in the order the manifest lists them. */
   readonly segments: readonly string[];
   readonly blocks: BlockSource;
   readonly memtable: MemtableReader;
+  /**
+   * The active manifest's bytes, read from the blob store (`not_found` when it holds none);
+   * an engine checks them against the manifest's id before it trusts them.
+   */
+  loadManifest(): Promise<Uint8Array>;
 }
 
 /**
- * The minimal engine surface the shard actor needs. One engine instance serves one shard and
- * one activated manifest; the shard opens a new one when it activates another manifest.
- * `query` is synchronous and must not keep references to buffers it was given.
+ * The minimal engine surface the shard actor needs. One engine serves one shard and one
+ * activated manifest; the shard opens a new one when it activates another manifest. `query`
+ * is synchronous and must not keep references to buffers it was given. A query the engine
+ * refuses because its request names another manifest or a memtable state the shard no
+ * longer has fails with `stale_manifest`.
  */
 export interface ShardEngine {
   /**
-   * Runs one engine operation (`stats`, `search`, `read`, `map`, `trace`, `literal`, …) on
-   * opaque request bytes and returns opaque response bytes.
+   * Runs one engine operation (`stats`, `search`, `atoms`, `map`, `literal`, …) on opaque
+   * request bytes and returns opaque response bytes.
    */
   query(op: string, request: Uint8Array): Uint8Array;
-  /** Releases the instance (its wasm memory). */
+  /** Releases the engine (its share of the wasm instance's memory). */
   close(): void;
 }
 
 export interface ShardEngineFactory {
-  open(context: ShardEngineContext): ShardEngine;
+  /** Opens the engine of a shard's active manifest; it may read the manifest first. */
+  open(context: ShardEngineContext): ShardEngine | Promise<ShardEngine>;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -334,13 +349,17 @@ export class ShardCore {
   readonly #blobs: BlobStore;
   readonly #engines: ShardEngineFactory;
   readonly #hydration = new SerialQueue();
+  readonly #memtable: SqlMemtableReader;
   #engine: { manifest: string; engine: ShardEngine } | null = null;
+  /** The engine being opened, so concurrent queries share one open. */
+  #opening: { manifest: string; done: Promise<void> } | null = null;
 
   constructor(sql: SqlStore, blobs: BlobStore, engines: ShardEngineFactory) {
     this.#sql = sql;
     this.#blobs = blobs;
     this.#engines = engines;
     migrate(sql, "kiwi_shard", SHARD_SCHEMA);
+    this.#memtable = new SqlMemtableReader(sql);
   }
 
   /** Answers one wire request; a {@link PortError} becomes an error result. */
@@ -538,8 +557,23 @@ export class ShardCore {
     };
   }
 
-  query(manifest: string, op: string, request: Uint8Array): Uint8Array {
+  async query(manifest: string, op: string, request: Uint8Array): Promise<Uint8Array> {
     check(/^[a-z][a-z0-9_]{0,31}$/.test(op), `invalid query operation: ${op}`);
+    this.#serving(manifest);
+    if (this.#engine?.manifest !== manifest) {
+      await this.#open(manifest);
+    }
+    // Another activation may have landed while the engine opened.
+    this.#serving(manifest);
+    const engine = this.#engine;
+    if (engine === null || engine.manifest !== manifest) {
+      throw new PortError("stale_manifest", `shard no longer serves ${manifest}`);
+    }
+    return engine.engine.query(op, request);
+  }
+
+  /** Fails with `stale_manifest` unless `manifest` is the active one. */
+  #serving(manifest: string): void {
     const active = this.#active();
     if (active === null || active.manifest !== manifest) {
       throw new PortError(
@@ -547,21 +581,61 @@ export class ShardCore {
         `shard serves ${active?.manifest ?? "nothing"}, not ${manifest}`,
       );
     }
-    if (this.#engine === null || this.#engine.manifest !== manifest) {
-      this.close();
-      const segments = new Set(active.segments);
-      this.#engine = {
-        manifest,
-        engine: this.#engines.open({
-          ref: this.#ref(),
-          manifest,
-          segments: active.segments,
-          blocks: new SqlBlockSource(this.#sql, segments),
-          memtable: new SqlMemtableReader(this.#sql),
-        }),
-      };
+  }
+
+  /**
+   * Opens the engine of the active manifest `manifest` (once for concurrent callers) and
+   * keeps it, unless another manifest became active meanwhile.
+   */
+  #open(manifest: string): Promise<void> {
+    if (this.#opening?.manifest === manifest) {
+      return this.#opening.done;
     }
-    return this.#engine.engine.query(op, request);
+    const active = this.#active();
+    if (active === null || active.manifest !== manifest) {
+      throw new PortError("stale_manifest", `shard no longer serves ${manifest}`);
+    }
+    const blobs = this.#blobs;
+    const context: ShardEngineContext = {
+      ref: this.#ref(),
+      manifest,
+      segments: active.segments,
+      blocks: new SqlBlockSource(this.#sql, new Set(active.segments)),
+      memtable: this.#memtable,
+      async loadManifest(): Promise<Uint8Array> {
+        const bytes = await blobs.get(manifest);
+        if (bytes === null) {
+          throw new PortError("not_found", `no blob ${manifest}`);
+        }
+        return bytes;
+      },
+    };
+    const opening: { manifest: string; done: Promise<void> } = {
+      manifest,
+      done: Promise.resolve(),
+    };
+    this.#opening = opening;
+    const release = (): void => {
+      if (this.#opening === opening) {
+        this.#opening = null;
+      }
+    };
+    opening.done = (async () => {
+      try {
+        // Settles on a later turn even for a synchronous factory, after `opening` is set.
+        await Promise.resolve();
+        const engine = await this.#engines.open(context);
+        if (this.#active()?.manifest === manifest && this.#engine?.manifest !== manifest) {
+          this.close();
+          this.#engine = { manifest, engine };
+        } else {
+          engine.close();
+        }
+      } finally {
+        release();
+      }
+    })();
+    return opening.done;
   }
 
   ingest(writes: readonly MemtableWrite[]): IngestReport {
@@ -618,6 +692,9 @@ export class ShardCore {
         applied += 1;
       }
     });
+    if (applied > 0) {
+      this.#memtable.changed();
+    }
     return { applied, ignored: writes.length - applied };
   }
 
@@ -651,6 +728,9 @@ export class ShardCore {
         ).length;
       }
     });
+    if (removed > 0) {
+      this.#memtable.changed();
+    }
     return removed;
   }
 
@@ -839,7 +919,18 @@ class SqlBlockSource implements BlockSource {
 }
 
 class SqlMemtableReader implements MemtableReader {
+  #version = 0;
+
   constructor(readonly sql: SqlStore) {}
+
+  get version(): number {
+    return this.#version;
+  }
+
+  /** Called by the actor after every change of the rows. */
+  changed(): void {
+    this.#version += 1;
+  }
 
   get(path: string): MemtableRow | null {
     const row = this.sql.exec(

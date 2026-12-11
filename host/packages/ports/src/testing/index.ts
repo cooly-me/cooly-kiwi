@@ -101,6 +101,8 @@ class ProbeEngine implements ShardEngine {
         );
       case "manifest":
         return utf8(this.context.manifest);
+      case "memtable_version":
+        return json({ version: this.context.memtable.version });
       case "fail":
         throw new PortError("invalid_argument", "the probe engine was asked to fail");
       default:
