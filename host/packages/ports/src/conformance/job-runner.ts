@@ -100,7 +100,7 @@ export function describeJobRunner(
         id,
         kind: "echo",
         state: "succeeded",
-        output: `a:42|a:42|b|${id}`,
+        output: `a:42|b|${id}`,
         error: null,
       });
     });
@@ -111,9 +111,9 @@ export function describeJobRunner(
       await runner.start("echo", id, { value: "first" });
       const again = await runner.start("echo", id, { value: "second" });
       expect(again.id).toBe(id);
-      expect((await settle(id)).output).toBe(`a:first|a:first|b|${id}`);
+      expect((await settle(id)).output).toBe(`a:first|b|${id}`);
       const afterwards = await runner.start("echo", id, { value: "third" });
-      expect(afterwards).toMatchObject({ state: "succeeded", output: `a:first|a:first|b|${id}` });
+      expect(afterwards).toMatchObject({ state: "succeeded", output: `a:first|b|${id}` });
     });
 
     it("retries a failing step without running completed steps again", async () => {
@@ -165,7 +165,7 @@ export function describeJobRunner(
       const ids = Array.from({ length: 5 }, (_, i) => `${uniqueName("many")}/${i}`);
       await Promise.all(ids.map((id, i) => runner.start("echo", id, { value: i })));
       const statuses = await Promise.all(ids.map((id) => settle(id)));
-      expect(statuses.map((s) => s.output)).toEqual(ids.map((id, i) => `a:${i}|a:${i}|b|${id}`));
+      expect(statuses.map((s) => s.output)).toEqual(ids.map((id, i) => `a:${i}|b|${id}`));
     });
   });
 }

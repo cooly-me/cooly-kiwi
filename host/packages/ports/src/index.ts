@@ -17,3 +17,4 @@ export * from "./shard.js";
 export * from "./sql.js";
 export * from "./telemetry.js";
 export * from "./tokens.js";
+export * from "./openai.js";

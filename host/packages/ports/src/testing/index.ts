@@ -185,3 +185,48 @@ export class FakeAiBackend {
 export function uniqueName(prefix: string): string {
   return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
 }
+
+/**
+ * An OpenAI-compatible endpoint (`/embeddings`, `/rerank`) over a {@link FakeAiBackend}, as a
+ * `fetch` function. Quota answers 429 with OpenAI's quota message, a rate limit 429 with
+ * `Retry-After`, unavailability 503.
+ */
+export function fakeOpenAIFetch(backend: FakeAiBackend): typeof fetch {
+  return async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const failure = backend.failure();
+    if (failure !== null) {
+      if (failure.reason === "unavailable") {
+        return new Response("upstream down", { status: 503 });
+      }
+      const headers = new Headers();
+      if (failure.retryAfterMs !== null) {
+        headers.set("retry-after", String(failure.retryAfterMs / 1000));
+      }
+      const message =
+        failure.reason === "quota" ? "You exceeded your current quota" : "Rate limit reached";
+      return new Response(JSON.stringify({ error: { message } }), { status: 429, headers });
+    }
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      input?: string[];
+      query?: string;
+      documents?: string[];
+    };
+    if (url.pathname.endsWith("/embeddings")) {
+      const vectors = backend.embed(body.input ?? []);
+      return Response.json({
+        object: "list",
+        data: vectors.map((embedding, index) => ({ object: "embedding", index, embedding })),
+      });
+    }
+    if (url.pathname.endsWith("/rerank")) {
+      const scores = backend.rerank(body.query ?? "", body.documents ?? []);
+      return Response.json({
+        results: scores
+          .map((relevance_score, index) => ({ index, relevance_score }))
+          .sort((a, b) => b.relevance_score - a.relevance_score),
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+}

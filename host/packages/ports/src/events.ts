@@ -1,3 +1,5 @@
+import { assertBlobKey, type BlobStore } from "./blob-store.js";
+import { sha256Hex, utf8 } from "./bytes.js";
 import type { Clock } from "./clock.js";
 import { check } from "./errors.js";
 import { errorMessage } from "./jobs.js";
@@ -284,4 +286,24 @@ export class SqlOutbox implements EventBus {
       seq,
     );
   }
+}
+
+/**
+ * A dead-letter sink that writes each letter as JSON to the blob store under
+ * `<prefix><destination>/<time>-<event hash>.json` (characters a key cannot hold become
+ * `_`), where an operator can inspect and
+ * replay it.
+ */
+export function deadLettersToBlobStore(
+  blobs: BlobStore,
+  clock: Clock,
+  prefix = "dead-letters/",
+): (letter: DeadLetter) => Promise<void> {
+  return async (letter) => {
+    const name = `${clock.now()}-${sha256Hex(`${letter.event.topic}\n${letter.event.id}`).slice(0, 16)}`;
+    const folder = letter.destination.replace(/[^A-Za-z0-9._-]/g, "_");
+    const key = `${prefix}${folder}/${name}.json`;
+    assertBlobKey(key);
+    await blobs.put(key, utf8(JSON.stringify(letter)), { ifAbsent: true });
+  };
 }

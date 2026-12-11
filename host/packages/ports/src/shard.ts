@@ -95,7 +95,10 @@ export interface ShardEngineFactory {
 // The port.
 // ---------------------------------------------------------------------------------------
 
-/** A shard of a corpus. `corpus` is 1 to 128 characters of `A-Z a-z 0-9 . _ -`. */
+/**
+ * A shard of a corpus. `corpus` is 1 to 128 characters of `A-Z a-z 0-9 . _ -`, not starting
+ * with `.`; `shard` is 0 to 65535.
+ */
 export interface ShardRef {
   readonly corpus: string;
   readonly shard: number;
@@ -260,7 +263,7 @@ export class RpcShardClient implements ShardClient {
   }
 }
 
-const CORPUS_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+const CORPUS_PATTERN = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
 
 export function assertCorpusName(corpus: string): void {
   check(CORPUS_PATTERN.test(corpus), `invalid corpus name: ${JSON.stringify(corpus)}`);
