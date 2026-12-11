@@ -8,7 +8,7 @@ import {
 } from "@opentelemetry/sdk-metrics";
 import { InMemoryLogRecordExporter, SimpleLogRecordProcessor } from "@opentelemetry/sdk-logs";
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import {
   CryptoRandom,
   GatedEmbedder,
@@ -285,30 +285,46 @@ describeTelemetry("OpenTelemetry SDK", () => {
 
 describeClockAndRandom("runtime", () => ({ clock: new SystemClock(), random: new CryptoRandom() }));
 
-describe("IntervalScheduler timer", () => {
-  it("fires on each minute boundary while running", async () => {
-    vi.useFakeTimers();
+describe("NodeJobRunner loops", () => {
+  it("claim jobs under a distinct worker name per loop", async () => {
+    const path = join(fresh("loops"), "jobs.sqlite");
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const runner = new NodeJobRunner({
+      path,
+      definitions: [
+        {
+          kind: "wait",
+          run: async (_input, job) => job.step("wait", async () => gate.then(() => "ok")),
+        },
+      ],
+      clock: new SystemClock(),
+      telemetry: new NoopTelemetry(),
+      worker: "host",
+      concurrency: 2,
+      pollMs: 10,
+    });
+    runner.run();
     try {
-      vi.setSystemTime(Date.UTC(2026, 0, 1, 12, 0, 30));
-      const ticks: number[] = [];
-      const scheduler = new IntervalScheduler(
-        [
-          {
-            name: "every",
-            periodMinutes: 1,
-            run: async (tick) => void ticks.push(tick.scheduledTime),
-          },
-        ],
-        new SystemClock(),
-        new NoopTelemetry(),
+      await runner.start("wait", "loop-a", null);
+      await runner.start("wait", "loop-b", null);
+      const reader = new NodeSqlStore(path);
+      let claims: string[] = [];
+      for (let i = 0; i < 200 && claims.length < 2; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        claims = reader
+          .exec("SELECT claim FROM jobs WHERE claim IS NOT NULL")
+          .map((row) => String(row.claim));
+      }
+      reader.close();
+      expect(new Set(claims.map((claim) => claim.split(":")[0]))).toEqual(
+        new Set(["host-1", "host-2"]),
       );
-      scheduler.run();
-      await vi.advanceTimersByTimeAsync(3 * 60_000);
-      scheduler.stop();
-      await vi.advanceTimersByTimeAsync(5 * 60_000);
-      expect(ticks).toEqual([1, 2, 3].map((m) => Date.UTC(2026, 0, 1, 12, m)));
     } finally {
-      vi.useRealTimers();
+      release();
+      await runner.stop();
     }
   });
 });

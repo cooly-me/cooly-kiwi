@@ -98,35 +98,41 @@ export interface NodeJobRunnerOptions {
   readonly definitions: readonly JobDefinition[];
   readonly clock: Clock;
   readonly telemetry: Telemetry;
-  /** This process's name in claims. */
+  /** This process's name in claims (no `:`); each loop adds its number. */
   readonly worker: string;
-  /** Jobs run at once. */
+  /** Jobs run at once, one worker loop each. */
   readonly concurrency?: number;
   /** How often an idle runner looks for work (a crashed run's lease expiring). */
   readonly pollMs?: number;
   readonly leaseMs?: number;
+  /** Runs a job may start before it fails as abandoned. */
+  readonly maxRuns?: number;
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
 /** The job runner on a SQLite job table with in-process worker loops. */
 export class NodeJobRunner implements JobRunner {
   readonly #sql: NodeSqlStore;
-  readonly #runner: SqlJobRunner;
-  readonly #loops: WorkLoop[];
+  readonly #runners: readonly SqlJobRunner[];
+  readonly #loops: readonly WorkLoop[];
 
   constructor(options: NodeJobRunnerOptions) {
     this.#sql = new NodeSqlStore(options.path);
-    this.#runner = new SqlJobRunner(new JobStore(this.#sql, options.clock), options.definitions, {
-      worker: options.worker,
-      ...(options.leaseMs === undefined ? {} : { leaseMs: options.leaseMs }),
-      ...(options.sleep === undefined ? {} : { sleep: options.sleep }),
-    });
-    this.#loops = Array.from(
-      { length: options.concurrency ?? 2 },
-      () =>
+    const store = new JobStore(this.#sql, options.clock, options.maxRuns);
+    this.#runners = Array.from(
+      { length: Math.max(1, options.concurrency ?? 2) },
+      (_, index) =>
+        new SqlJobRunner(store, options.definitions, {
+          worker: `${options.worker}-${index + 1}`,
+          ...(options.leaseMs === undefined ? {} : { leaseMs: options.leaseMs }),
+          ...(options.sleep === undefined ? {} : { sleep: options.sleep }),
+        }),
+    );
+    this.#loops = this.#runners.map(
+      (runner) =>
         new WorkLoop(
           options.pollMs ?? 5_000,
-          () => this.#runner.runOne(),
+          () => runner.runOne(),
           (error) =>
             options.telemetry.log("error", "job loop failed", {
               "exception.message": String(error),
@@ -135,8 +141,16 @@ export class NodeJobRunner implements JobRunner {
     );
   }
 
+  #first(): SqlJobRunner {
+    const runner = this.#runners[0];
+    if (runner === undefined) {
+      throw new Error("a job runner has at least one loop");
+    }
+    return runner;
+  }
+
   async start(kind: string, id: string, input: JsonValue): Promise<JobStatus> {
-    const status = await this.#runner.start(kind, id, input);
+    const status = await this.#first().start(kind, id, input);
     for (const loop of this.#loops) {
       loop.wake();
     }
@@ -144,7 +158,7 @@ export class NodeJobRunner implements JobRunner {
   }
 
   status(id: string): Promise<JobStatus | null> {
-    return this.#runner.status(id);
+    return this.#first().status(id);
   }
 
   /** Starts the worker loops. */

@@ -104,7 +104,7 @@ export function createNodeHost(config: NodeHostConfig): NodeHost {
     definitions: config.jobs,
     clock,
     telemetry,
-    worker: `${hostname()}:${process.pid}`,
+    worker: `${hostname().replace(/:/g, "-")}-${process.pid}`,
   });
   const events = new NodeEventBus({
     path: join(config.dataDir, "outbox.sqlite"),
