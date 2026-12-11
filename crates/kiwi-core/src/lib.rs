@@ -1,28 +1,23 @@
-//! Kiwi core: the knowledge model, the Kiwi Pack format, the query planner and
-//! the plugin traits.
+//! Kiwi core: identifiers, the knowledge model, and the formats of snapshots — the
+//! manifest and its segments — with the text and date helpers every crate shares.
 //!
-//! A pack is compiled once per commit by `kiwi-compiler` and read here through a memory
-//! map. The planner answers the read tools (`map`, `search`, `read`, `trace`) on the
-//! [`engine::View`] the policy gate allows, so no tier ever sees a hidden atom.
+//! Nothing here touches the file system, the network, a clock or randomness: callers
+//! hand in bytes and read bytes back, so the same code runs natively and in wasm.
 
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-pub mod api;
+pub mod codec;
+pub mod container;
 pub mod date;
-pub mod engine;
 pub mod error;
-pub mod export;
+pub mod ids;
+pub mod manifest;
 pub mod model;
-pub mod pack;
-pub mod plugin;
-pub mod rerank;
+pub mod segment;
 pub mod text;
 
-pub use engine::{
-    BudgetFit, DEFAULT_MAP_BUDGET, DEFAULT_READ_BUDGET, DEFAULT_SEARCH_BUDGET, DEFAULT_SEARCH_LIMIT, Engine,
-    EngineConfig, HiddenMode, LiteralPage, MAX_BUDGET, MAX_QUERIES, MAX_READ_IDS, MAX_SEARCH_LIMIT,
-    MIN_BUDGET, QueryMask, RankedAtom, Ranking, ReadBudget, ReadCut, ReadStep, View, check_literal,
-    check_read_ids, cover_queries, fit_budget, literal_cursor, stale_cursor,
-};
 pub use error::{KiwiError, Result};
-pub use pack::{DEFAULT_KEEP_PACKS, GcReport, Pack, PackBytes, PackStore, StoreLock, StoredPack};
+pub use ids::{ClassId, ContentId};
+
+/// The engine version, recorded in every manifest.
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
