@@ -207,6 +207,15 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
       expect(status.segments).toEqual(info.segments.map((s) => BLOB_LAYOUT.segment(s.id)));
       const published = await events(harness, "kiwi.build.published");
       expect(published).toMatchObject([{ commit: sha, manifest: pointer.manifest, compiled: 3 }]);
+      // Building the served commit again does nothing, and leaves the lease free.
+      const again = `${harness.corpus}/${sha}/again`;
+      await harness.orchestration.context.deps.jobs.start("build", again, { commit: sha });
+      expect(await harness.settle(again)).toMatchObject({ state: "succeeded", output: "served" });
+      const lease = await harness.coordinator.corpus(harness.corpus).acquireLease("probe", 1_000);
+      expect(lease).not.toBeNull();
+      if (lease !== null) {
+        await harness.coordinator.corpus(harness.corpus).releaseLease(lease);
+      }
     });
 
     it("compiles only what changed, and nothing the compile cache holds", async () => {

@@ -182,9 +182,10 @@ async function runBuild(context: BuildContext, input: JsonValue, job: JobContext
   const coordinator = context.coordinatorOf(context.corpus);
 
   const planned = await job.step("plan", async () => {
-    await context.lease(context.corpus, job.id);
+    const lease = await context.lease(context.corpus, job.id);
     const head = await coordinator.head();
     if (head?.commit === commit) {
+      await coordinator.releaseLease(lease);
       return "served";
     }
     const { tree, governance } = await readTree(context, commit);
