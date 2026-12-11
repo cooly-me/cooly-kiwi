@@ -12,6 +12,7 @@ import {
 } from "@cloudflare/workers-oauth-provider";
 import {
   ConnectError,
+  ConnectForgeCredentials,
   SIGNAL_PATH,
   VERIFY_PATH,
   answerVerification,
@@ -19,7 +20,10 @@ import {
 } from "@kiwi/connect-client";
 import {
   errorMessage,
+  fromUtf8,
   parseToken,
+  utf8,
+  type JsonValue,
   type EventConsumer,
   type ScheduledTask,
   type Telemetry,
@@ -62,6 +66,12 @@ export const PATHS = Object.freeze({
   signal: SIGNAL_PATH,
   verify: VERIFY_PATH,
 });
+
+/** How long before a Kiwi token expires its `kiwi.token.expiring` event is emitted. */
+export const TOKEN_EXPIRY_NOTICE_MS = 7 * 86_400_000;
+
+/** Where the server keeps how far it has read Kiwi Connect's audit. */
+const CONNECT_CURSOR = "state/connect-audit-cursor";
 
 /** Lifetimes of OAuth credentials: an access token an hour; a grant idles out after a week. */
 export const OAUTH_LIFETIMES = Object.freeze({
@@ -596,6 +606,16 @@ export class KiwiServer {
         },
       },
       {
+        name: "kiwi.tokens.expiring",
+        periodMinutes: 1440,
+        run: () => this.#tokensExpiring(),
+      },
+      {
+        name: "kiwi.connect.mints",
+        periodMinutes: 60,
+        run: () => this.#connectMints(),
+      },
+      {
         name: "kiwi.oauth.purge",
         periodMinutes: 60,
         run: async () => {
@@ -604,6 +624,61 @@ export class KiwiServer {
         },
       },
     ];
+  }
+
+  /** `kiwi.token.expiring` once for each live token within a week of its expiry. */
+  async #tokensExpiring(): Promise<void> {
+    const coordinator = this.runtime.coordinator;
+    const now = this.#deps.clock.now();
+    for (const token of await coordinator.listTokens(null)) {
+      const soon = token.expiresAt > now && token.expiresAt - now <= TOKEN_EXPIRY_NOTICE_MS;
+      if (
+        soon &&
+        token.revokedAt === null &&
+        (await coordinator.claim(`expiring:${token.id}`, token.expiresAt))
+      ) {
+        await this.runtime.emit("kiwi.token.expiring", {
+          id: token.id,
+          owner: token.owner,
+          kind: token.kind,
+          expires_at: new Date(token.expiresAt).toISOString(),
+        });
+      }
+    }
+  }
+
+  /** `kiwi.connect.token_minted` for every installation token Kiwi Connect minted. */
+  async #connectMints(): Promise<void> {
+    const forge = await this.runtime.forge();
+    if (!(forge instanceof ConnectForgeCredentials)) {
+      return;
+    }
+    const cursor = await this.#deps.blobs.get(CONNECT_CURSOR);
+    let after = cursor === null ? 0 : Number(fromUtf8(cursor)) || 0;
+    for (let page = 0; page < 10; page += 1) {
+      const { entries, next } = await forge.audit({ after, limit: 100 });
+      for (const entry of entries) {
+        if (
+          entry.kind === "mint" &&
+          (await this.runtime.coordinator.claim(
+            `connect-mint:${entry.seq}`,
+            Number.MAX_SAFE_INTEGER,
+          ))
+        ) {
+          await this.runtime.emit("kiwi.connect.token_minted", {
+            seq: entry.seq,
+            at: entry.at,
+            actor: entry.actor,
+            detail: entry.detail as JsonValue,
+          });
+        }
+        after = Math.max(after, entry.seq);
+      }
+      await this.#deps.blobs.put(CONNECT_CURSOR, utf8(String(after)));
+      if (next === null) {
+        return;
+      }
+    }
   }
 
   /** The event bus consumers of the current governance: one per telemetry webhook. */

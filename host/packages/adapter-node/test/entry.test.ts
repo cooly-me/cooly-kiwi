@@ -24,6 +24,9 @@ afterAll(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
+/** Every outbound request a deployment made: with no destination configured, none. */
+const outbound: string[] = [];
+
 async function deployment(): Promise<KiwiNode> {
   const corpus = uniqueName("corpus");
   const node = await KiwiNode.create({
@@ -35,6 +38,10 @@ async function deployment(): Promise<KiwiNode> {
     },
     dataDir: mkdtempSync(join(root, "deployment-")),
     components: fakeComponents(corpus),
+    fetch: async (input) => {
+      outbound.push(input instanceof Request ? input.url : String(input));
+      return new Response(null, { status: 404 });
+    },
   });
   cleanup.push(() => node.stop());
   await publishFakeSnapshot({
@@ -61,7 +68,7 @@ describe("the Node entry", () => {
     );
   });
 
-  it("serves MCP over stdio for a named principal, audited", async () => {
+  it("serves MCP over stdio for a named principal, audited, and calls nobody", async () => {
     const node = await deployment();
     const input = new PassThrough();
     const output = new PassThrough();
@@ -104,6 +111,8 @@ describe("the Node entry", () => {
       "vision",
     ]);
     await node.idle();
+    await node.server.runtime.audit.flush(node.config.corpus, true);
+    expect(outbound).toEqual([]);
     const batches = await node.host.shards
       .shard({ corpus: node.config.corpus, shard: 0 })
       .auditBatches(0, 10);

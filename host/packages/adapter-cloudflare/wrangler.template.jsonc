@@ -57,6 +57,7 @@
   "ratelimits": [
     { "name": "KIWI_RATE_LIMIT", "namespace_id": "5101", "simple": { "limit": 300, "period": 60 } },
   ],
-  // The server's tasks: audit batches every minute, OAuth cleanup every hour (kiwiCrons).
-  "triggers": { "crons": ["* * * * *", "0 * * * *"] },
+  // The server's tasks (kiwiCrons): audit batches each minute, Connect mints and OAuth
+  // cleanup each hour, token expiry notices each day.
+  "triggers": { "crons": ["* * * * *", "0 * * * *", "0 0 * * *"] },
 }

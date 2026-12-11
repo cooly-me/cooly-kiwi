@@ -4,7 +4,6 @@ import { ToolRefusal, type CallContext, type CallOutcome } from "./mcp/calls.js"
 import type { AdminArgs, TokenArgs } from "./mcp/schemas.js";
 import { SCOPES, isScope, within } from "./identity/scopes.js";
 import { resourceOf } from "./config.js";
-import type { EventRecord } from "./telemetry/audit.js";
 import { pauseSubject } from "./telemetry/webhooks.js";
 
 const DAY_MS = 86_400_000;
@@ -26,24 +25,6 @@ function tokenView(record: TokenRecord): JsonValue {
     last_used_at: record.lastUsedAt === null ? null : new Date(record.lastUsedAt).toISOString(),
     revoked: record.revokedAt !== null,
   };
-}
-
-/** Emits a product event into the corpus's audit and event stream. */
-export async function emitEvent(
-  context: CallContext,
-  type: string,
-  data: JsonValue,
-): Promise<void> {
-  const { runtime } = context;
-  const record: EventRecord = {
-    v: 1,
-    kind: "event",
-    ts: new Date(runtime.deps.clock.now()).toISOString(),
-    corpus: runtime.config.corpus,
-    type,
-    data,
-  };
-  await runtime.audit.append(runtime.config.corpus, [record]);
 }
 
 async function issue(
@@ -121,7 +102,7 @@ async function revoke(
   if (!(await coordinator.revokeToken(id))) {
     throw new ToolRefusal("unknown_token", "No token has that id.");
   }
-  await emitEvent(context, "kiwi.token.revoked", { id, by: context.caller.principal.id });
+  await context.runtime.emit("kiwi.token.revoked", { id, by: context.caller.principal.id });
   return { answer: { revoked: id } };
 }
 

@@ -7,6 +7,7 @@ import {
   type CorpusCoordinator,
   type EventBus,
   type JobRunner,
+  type JsonValue,
   type OAuthKV,
   type Random,
   type Secrets,
@@ -30,7 +31,7 @@ import type {
 } from "./orchestration.js";
 import type { OtlpDestination, ServerSettings } from "./settings.js";
 import { Snapshots } from "./snapshots.js";
-import { AuditLog } from "./telemetry/audit.js";
+import { AuditLog, type EventRecord } from "./telemetry/audit.js";
 
 /** What the components a deployment composes provide beside the ports. */
 export interface KiwiComponents {
@@ -169,6 +170,22 @@ export class Runtime {
       }
     }
     return { endpoint: otlp.endpoint, headers };
+  }
+
+  /**
+   * Emits a product event (`kiwi.token.revoked`, `kiwi.build.published`, …) into the primary
+   * corpus's audit and event stream, where it is chained, archived and delivered like audit.
+   */
+  async emit(type: string, data: JsonValue): Promise<void> {
+    const record: EventRecord = {
+      v: 1,
+      kind: "event",
+      ts: new Date(this.deps.clock.now()).toISOString(),
+      corpus: this.config.corpus,
+      type,
+      data,
+    };
+    await this.audit.append(this.config.corpus, [record]);
   }
 
   /** Flushes every telemetry this instance used. */

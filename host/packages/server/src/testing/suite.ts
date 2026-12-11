@@ -28,6 +28,8 @@ export interface ServerHarness {
   readonly webhooks: { readonly posts: WebhookPost[]; status: number };
   /** Moves audit batches out and delivers every telemetry event, retries included. */
   deliver(): Promise<void>;
+  /** Runs one of the server's scheduled tasks now. */
+  tick(task: string): Promise<void>;
   /** Moves the deployment's clock forward, where the adapter can (`null`: it cannot). */
   readonly advance: ((ms: number) => Promise<void>) | null;
 }
@@ -646,6 +648,26 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
           .flatMap((post) => JSON.parse(post.body) as { data: { tool?: string } }[])
           .map((event) => event.data.tool);
         expect(tools).toContain("kiwi_map");
+      });
+
+      it("emits kiwi.token.expiring once for a token within a week of expiry", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const session = await signIn(harness, CIMD);
+        const issued = await tool(harness, session.access_token, "kiwi_token", {
+          action: "issue",
+          scopes: ["kiwi:read"],
+          expires_in_days: 3,
+        });
+        await harness.tick("kiwi.tokens.expiring");
+        await harness.tick("kiwi.tokens.expiring");
+        await harness.deliver();
+        const expiring = harness.webhooks.posts
+          .flatMap(
+            (post) => JSON.parse(post.body) as { type: string; data: { data: { id: string } } }[],
+          )
+          .filter((event) => event.type === "kiwi.token.expiring");
+        expect(expiring.map((event) => event.data.data.id)).toEqual([issued.json?.id]);
       });
 
       it("expires a pause after 24 hours", async () => {

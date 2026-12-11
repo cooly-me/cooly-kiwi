@@ -127,6 +127,10 @@ describeKiwiServer("Node", async (): Promise<ServerHarness> => {
       }
       throw new Error("telemetry did not drain");
     },
+    async tick(task) {
+      const found = node.server.tasks().find((candidate) => candidate.name === task);
+      await found?.run({ task, scheduledTime: clock.now() });
+    },
     async advance(ms) {
       clock.advance(ms);
     },

@@ -118,6 +118,14 @@ describeKiwiServer("Cloudflare", async (): Promise<ServerHarness> => {
         await waitOnExecutionContext(ctx);
       });
     },
+    async tick(task) {
+      const { server } = workerServer(components(deployment(origin)), deployment(origin), {
+        fetch: outbound,
+        queue,
+      });
+      const found = server.tasks().find((candidate) => candidate.name === task);
+      await found?.run({ task, scheduledTime: Date.now() });
+    },
     advance: null,
   };
 });
