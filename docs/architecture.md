@@ -238,14 +238,53 @@ complete when it passes every suite.
 | `JobRunner` | durable, idempotent jobs by id with retried steps; step outputs are hashes and keys | Workflows | SQLite job table and a worker loop |
 | `EventBus` | at-least-once topics with one consumer per destination | Queues | SQLite outbox |
 | `Scheduler` | periodic ticks | cron triggers | intervals |
-| `Embedder`, `Reranker` | batch embed / rerank with quota signals | Workers AI, or an OpenAI-compatible endpoint | an OpenAI-compatible endpoint |
+| `Embedder`, `Reranker` | batch embed / rerank with quota signals | Workers AI, or an OpenAI-compatible endpoint | an OpenAI-compatible endpoint (`/embeddings`; `/rerank` in the shape vLLM, TEI and Jina serve) |
 | `Secrets` | named secrets | Worker secrets | environment |
 | `OAuthKV` | the OAuth library's storage | KV | SQLite |
 | `ForgeCredentials` | short-lived installation tokens and sign-in assertions | Kiwi Connect, or the deployment's own GitHub App | the same |
 | `Telemetry` | spans, structured logs, metrics | Workers logs and traces (OTLP export), OTLP metrics push | OpenTelemetry SDK |
 | `Clock`, `Random` | injected for determinism | runtime | runtime |
 
+How the ports are built:
+
+- **Platform-neutral logic lives once in `ports`**, over a synchronous SQLite primitive
+  (`SqlStore`) that both platforms provide natively (a Durable Object's `ctx.storage.sql`,
+  Node's `node:sqlite`): the shard actor (hydration into 64 KiB blocks, the `BlockSource`,
+  the memtable, the audit chain), the corpus coordinator (lease with fencing tokens,
+  pointer compare-and-set with lineage, commit → manifest, lint state, feedback, token
+  hashes, deny-list, audit anchors), the job table, the outbox, the tick dispatcher, the AI
+  lanes and the OpenAI-compatible transports. Adapters provide storage and transport only.
+- **Actors speak one versioned call.** The shard and corpus actors take a request envelope
+  `{v, op, …}` and answer `{ok, value} | {ok: false, error: {code, message}}`, so a
+  `PortError` survives RPC. An actor reads `RPC_VERSION` and the version before it. On
+  Node the call is in-process but structured-cloned, as Durable Object RPC copies it.
+- **The engine is opaque to the host**: the shard opens a `ShardEngine` per activated
+  manifest with a synchronous `BlockSource` and the live memtable, and passes query bytes
+  through (`query(op, request) → bytes`). Queries name their manifest; a shard serving
+  another one answers `stale_manifest`, so a two-phase query never mixes snapshots.
+- **Audit batches** are RFC 6962 Merkle trees chained by
+  `SHA-256(prevChain ‖ root ‖ seq ‖ count)`; the coordinator anchors each receipt and
+  refuses gaps and forks. Hashing is a synchronous SHA-256 so an actor never yields between
+  reading and writing its state.
+- **Job steps** see their attempt number; outputs are strings of at most 1 KiB. A job's
+  status carries its id, state, output and error, not its kind: a Workflow instance does
+  not return its parameters.
+
 Cloudflare-specific notes:
+
+- **Jobs on Workflows**: one Workflow class runs every job kind; an instance is named
+  `job-<SHA-256 of the job id>` because instance ids allow only letters, digits, `_` and
+  `-`. A non-retryable step failure is recorded as the step's outcome and fails the job
+  outside the step, so the job keeps its error message and a replay fails the same way.
+- **Events on one queue**: a queue has one consumer, so a publish sends one message per
+  event and the consumer fans it out into one message per subscribed destination; each is
+  acknowledged, retried with backoff and dead-lettered to R2 on its own.
+- **Telemetry**: spans and logs are structured JSON lines with OpenTelemetry field names,
+  which Workers Logs exports over OTLP; metrics are aggregated per invocation and pushed
+  as OTLP/HTTP JSON at `flush`, and written to Analytics Engine.
+- **Workers AI**: embeddings use `@cf/google/embeddinggemma-2` with `dimensions: 256` and
+  its task prefixes; rerank uses `@cf/baai/bge-reranker-base`. Error codes 3036 (allocation
+  used up) and 3040 (capacity) map to `quota` and `rate_limited`.
 
 - **One Worker** holds the server and every class, so a deployment is one `wrangler
   deploy`. A deploy resets Durable Object memory, not SQLite, so shards reload locally.
