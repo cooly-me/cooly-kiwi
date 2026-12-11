@@ -2,13 +2,24 @@ name: release
 
 # Releases Kiwi from the commit this runs on (main, or a release-prep branch):
 #
-# 1. builds the engine's wasm modules and records each file's SHA-256 in
-#    host/packages/engine-wasm/wasm.lock, keyed by the fingerprint of the sources;
-# 2. commits the lock on top of that commit and tags the result v<version>, so the released
-#    tree carries the hashes `pnpm build` checks every download against;
-# 3. publishes the release with the modules as assets, each with a build-provenance
-#    attestation (`gh attestation verify <file> --repo cooly-me/cooly-kiwi`);
-# 4. opens a pull request that brings the lock back to the branch it ran on.
+# 1. checks the version: X.Y.Z, or X.Y.Z-<pre> (such as 0.3.0-rc.1) for a pre-release; the
+#    tag must be new, and Cargo.toml and every package.json must carry X.Y.Z;
+# 2. builds the native authoring CLI, `kiwi`, for each target below, from this commit (the
+#    release commit adds only wasm.lock, so its Rust sources are these); nothing is tagged
+#    unless every binary built;
+# 3. builds the engine's wasm modules and records each file's SHA-256 in
+#    host/packages/engine-wasm/wasm.lock, keyed by the fingerprint of the sources; commits
+#    the lock on top of this commit and tags the result v<version>, so the released tree
+#    carries the hashes `pnpm build` checks every download against;
+# 4. packs the operator CLI (host/packages/cli, the `cooly-kiwi` package, at the full
+#    version) as cooly-kiwi.tgz, which `npx <its release URL> <command>` runs, and as
+#    cooly-kiwi-<version>.tgz;
+# 5. publishes the release with every file as an asset, listed with its SHA-256 in the
+#    notes and in SHA256SUMS, each with a build-provenance attestation
+#    (`gh attestation verify <file> --repo cooly-me/cooly-kiwi`); the notes start with the
+#    version's CHANGELOG.md section. A version with a pre-release suffix is published as a
+#    pre-release, never as the latest release;
+# 6. opens a pull request that brings the lock back to the branch it ran on.
 #
 # Every action is pinned to a commit.
 
@@ -16,40 +27,95 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "The version to release, X.Y.Z (the tag is vX.Y.Z)"
+        description: "The version to release: X.Y.Z, or X.Y.Z-rc.N for a pre-release (the tag is v<version>)"
         required: true
 
 permissions:
-  contents: write
-  pull-requests: write
-  id-token: write
-  attestations: write
+  contents: read
 
 concurrency:
   group: release
   cancel-in-progress: false
 
+env:
+  VERSION: ${{ inputs.version }}
+  TAG: v${{ inputs.version }}
+
 jobs:
-  release:
-    name: release v${{ inputs.version }}
+  check:
+    name: check v${{ inputs.version }}
     runs-on: ubuntu-24.04
-    env:
-      VERSION: ${{ inputs.version }}
-      TAG: v${{ inputs.version }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Check the version
         run: |
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "not X.Y.Z: $VERSION"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "not X.Y.Z or X.Y.Z-<pre>: $VERSION"; exit 1; }
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
-      - name: Check the tag is new and the packages carry the version
+      - name: Check the tag is new and the crates and packages carry the version
         run: |
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then echo "$TAG exists"; exit 1; fi
-          for manifest in host/packages/*/package.json; do
-            grep -q "\"version\": \"$VERSION\"" "$manifest" || { echo "$manifest is not $VERSION"; exit 1; }
+          core=${VERSION%%-*}
+          grep -q "^version = \"$core\"$" Cargo.toml || { echo "Cargo.toml is not $core"; exit 1; }
+          for manifest in package.json host/packages/*/package.json apps/*/package.json; do
+            grep -q "\"version\": \"$core\"" "$manifest" || { echo "$manifest is not $core"; exit 1; }
           done
+
+  binaries:
+    name: kiwi ${{ matrix.target }}
+    needs: check
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Ubuntu 22.04's glibc (2.35), so the Linux binaries also run on older distributions.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+        with:
+          toolchain: "1.95"
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked -p kiwi-cli --target "$TARGET"
+      - name: Package the binary
+        run: |
+          name="kiwi-$VERSION-$TARGET"
+          mkdir -p "$RUNNER_TEMP/$name" "$RUNNER_TEMP/out"
+          cp "target/$TARGET/release/kiwi" LICENSE "$RUNNER_TEMP/$name/"
+          "$RUNNER_TEMP/$name/kiwi" --version
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/out/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kiwi-${{ matrix.target }}
+          path: ${{ runner.temp }}/out/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: release v${{ inputs.version }}
+    needs: binaries
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+      - name: Name the asset directory
+        run: echo "ASSETS=$RUNNER_TEMP/assets" >> "$GITHUB_ENV"
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
@@ -76,14 +142,61 @@ jobs:
           git commit -m "chore(release): the engine's wasm lock of $TAG"
           git tag -a "$TAG" -m "Kiwi $TAG"
           git push origin "refs/tags/$TAG"
-      - run: node host/packages/engine-wasm/scripts/fetch.mjs --stage "$RUNNER_TEMP/assets"
+      - run: node host/packages/engine-wasm/scripts/fetch.mjs --stage "$ASSETS"
+      # The package carries the full version (a pre-release's suffix included), which
+      # `kiwi --version` prints; the change stays out of the release commit.
+      - name: Pack the operator CLI
+        run: |
+          (cd host/packages/cli && npm pkg set version="$VERSION" && pnpm pack --pack-destination "$RUNNER_TEMP/pack")
+          cp "$RUNNER_TEMP/pack/cooly-kiwi-$VERSION.tgz" "$ASSETS/cooly-kiwi-$VERSION.tgz"
+          cp "$RUNNER_TEMP/pack/cooly-kiwi-$VERSION.tgz" "$ASSETS/cooly-kiwi.tgz"
+          git checkout -- host/packages/cli/package.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kiwi-*
+          path: ${{ runner.temp }}/assets
+          merge-multiple: true
+      - name: Write SHA256SUMS and the release notes
+        run: |
+          (cd "$ASSETS" && sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS" && mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS)
+          if [[ "$VERSION" == *-* ]]; then
+            cli="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/cooly-kiwi.tgz"
+          else
+            cli="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/cooly-kiwi.tgz"
+          fi
+          {
+            # The version's section of CHANGELOG.md, without its heading.
+            awk -v v="${VERSION%%-*}" '
+              /^## / { if (found) exit; if (index($0, "## [" v "]") == 1) { found = 1; next } }
+              found { print }' CHANGELOG.md
+            echo
+            echo "## Install"
+            echo
+            echo "The operator CLI (Node 22.5 or newer): \`npx $cli <command>\`."
+            echo
+            echo "The authoring CLI: \`kiwi-$VERSION-<target>.tar.gz\` holds the \`kiwi\` binary for"
+            echo "\`x86_64-unknown-linux-gnu\`, \`aarch64-unknown-linux-gnu\` and \`aarch64-apple-darwin\`."
+            echo
+            echo "## Assets"
+            echo
+            echo "Each is listed in \`SHA256SUMS\` and has a build-provenance attestation"
+            echo "(\`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`)."
+            echo
+            echo "| File | SHA-256 |"
+            echo "| --- | --- |"
+            while read -r sum file; do echo "| \`$file\` | \`$sum\` |"; done < "$ASSETS/SHA256SUMS"
+            echo
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
       - uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
         with:
           subject-path: ${{ runner.temp }}/assets/*
       - name: Publish the release
-        run: >-
-          gh release create "$TAG" "$RUNNER_TEMP"/assets/* --verify-tag --title "Kiwi $TAG"
-          --generate-notes
+        run: |
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then prerelease=(--prerelease --latest=false); fi
+          gh release create "$TAG" "$ASSETS"/* --verify-tag --title "Kiwi $TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md" --generate-notes "${prerelease[@]}"
       - name: Bring the lock back to ${{ github.ref_name }}
         run: |
           git push origin "HEAD:refs/heads/release/$TAG-lock"
