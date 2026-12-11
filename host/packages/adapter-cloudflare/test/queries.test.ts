@@ -1,7 +1,13 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import type { JobStatus } from "@kiwi/ports";
 import { uniqueName } from "@kiwi/ports/testing";
-import { FakeEmbedder, FakeGitHub, describeQueries, type QueryHarness } from "@kiwi/server/testing";
+import {
+  FakeEmbedder,
+  FakeGitHub,
+  FakeReranker,
+  describeQueries,
+  type QueryHarness,
+} from "@kiwi/server/testing";
 import {
   DurableCorpusCoordinator,
   DurableShardHost,
@@ -17,6 +23,7 @@ describeQueries("Cloudflare", async (): Promise<QueryHarness> => {
   buildState.corpus = uniqueName("corpus");
   buildState.github = new FakeGitHub();
   buildState.embedder = new FakeEmbedder();
+  buildState.reranker = new FakeReranker();
   const origin = "https://kiwi.example.com";
   const deployment = {
     ...env,
@@ -39,6 +46,7 @@ describeQueries("Cloudflare", async (): Promise<QueryHarness> => {
     corpus: buildState.corpus,
     github: buildState.github,
     embedder: buildState.embedder,
+    reranker: buildState.reranker,
     orchestration: built.orchestration,
     engine: built.engine,
     blobs: new R2BlobStore(env.KIWI_BLOBS),

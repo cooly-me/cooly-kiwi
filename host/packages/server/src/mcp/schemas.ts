@@ -194,6 +194,7 @@ export const adminSchema = z
       "telemetry",
       "register_client",
       "connect_audit",
+      "rotate_cursor_key",
     ]),
     agent: nonEmpty(128).optional().describe("issue_token: the agent principal it is for."),
     owner: nonEmpty(128).optional().describe("list_tokens: only this owner's tokens."),

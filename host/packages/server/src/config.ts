@@ -17,6 +17,7 @@ import { z } from "zod";
  * | `KIWI_GITHUB_APP_ID`, `KIWI_GITHUB_CLIENT_ID` | the deployment's own App (with `github-app`) |
  * | `KIWI_REPOSITORY` | the knowledge repository, `owner/name` (builds, PR checks, proposals) |
  * | `KIWI_BRANCH` | the branch served (default `main`) |
+ * | `KIWI_SHARDS` | shards each corpus spreads its segments over (1 to 64, default 1) |
  *
  * Secrets: `KIWI_CONNECT_KEY` (the deployment's ES256 private JWK, with `connect`);
  * `KIWI_GITHUB_APP_KEY`, `KIWI_GITHUB_CLIENT_SECRET`, `KIWI_GITHUB_WEBHOOK_SECRET` (with
@@ -31,6 +32,8 @@ export interface DeploymentConfig {
   readonly repository: string | null;
   /** The branch whose head is served. */
   readonly branch: string;
+  /** Shards each corpus spreads its segments over: builds activate and queries read by it. */
+  readonly shards: number;
 }
 
 export type ForgeConfig =
@@ -73,6 +76,7 @@ const envSchema = z.object({
     .string()
     .regex(/^[A-Za-z0-9._/-]{1,200}$/)
     .default("main"),
+  KIWI_SHARDS: z.coerce.number().int().min(1).max(64).default(1),
 });
 
 export class ConfigError extends Error {
@@ -114,6 +118,7 @@ export function readConfig(env: Readonly<Record<string, unknown>>): DeploymentCo
     forge: forgeOf(vars),
     repository: vars.KIWI_REPOSITORY ?? null,
     branch: vars.KIWI_BRANCH,
+    shards: vars.KIWI_SHARDS,
   };
 }
 

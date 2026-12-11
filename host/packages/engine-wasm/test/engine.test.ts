@@ -273,6 +273,58 @@ describe("the wasm engine", async () => {
     expect(shards.memory({ corpus: "acme", shard: 0 })).toBeGreaterThan(0);
     shard.close();
   });
+
+  it("drops an instance past its memory limit or idle, and opens again on the next query", async () => {
+    const queryModule = await loadQueryModule();
+    const engine = new WasmEngine(module, { query: queryModule });
+    const { manifest, manifestId, segmentId, segment } = buildSnapshot(engine);
+    let now = 0;
+    const context = (shard: number) => ({
+      ref: { corpus: "acme", shard },
+      manifest: `manifests/${manifestId}`,
+      segments: [`segments/${segmentId}.seg`],
+      blocks: {
+        size: () => segment.byteLength,
+        read: (_segment: string, offset: number, length: number) =>
+          segment.subarray(offset, offset + length),
+      },
+      memtable: { get: () => null, scan: () => [], count: () => 0, version: 0 },
+      loadManifest: async () => manifest,
+    });
+    const view = engine.view(manifest, {
+      principal: "alice",
+      client: "cli",
+      channel: "token",
+      labels: null,
+    });
+    const stats = (shard: { query(op: string, request: Uint8Array): Uint8Array }) =>
+      shard.query(
+        "stats",
+        utf8(
+          JSON.stringify({
+            manifest: manifestId,
+            overlay: null,
+            request: { view: view.classes, terms: ["document"] },
+          }),
+        ),
+      );
+    // Any memory is past a limit of one byte: every query ends by dropping the instance.
+    const tight = new WasmShardEngines(queryModule, { maxMemory: 1, now: () => now });
+    const shard = await tight.open(context(0));
+    const first = stats(shard);
+    expect(tight.instances).toBe(0);
+    expect(stats(shard)).toEqual(first);
+    // An instance unused past the idle time is dropped when another shard works.
+    const idle = new WasmShardEngines(queryModule, { idleMs: 1_000, now: () => now });
+    const a = await idle.open(context(0));
+    const b = await idle.open(context(1));
+    expect(idle.instances).toBe(2);
+    now += 2_000;
+    stats(b);
+    expect(idle.instances).toBe(1);
+    expect(stats(a)).toEqual(first);
+    expect(idle.instances).toBe(2);
+  });
 });
 
 /** A snapshot of the fixtures, built in memory. */

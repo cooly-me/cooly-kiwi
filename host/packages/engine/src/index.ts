@@ -181,6 +181,11 @@ export interface QueryCorpus {
   readonly rerankerPlugin?: EmbedderSpec | null;
   /** The namespace its ids are qualified with in a federated answer, when not its own. */
   readonly namespace?: string | null;
+  /**
+   * The corpus (by index) whose snapshot's governance judges this one's memtable classes,
+   * when not its own: a record corpus, by its repository's current policy.
+   */
+  readonly judgedBy?: number | null;
 }
 
 /** A query: the corpora (in the server's order), the tool and its request. */
@@ -282,8 +287,15 @@ export interface LocalShard {
 export interface EngineQuery {
   /** Decodes a manifest; fails with an {@link EngineError} when it is not one. */
   snapshot(manifest: Uint8Array): QuerySnapshot;
-  /** The classes of a manifest a plugin (the embedder, the reranker) may read. */
-  pluginClasses(manifest: Uint8Array, plugin: EmbedderSpec): readonly string[];
+  /**
+   * The classes of a manifest a plugin (the embedder, the reranker) may read, judged by the
+   * policy of `judge` when it is given, else the manifest's own.
+   */
+  pluginClasses(
+    manifest: Uint8Array,
+    plugin: EmbedderSpec,
+    judge?: Uint8Array | null,
+  ): readonly string[];
   /** Starts a run; fails with an {@link EngineError} when the request does not parse. */
   run(input: QueryInput): QueryRun;
   /** Opens a shard engine over `segments` (hex ids) of `snapshot`, read through `blocks`. */
@@ -306,8 +318,13 @@ export interface AnswerFacts {
   readonly budget: number | null;
   /** Tokens of the answer, with the budget's tokenizer. */
   readonly tokens: number;
-  /** Per corpus, when the call read several. */
-  readonly corpora?: readonly QueryAudit[];
+  /** Per corpus of the call, by the corpus's name. */
+  readonly corpora?: readonly CorpusAudit[];
+}
+
+/** What one corpus's audit says of an answer, with the corpus it is of. */
+export interface CorpusAudit extends QueryAudit {
+  readonly corpus: string;
 }
 
 // ---------------------------------------------------------------------------------------

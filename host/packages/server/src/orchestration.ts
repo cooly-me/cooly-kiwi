@@ -42,6 +42,12 @@ export interface ScopeCorpus {
   readonly namespace: string | null;
   /** For a record corpus: the shard holding its memtable. */
   readonly memtable: number | null;
+  /**
+   * The corpus of the call (by index) whose current governance judges this one, when not
+   * its own: a record corpus is governed by its repository's policy as it stands now, not
+   * as it stood at the record corpus's last flush.
+   */
+  readonly judgedBy: number | null;
   /** `[retrieval]` of its `kiwi.toml`, as written, or `null`. */
   readonly retrieval: JsonValue | null;
 }
@@ -49,6 +55,8 @@ export interface ScopeCorpus {
 /** The ports a query reaches. */
 export interface QueryPorts {
   readonly shards: ShardHost;
+  /** Shards a corpus spreads its segments over: the deployment's one setting. */
+  readonly shardCount: number;
   readonly blobs: BlobStore;
   readonly coordinator: CorpusCoordinator;
 }

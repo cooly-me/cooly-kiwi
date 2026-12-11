@@ -112,7 +112,12 @@ export function identityOf(context: CallContext): EngineIdentity {
 
 /**
  * Every corpus a call may read: the primary corpus, then each record corpus its governance
- * declares that has published a snapshot, named by its corpus.
+ * declares that has published a snapshot, named by its corpus. A record corpus is governed
+ * by the primary's current policy (it is judged by corpus 0, whatever governance its last
+ * flush pinned) and takes the primary's `[retrieval]`. Its records took their access from
+ * `KIWIOWNERS` when they were compiled, so a record corpus whose snapshot was built under
+ * another `KIWIOWNERS` than the one served now is not read until its records are written
+ * again.
  */
 async function corporaOf(runtime: Runtime, primary: ServedSnapshot): Promise<ScopeCorpus[]> {
   const out: ScopeCorpus[] = [
@@ -122,18 +127,21 @@ async function corporaOf(runtime: Runtime, primary: ServedSnapshot): Promise<Sco
       namespace: null,
       memtable: null,
       retrieval: primary.settings.retrieval,
+      judgedBy: null,
     },
   ];
+  const owners = primary.governanceFiles.KIWIOWNERS ?? "";
   const records = recordCorpora(primary.settings.records, primary.corpus);
   for (const name of [...records.keys()].sort()) {
     const served = await runtime.snapshots.current(name);
-    if (served !== null) {
+    if (served !== null && (served.governanceFiles.KIWIOWNERS ?? "") === owners) {
       out.push({
         name,
         snapshot: served,
         namespace: name,
         memtable: MEMTABLE_SHARD,
-        retrieval: served.settings.retrieval,
+        retrieval: primary.settings.retrieval,
+        judgedBy: 0,
       });
     }
   }
@@ -156,6 +164,7 @@ export function callScope(
     telemetry,
     ports: {
       shards: runtime.deps.shards,
+      shardCount: runtime.config.shards,
       blobs: runtime.deps.blobs,
       coordinator: runtime.deps.coordinator,
     },
@@ -261,7 +270,7 @@ export async function runCall(
           tokens: facts.tokens,
           ...(facts.budget === null ? {} : { budget: facts.budget }),
           ...(facts.degraded ? { degraded: true } : {}),
-          ...(facts.corpora === undefined
+          ...(facts.corpora === undefined || facts.corpora.length < 2
             ? {}
             : {
                 corpora: facts.corpora.map((part) => ({
@@ -301,5 +310,27 @@ export async function runCall(
       : [];
   await runtime.audit.append(corpus, [record, ...degraded]);
   context.waitUntil(runtime.audit.flush(corpus, settings?.telemetry.archive ?? true));
+  // Each record corpus the call read keeps the call in its own chain too: what it returned
+  // of that corpus, under the same call id.
+  for (const part of facts?.corpora ?? []) {
+    if (part.corpus === corpus) {
+      continue;
+    }
+    // Fields of the whole call give way to this corpus's own.
+    const shared: CallRecord = Object.fromEntries(
+      Object.entries(record).filter(([key]) => key !== "corpora" && key !== "degraded"),
+    ) as unknown as CallRecord;
+    const own: CallRecord = {
+      ...shared,
+      corpus: part.corpus,
+      ids: part.sections,
+      docs: [...new Set(part.sections.map((section) => section.split("#")[0] ?? section))],
+      results: part.sections.length,
+      blocked: part.blocked,
+      ...(part.degraded ? { degraded: true } : {}),
+    };
+    await runtime.audit.append(part.corpus, [own]);
+    context.waitUntil(runtime.audit.flush(part.corpus, settings?.telemetry.archive ?? true));
+  }
   return result;
 }

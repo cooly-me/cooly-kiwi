@@ -62,6 +62,8 @@ export const SESSION_TTL_MS = 24 * 3_600_000;
 export const MEMTABLE_SHARD = 0;
 /** Memtable rows read per call. */
 const MEMTABLE_PAGE = 500;
+/** How long a writer refused by a full memtable waits, in seconds. */
+export const BUSY_RETRY_SECONDS = 60;
 /** Rows one flush writes into a segment; the next flush takes the rest. */
 export const FLUSH_ROWS = 2_000;
 
@@ -169,7 +171,12 @@ export class RecordIngest implements IngestService {
     if (!answer.ok) {
       return Response.json(
         { error: answer.error, message: answer.message },
-        { status: answer.status },
+        {
+          status: answer.status,
+          ...(answer.status === 503
+            ? { headers: { "retry-after": String(BUSY_RETRY_SECONDS) } }
+            : {}),
+        },
       );
     }
     return Response.json(
@@ -378,7 +385,17 @@ export class RecordIngest implements IngestService {
       corpus: target.corpus.name,
       shard: MEMTABLE_SHARD,
     });
-    const report = writes.length === 0 ? { applied: 0, ignored: 0 } : await shard.ingest(writes);
+    let report: { applied: number; ignored: number };
+    try {
+      report = writes.length === 0 ? { applied: 0, ignored: 0 } : await shard.ingest(writes);
+    } catch (error) {
+      if (isPortError(error, "busy")) {
+        // The memtable is full: it drains through a flush, and the caller writes again.
+        await startFlush(this.#context, target.corpus.name);
+        return refuse(503, "memtable_full", `${error.message} (retry in a minute)`);
+      }
+      throw error;
+    }
     await this.#embed(target, embeds);
     const flush =
       report.applied > 0 ? await startFlush(this.#context, target.corpus.name) : undefined;

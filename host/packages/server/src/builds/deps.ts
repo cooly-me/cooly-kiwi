@@ -59,8 +59,6 @@ export interface BuildDeps {
   readonly embedder: BuildEmbedder | null;
   /** GitHub's REST base (tests point it at a fake). */
   readonly githubApi?: string;
-  /** Shards a corpus spreads its segments over (default 1). */
-  readonly shardCount?: number;
   /** How long a writer holds the corpus lease without renewing it (default 15 minutes). */
   readonly leaseTtlMs?: number;
   /** Waits (GitHub's rate limits); real time by default. */
@@ -278,6 +276,6 @@ export class BuildContext {
 
   /** The segments each shard serves: the manifest's order, dealt round-robin. */
   layout(segments: readonly string[]): readonly (readonly string[])[] {
-    return shardLayout(segments, this.deps.shardCount ?? 1);
+    return shardLayout(segments, this.deps.config.shards);
   }
 }

@@ -143,7 +143,7 @@ export interface RawQueryRun {
 export interface RawQueryModule {
   revision(): string;
   view(manifest: Uint8Array, identity: string, governance?: Uint8Array): string;
-  embedder_classes(manifest: Uint8Array, embedder: string): string;
+  embedder_classes(manifest: Uint8Array, embedder: string, governance?: Uint8Array): string;
   manifest_summary(manifest: Uint8Array): string;
   Snapshot: new (manifest: Uint8Array) => RawSnapshot;
   ShardEngine: new (

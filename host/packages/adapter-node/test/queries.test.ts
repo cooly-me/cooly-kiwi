@@ -8,6 +8,7 @@ import {
   FAKE_GITHUB_API,
   FakeEmbedder,
   FakeGitHub,
+  FakeReranker,
   describeQueries,
   type QueryHarness,
 } from "@kiwi/server/testing";
@@ -29,6 +30,7 @@ describeQueries("Node", async (): Promise<QueryHarness> => {
   const corpus = uniqueName("corpus");
   const github = new FakeGitHub();
   const embedder = new FakeEmbedder();
+  const reranker = new FakeReranker();
   const origin = "http://localhost:8787";
   const components = wasmNodeComponents({
     module,
@@ -37,6 +39,7 @@ describeQueries("Node", async (): Promise<QueryHarness> => {
     fetch: github.fetch,
     githubApi: FAKE_GITHUB_API,
     embedder,
+    reranker,
     archiveThreshold: 3,
   });
   const node = await KiwiNode.create({
@@ -60,6 +63,7 @@ describeQueries("Node", async (): Promise<QueryHarness> => {
     corpus,
     github,
     embedder,
+    reranker,
     orchestration,
     engine: components.engine,
     blobs: node.host.blobs,

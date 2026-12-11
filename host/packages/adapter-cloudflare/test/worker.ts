@@ -12,7 +12,13 @@ import { WasmShardEngines } from "@kiwi/engine-wasm";
 import type { Embedder, ShardEngine, ShardEngineContext, ShardEngineFactory } from "@kiwi/ports";
 import { conformanceJobs } from "@kiwi/ports/conformance";
 import { ProbeEngineFactory } from "@kiwi/ports/testing";
-import { FAKE_GITHUB_API, FakeEmbedder, FakeGitHub, fakeComponents } from "@kiwi/server/testing";
+import {
+  FAKE_GITHUB_API,
+  FakeEmbedder,
+  FakeGitHub,
+  FakeReranker,
+  fakeComponents,
+} from "@kiwi/server/testing";
 import {
   AiGateDO,
   CorpusDO,
@@ -39,6 +45,7 @@ export const buildState = {
   corpus: "default",
   github: new FakeGitHub(),
   embedder: new FakeEmbedder(),
+  reranker: new FakeReranker(),
 };
 
 /** The embedder of the current test. */
@@ -62,6 +69,13 @@ export const buildComponents = (env: KiwiEnv) =>
     githubApi: FAKE_GITHUB_API,
     archiveThreshold: 3,
     embedder,
+    reranker: {
+      get model() {
+        return buildState.reranker.model;
+      },
+      rerank: (query: string, documents: readonly string[]) =>
+        buildState.reranker.rerank(query, documents),
+    },
     vars: {
       KIWI_CORPUS_NAME: buildState.corpus,
       KIWI_FORGE: "github-app",

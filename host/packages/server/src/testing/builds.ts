@@ -194,12 +194,19 @@ async function scope(harness: BuildHarness, principal: string, call: string): Pr
         namespace: null,
         memtable: null,
         retrieval: snapshot.settings.retrieval,
+        judgedBy: null,
       },
     ],
-    ports: { shards: harness.shards, blobs: harness.blobs, coordinator: harness.coordinator },
+    ports: {
+      shards: harness.shards,
+      shardCount: deps.config.shards,
+      blobs: harness.blobs,
+      coordinator: harness.coordinator,
+    },
     cursors: new CursorSeal(
       { get: async () => null, require: async (name) => Promise.reject(new Error(name)) },
       deps.config,
+      harness.coordinator.corpus(harness.corpus),
     ),
     telemetry: new NoopTelemetry(),
   };

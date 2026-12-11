@@ -182,6 +182,9 @@ function queryJson(input: QueryInput): string {
       ...(corpus.namespace === undefined || corpus.namespace === null
         ? {}
         : { namespace: corpus.namespace }),
+      ...(corpus.judgedBy === undefined || corpus.judgedBy === null
+        ? {}
+        : { judged_by: corpus.judgedBy }),
     })),
     tool: input.tool,
     request: input.request,
@@ -300,9 +303,18 @@ export class WasmQuery implements EngineQuery {
     }
   }
 
-  pluginClasses(manifest: Uint8Array, plugin: EmbedderSpec): readonly string[] {
+  pluginClasses(
+    manifest: Uint8Array,
+    plugin: EmbedderSpec,
+    judge?: Uint8Array | null,
+  ): readonly string[] {
     const raw = this.#raw();
-    const answer = call(() => raw.embedder_classes(manifest, JSON.stringify(pluginJson(plugin))));
+    const spec = JSON.stringify(pluginJson(plugin));
+    const answer = call(() =>
+      judge === null || judge === undefined
+        ? raw.embedder_classes(manifest, spec)
+        : raw.embedder_classes(manifest, spec, judge),
+    );
     return json(classesSchema, answer, "a plugin's classes").classes;
   }
 
@@ -349,7 +361,21 @@ export interface WasmShardEnginesOptions {
    * `degraded`.
    */
   readonly denseCap?: number;
+  /**
+   * The wasm memory a shard's instance may keep between operations
+   * ({@link SHARD_MEMORY_LIMIT} by default). Wasm memory never shrinks: an instance past it
+   * is dropped after the operation, and the shard's next operation starts a fresh one.
+   */
+  readonly maxMemory?: number;
+  /** How long an instance may go unused before it is dropped (five minutes by default). */
+  readonly idleMs?: number;
+  /** The time, in milliseconds (`Date.now` by default). */
+  readonly now?: () => number;
 }
+
+/** The memory a shard's instance may keep: the engine's caches and one operation's set. */
+export const SHARD_MEMORY_LIMIT = 20 * 1024 * 1024;
+const IDLE_MS = 5 * 60_000;
 
 /** The content id (64 hex digits) a blob key ends in. */
 function contentId(key: string): string {
@@ -360,10 +386,13 @@ function contentId(key: string): string {
   return match[1];
 }
 
-/** One shard's instance of the module, and the snapshot it decoded last. */
+/** One shard's instance of the module, the snapshot it decoded last, and its engines. */
 interface ShardInstance {
+  readonly name: string;
   readonly raw: RawQueryModule;
   snapshot: { readonly id: string; readonly raw: RawSnapshot } | null;
+  lastUsed: number;
+  readonly engines: Set<WasmShard>;
 }
 
 /** The memtable rows, as the engine indexes them. */
@@ -396,7 +425,9 @@ function shardFailure(error: unknown): PortError {
  * The shard engines of a deployment over the query module: one instance of the module per
  * shard (its own memory, reused from one manifest to the next), the snapshot it serves
  * decoded once per manifest, its segments read from the shard's SQLite through the
- * `BlockSource`, and its memtable indexed again whenever it changes.
+ * `BlockSource`, and its memtable indexed again whenever it changes. An instance whose
+ * memory passes the limit after an operation, or that went unused too long, is dropped;
+ * the shard's next operation opens a fresh one from the manifest it kept.
  */
 export class WasmShardEngines implements ShardEngineFactory {
   readonly #module: WebAssembly.Module;
@@ -408,14 +439,64 @@ export class WasmShardEngines implements ShardEngineFactory {
     this.#options = options;
   }
 
-  #instance(context: ShardEngineContext): ShardInstance {
-    const name = `${context.ref.corpus}/${context.ref.shard}`;
+  #now(): number {
+    return (this.#options.now ?? Date.now)();
+  }
+
+  /** The shard's live instance, made when it has none. */
+  instance(name: string): ShardInstance {
+    this.#sweep(name);
     let instance = this.#instances.get(name);
     if (instance === undefined) {
-      instance = { raw: instantiateQueryModule(this.#module), snapshot: null };
+      instance = {
+        name,
+        raw: instantiateQueryModule(this.#module),
+        snapshot: null,
+        lastUsed: this.#now(),
+        engines: new Set(),
+      };
       this.#instances.set(name, instance);
     }
+    instance.lastUsed = this.#now();
     return instance;
+  }
+
+  /** Drops every other instance unused for longer than the idle time. */
+  #sweep(keep: string): void {
+    const idle = this.#now() - (this.#options.idleMs ?? IDLE_MS);
+    for (const instance of [...this.#instances.values()]) {
+      if (instance.name !== keep && instance.lastUsed < idle) {
+        this.#retire(instance);
+      }
+    }
+  }
+
+  /** Drops an instance: its engines let go of it, and its memory goes with it. */
+  #retire(instance: ShardInstance): void {
+    if (this.#instances.get(instance.name) === instance) {
+      this.#instances.delete(instance.name);
+    }
+    for (const engine of instance.engines) {
+      engine.release();
+    }
+    instance.engines.clear();
+    instance.snapshot?.raw.free();
+    instance.snapshot = null;
+  }
+
+  /** After an operation: an instance past the memory limit is dropped. */
+  settled(instance: ShardInstance): void {
+    instance.lastUsed = this.#now();
+    this.#sweep(instance.name);
+    const limit = this.#options.maxMemory ?? SHARD_MEMORY_LIMIT;
+    if (instance.raw.initSync().memory.buffer.byteLength > limit) {
+      this.#retire(instance);
+    }
+  }
+
+  /** Shards holding an instance now. */
+  get instances(): number {
+    return this.#instances.size;
   }
 
   /** Bytes of wasm memory a shard's instance holds (its high-water mark: memory never shrinks). */
@@ -425,86 +506,123 @@ export class WasmShardEngines implements ShardEngineFactory {
   }
 
   async open(context: ShardEngineContext): Promise<ShardEngine> {
-    const instance = this.#instance(context);
+    const name = `${context.ref.corpus}/${context.ref.shard}`;
     const id = contentId(context.manifest);
-    if (instance.snapshot?.id !== id) {
-      const bytes = await context.loadManifest();
-      const raw = instance.raw;
-      let snapshot: RawSnapshot;
-      try {
-        snapshot = new raw.Snapshot(bytes);
-      } catch (error) {
-        throw new PortError("integrity", `manifest ${id} does not decode: ${message(error)}`);
-      }
-      if (snapshot.id !== id) {
-        snapshot.free();
-        throw new PortError("integrity", `manifest ${id} does not match its id`);
-      }
-      // Another open may have decoded it meanwhile.
-      if (instance.snapshot?.id === id) {
-        snapshot.free();
-      } else {
-        instance.snapshot?.raw.free();
-        instance.snapshot = { id, raw: snapshot };
-      }
-    }
-    const snapshot = instance.snapshot;
-    if (snapshot === null) {
-      throw new PortError("stale_manifest", `manifest ${id} is no longer decoded`);
-    }
-    const keys = new Map(context.segments.map((key) => [contentId(key), key]));
-    const readBlock = (segment: string, offset: number, length: number): Uint8Array => {
-      const key = keys.get(segment);
-      if (key === undefined) {
-        throw new PortError("not_found", `segment ${segment} is not held`);
-      }
-      return context.blocks.read(key, offset, length);
-    };
-    let engine: RawShardEngine;
-    try {
-      engine = new instance.raw.ShardEngine(snapshot.raw, [...keys.keys()], readBlock);
-    } catch (error) {
-      throw shardFailure(error);
-    }
-    if (this.#options.denseCap !== undefined) {
-      engine.setDenseCap(this.#options.denseCap);
-    }
-    return new WasmShard(engine, context.memtable);
+    // Kept by the engine, so it opens again after its instance was dropped.
+    const manifest = await context.loadManifest();
+    const shard = new WasmShard(this, name, id, manifest, context, this.#options.denseCap);
+    // Opening now checks the manifest and the segments, and fails here rather than later.
+    shard.ensure();
+    return shard;
   }
 }
 
-/** One opened shard engine, with its memtable kept current. */
+/** One opened shard engine, with its memtable kept current; it opens again when dropped. */
 class WasmShard implements ShardEngine {
-  #engine: RawShardEngine | null;
-  readonly #memtable: MemtableReader;
+  readonly #factory: WasmShardEngines;
+  readonly #name: string;
+  readonly #id: string;
+  /** The manifest's bytes, kept to open again on a fresh instance. */
+  readonly #manifest: Uint8Array;
+  readonly #keys: Map<string, string>;
+  readonly #context: ShardEngineContext;
+  readonly #denseCap: number | undefined;
+  #open: { instance: ShardInstance; engine: RawShardEngine } | null = null;
+  #closed = false;
   /** The memtable version the engine indexed; -1: none yet. */
   #indexed = -1;
 
-  constructor(engine: RawShardEngine, memtable: MemtableReader) {
-    this.#engine = engine;
-    this.#memtable = memtable;
+  constructor(
+    factory: WasmShardEngines,
+    name: string,
+    id: string,
+    manifest: Uint8Array,
+    context: ShardEngineContext,
+    denseCap: number | undefined,
+  ) {
+    this.#factory = factory;
+    this.#name = name;
+    this.#id = id;
+    this.#manifest = manifest;
+    this.#context = context;
+    this.#denseCap = denseCap;
+    this.#keys = new Map(context.segments.map((key) => [contentId(key), key]));
+  }
+
+  /** The engine over the shard's live instance, opened again after the instance was dropped. */
+  ensure(): { instance: ShardInstance; engine: RawShardEngine } {
+    if (this.#closed) {
+      throw new PortError("stale_manifest", "the shard engine was closed");
+    }
+    if (this.#open !== null) {
+      return this.#open;
+    }
+    const instance = this.#factory.instance(this.#name);
+    if (instance.snapshot?.id !== this.#id) {
+      let snapshot: RawSnapshot;
+      try {
+        snapshot = new instance.raw.Snapshot(this.#manifest);
+      } catch (error) {
+        throw new PortError("integrity", `manifest ${this.#id} does not decode: ${message(error)}`);
+      }
+      if (snapshot.id !== this.#id) {
+        snapshot.free();
+        throw new PortError("integrity", `manifest ${this.#id} does not match its id`);
+      }
+      instance.snapshot?.raw.free();
+      instance.snapshot = { id: this.#id, raw: snapshot };
+    }
+    const snapshot = instance.snapshot;
+    const readBlock = (segment: string, offset: number, length: number): Uint8Array => {
+      const key = this.#keys.get(segment);
+      if (key === undefined) {
+        throw new PortError("not_found", `segment ${segment} is not held`);
+      }
+      return this.#context.blocks.read(key, offset, length);
+    };
+    let engine: RawShardEngine;
+    try {
+      engine = new instance.raw.ShardEngine(snapshot.raw, [...this.#keys.keys()], readBlock);
+    } catch (error) {
+      throw shardFailure(error);
+    }
+    if (this.#denseCap !== undefined) {
+      engine.setDenseCap(this.#denseCap);
+    }
+    instance.engines.add(this);
+    this.#indexed = -1;
+    this.#open = { instance, engine };
+    return this.#open;
+  }
+
+  /** Lets go of the instance (it is being dropped); the next query opens again. */
+  release(): void {
+    this.#open?.engine.free();
+    this.#open = null;
   }
 
   query(op: string, request: Uint8Array): Uint8Array {
-    const engine = this.#engine;
-    if (engine === null) {
-      throw new PortError("stale_manifest", "the shard engine was closed");
-    }
+    const { instance, engine } = this.ensure();
     try {
-      const version = this.#memtable.version;
+      const memtable = this.#context.memtable;
+      const version = memtable.version;
       // A shard that never held a memtable row has nothing to index.
-      if (version !== this.#indexed && (this.#indexed >= 0 || this.#memtable.count() > 0)) {
-        engine.setMemtable(memtableRows(this.#memtable));
+      if (version !== this.#indexed && (this.#indexed >= 0 || memtable.count() > 0)) {
+        engine.setMemtable(memtableRows(memtable));
         this.#indexed = version;
       }
       return engine.query(op, request);
     } catch (error) {
       throw shardFailure(error);
+    } finally {
+      this.#factory.settled(instance);
     }
   }
 
   close(): void {
-    this.#engine?.free();
-    this.#engine = null;
+    const open = this.#open;
+    this.release();
+    open?.instance.engines.delete(this);
+    this.#closed = true;
   }
 }

@@ -1,4 +1,12 @@
-import { CryptoRandom, fromUtf8, mintToken, sha256Hex, utf8 } from "@kiwi/ports";
+import {
+  CryptoRandom,
+  fromUtf8,
+  mintToken,
+  sha256Hex,
+  utf8,
+  type RerankResult,
+  type Reranker,
+} from "@kiwi/ports";
 import { describe, expect, it } from "vitest";
 import { MEMTABLE_SHARD } from "../builds/ingest.js";
 import { clientStamp } from "../identity/caller.js";
@@ -27,8 +35,21 @@ import { rpc } from "./suite.js";
  */
 export interface QueryHarness extends BuildHarness {
   readonly origin: string;
+  /** The deployment's reranker (`plugin:reranker`). */
+  readonly reranker: FakeReranker;
   /** A request to the deployment, served over the harness's real components. */
   fetch(request: Request): Promise<Response>;
+}
+
+/** A reranker for tests: scores by length, and remembers every passage it was sent. */
+export class FakeReranker implements Reranker {
+  readonly model = "fake-rerank";
+  readonly passages: string[] = [];
+
+  async rerank(_query: string, documents: readonly string[]): Promise<RerankResult> {
+    this.passages.push(...documents);
+    return { status: "ok", scores: documents.map((d) => d.length) };
+  }
 }
 
 /** A document long enough that a small budget cuts it. */
@@ -269,6 +290,56 @@ export function describeQueries(name: string, make: () => Promise<QueryHarness>)
       );
       const parts = (calls[0]?.corpora ?? []) as { namespace: string }[];
       expect(parts.map((part) => part.namespace).sort()).toEqual(["default", records].sort());
+    });
+
+    it("governs a record corpus by its repository's current policy, not its last flush's", async () => {
+      const harness = await make();
+      const records = tickets(harness);
+      const policy = (tickets: boolean): string =>
+        'permit (principal in Kiwi::Group::"staff", action, resource) when { resource.label == "internal" };\n' +
+        'permit (principal, action == Kiwi::Action::"read", resource) when { context.client == "plugin" && resource.label == "internal" };\n' +
+        (tickets
+          ? 'permit (principal in Kiwi::Group::"staff", action, resource) when { resource.label == "tickets" };\n' +
+            'permit (principal, action == Kiwi::Action::"read", resource) when { context.client == "plugin" && resource.label == "tickets" };\n'
+          : "");
+      const governance = (tickets: boolean): Record<string, string> => ({
+        ...governanceOf(harness),
+        KIWIOWNERS: "* label=internal owner=@docs\ntickets/ label=tickets\n",
+        ".kiwi/policy.cedar": policy(tickets),
+        ".kiwi/kiwi.toml": `[records.${records}]\nprefixes = ["tickets/"]\n[retrieval]\nrerank_top_k = 10\nrerank_margin = 1000\n`,
+      });
+      const docs = { "guide/b.md": BUILD_DOCS["guide/b.md"] };
+      const first = harness.github.commit("main", { ...governance(true), ...docs });
+      expect((await push(harness, first)).state).toBe("succeeded");
+      const written = await ingest(harness, {
+        op: "write",
+        records: [
+          { path: "tickets/1.md", version: 1, content: "# Printer\n\nThe printer jams.\n" },
+        ],
+      });
+      expect(written).toMatchObject({ ok: true, applied: 1 });
+      await flushed(harness, written);
+      const bob = await token(harness, "bob");
+      const asks = async (): Promise<ToolOutcome[]> => [
+        await call(harness, bob, "kiwi_search", { queries: ["printer jams", "guide"] }),
+        await call(harness, bob, "kiwi_search", { literal: "printer" }),
+        await call(harness, bob, "kiwi_read", { ids: [`${records}:tickets/1`] }),
+        await call(harness, bob, "kiwi_map", {}),
+      ];
+      const before = await asks();
+      expect(ids(before[0] ?? { isError: true, text: "", json: {} })).toContain(
+        `${records}:tickets/1`,
+      );
+      expect(harness.reranker.passages.join("\n")).toContain("printer");
+      // The repository stops letting staff and plugins read tickets; no record is written.
+      const second = harness.github.commit("main", { ...governance(false), ...docs });
+      expect((await push(harness, second)).state).toBe("succeeded");
+      harness.reranker.passages.length = 0;
+      for (const answer of await asks()) {
+        expect(answer.text).not.toContain("printer");
+        expect(answer.text).not.toContain("Printer");
+      }
+      expect(harness.reranker.passages.join("\n")).not.toContain("printer");
     });
 
     it("runs a call again on the new snapshot when a publish lands while it runs", async () => {

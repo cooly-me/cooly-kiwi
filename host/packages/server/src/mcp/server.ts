@@ -253,7 +253,8 @@ export function buildMcpServer(context: CallContext): McpServer {
           "expires_in_days; `list_tokens`; `revoke_token`); the deny-list (`deny` subject for " +
           "minutes, `allow`); telemetry destinations (`telemetry` pause|resume|replay with " +
           "destination, from_seq; a pause expires after 24 hours); `register_client` (a " +
-          "pre-registered OAuth client, to list in principals.yaml); `connect_audit` (Kiwi Connect's token mints).",
+          "pre-registered OAuth client, to list in principals.yaml); `connect_audit` (Kiwi Connect's token mints); " +
+          "`rotate_cursor_key` (cursors sealed before still open for a day).",
         inputSchema: adminSchema,
         annotations: WRITE,
       },

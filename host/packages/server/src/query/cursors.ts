@@ -1,19 +1,35 @@
-import { fromUtf8, toArrayBuffer, utf8, type Secrets } from "@kiwi/ports";
-import { FORGE_SECRETS, type DeploymentConfig } from "../config.js";
+import {
+  fromHex,
+  fromUtf8,
+  toArrayBuffer,
+  utf8,
+  type CorpusClient,
+  type Secrets,
+} from "@kiwi/ports";
+import type { DeploymentConfig } from "../config.js";
 
 /**
  * Sealed cursors. The engine hands a cursor (where a cut read or a literal page stops) out
  * as a plain payload; the server seals it before the caller sees it and opens it again when
  * the caller passes it back as `after`. A sealed cursor is AES-256-GCM over the payload,
- * under a key derived (HKDF-SHA-256) per deployment from a platform secret, with the
+ * under a key derived (HKDF-SHA-256) per deployment from its cursor secret, with the
  * cursor's binding as additional data: the principal, the client, and every corpus of the
  * call with the manifest it read. A cursor opened under another principal, client, corpus
  * set or snapshot fails exactly like one that was never issued, and a plain payload is
  * never accepted.
+ *
+ * The secret is `KIWI_CURSOR_SECRET` when the deployment sets one (at least 32 bytes), else
+ * 32 random bytes the primary corpus's coordinator generated once and keeps; after a
+ * rotation the coordinator keeps the previous one for a while, and cursors it sealed still
+ * open until then.
  */
 
-/** The secret a deployment may set for cursors alone; otherwise its forge's key is used. */
+/** The platform secret a deployment may set for cursors. */
 export const CURSOR_SECRET = "KIWI_CURSOR_SECRET";
+/** The least bytes a cursor secret has. */
+export const CURSOR_SECRET_BYTES = 32;
+/** How long this instance uses the keys it derived before it reads the secret again. */
+const KEY_TTL_MS = 60_000;
 
 /** What a cursor is bound to. */
 export interface CursorBinding {
@@ -23,9 +39,9 @@ export interface CursorBinding {
   readonly corpora: readonly { readonly corpus: string; readonly manifest: string }[];
 }
 
-/** A cursor could not be sealed: the deployment holds no secret to derive its key from. */
-export class CursorKeyMissing extends Error {
-  override readonly name = "CursorKeyMissing";
+/** The deployment's cursor secret is set but too short to seal with. */
+export class CursorKeyInvalid extends Error {
+  override readonly name = "CursorKeyInvalid";
 }
 
 const PREFIX = "kc1.";
@@ -62,64 +78,87 @@ function additionalData(binding: CursorBinding): Uint8Array {
   );
 }
 
-/**
- * Seals and opens cursors for one deployment. The key is derived once per instance, on
- * first use, from {@link CURSOR_SECRET} or else the forge's private key.
- */
+async function deriveKey(material: Uint8Array, origin: string): Promise<CryptoKey> {
+  const base = await crypto.subtle.importKey("raw", toArrayBuffer(material), "HKDF", false, [
+    "deriveKey",
+  ]);
+  return crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: toArrayBuffer(utf8("kiwi-cursor-v1")),
+      info: toArrayBuffer(utf8(origin)),
+    },
+    base,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+/** Seals and opens cursors for one deployment. */
 export class CursorSeal {
   readonly #secrets: Secrets;
   readonly #config: DeploymentConfig;
-  #key: Promise<CryptoKey | null> | null = null;
+  readonly #coordinator: CorpusClient;
+  readonly #now: () => number;
+  #keys: { at: number; keys: Promise<readonly CryptoKey[]> } | null = null;
 
-  constructor(secrets: Secrets, config: DeploymentConfig) {
+  constructor(
+    secrets: Secrets,
+    config: DeploymentConfig,
+    coordinator: CorpusClient,
+    now: () => number = Date.now,
+  ) {
     this.#secrets = secrets;
     this.#config = config;
+    this.#coordinator = coordinator;
+    this.#now = now;
   }
 
-  #derive(): Promise<CryptoKey | null> {
-    this.#key ??= (async () => {
-      const forgeSecret =
-        this.#config.forge.kind === "connect"
-          ? FORGE_SECRETS.connectKey
-          : this.#config.forge.kind === "github-app"
-            ? FORGE_SECRETS.appKey
-            : null;
-      const material =
-        (await this.#secrets.get(CURSOR_SECRET)) ??
-        (forgeSecret === null ? null : await this.#secrets.get(forgeSecret));
-      if (material === null || material === "") {
-        return null;
-      }
-      const base = await crypto.subtle.importKey(
-        "raw",
-        toArrayBuffer(utf8(material)),
-        "HKDF",
-        false,
-        ["deriveKey"],
-      );
-      return crypto.subtle.deriveKey(
-        {
-          name: "HKDF",
-          hash: "SHA-256",
-          salt: toArrayBuffer(utf8("kiwi-cursor-v1")),
-          info: toArrayBuffer(utf8(this.#config.origin)),
-        },
-        base,
-        { name: "AES-GCM", length: 256 },
-        false,
-        ["encrypt", "decrypt"],
-      );
-    })();
-    return this.#key;
+  /** The keys cursors open with, the one they are sealed with first. */
+  #derive(): Promise<readonly CryptoKey[]> {
+    const now = this.#now();
+    if (this.#keys === null || now - this.#keys.at > KEY_TTL_MS) {
+      const keys = (async () => {
+        const set = await this.#secrets.get(CURSOR_SECRET);
+        if (set !== null) {
+          const material = utf8(set);
+          if (material.byteLength < CURSOR_SECRET_BYTES) {
+            throw new CursorKeyInvalid(
+              `${CURSOR_SECRET} has ${material.byteLength} bytes; it needs ${CURSOR_SECRET_BYTES} or more`,
+            );
+          }
+          return [await deriveKey(material, this.#config.origin)];
+        }
+        const kept = await this.#coordinator.secret("cursor");
+        return Promise.all(
+          [kept.current, ...(kept.previous === null ? [] : [kept.previous])].map((hex) =>
+            deriveKey(fromHex(hex), this.#config.origin),
+          ),
+        );
+      })();
+      this.#keys = { at: now, keys };
+      // A failure is not kept: the next cursor reads the secret again.
+      keys.catch(() => {
+        if (this.#keys?.keys === keys) {
+          this.#keys = null;
+        }
+      });
+    }
+    return this.#keys.keys;
   }
 
-  /** Seals `payload` for `binding`; fails with {@link CursorKeyMissing} without a secret. */
+  /** Forgets the keys, so the next cursor reads the secret again (after a rotation). */
+  forget(): void {
+    this.#keys = null;
+  }
+
+  /** Seals `payload` for `binding`; fails with {@link CursorKeyInvalid} on a short secret. */
   async seal(payload: string, binding: CursorBinding): Promise<string> {
-    const key = await this.#derive();
-    if (key === null) {
-      throw new CursorKeyMissing(
-        `continuing an answer needs a key: set the ${CURSOR_SECRET} secret (32 random bytes or more)`,
-      );
+    const [key] = await this.#derive();
+    if (key === undefined) {
+      throw new CursorKeyInvalid("no cursor key");
     }
     const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
     const sealed = new Uint8Array(
@@ -141,23 +180,31 @@ export class CursorSeal {
       return null;
     }
     const bytes = fromBase64url(cursor.slice(PREFIX.length));
-    const key = await this.#derive();
-    if (bytes === null || bytes.byteLength <= IV_BYTES + 16 || key === null) {
+    if (bytes === null || bytes.byteLength <= IV_BYTES + 16) {
       return null;
     }
+    let keys: readonly CryptoKey[];
     try {
-      const plain = await crypto.subtle.decrypt(
-        {
-          name: "AES-GCM",
-          iv: toArrayBuffer(bytes.subarray(0, IV_BYTES)),
-          additionalData: toArrayBuffer(additionalData(binding)),
-        },
-        key,
-        toArrayBuffer(bytes.subarray(IV_BYTES)),
-      );
-      return fromUtf8(new Uint8Array(plain));
+      keys = await this.#derive();
     } catch {
       return null;
     }
+    for (const key of keys) {
+      try {
+        const plain = await crypto.subtle.decrypt(
+          {
+            name: "AES-GCM",
+            iv: toArrayBuffer(bytes.subarray(0, IV_BYTES)),
+            additionalData: toArrayBuffer(additionalData(binding)),
+          },
+          key,
+          toArrayBuffer(bytes.subarray(IV_BYTES)),
+        );
+        return fromUtf8(new Uint8Array(plain));
+      } catch {
+        // Another key may have sealed it.
+      }
+    }
+    return null;
   }
 }

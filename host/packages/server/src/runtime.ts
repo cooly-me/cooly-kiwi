@@ -124,7 +124,12 @@ export class Runtime {
   constructor(deps: ServerDeps) {
     this.deps = deps;
     this.governanceSecrets = new GovernanceSecrets(deps.secrets);
-    this.cursors = new CursorSeal(deps.secrets, deps.config);
+    this.cursors = new CursorSeal(
+      deps.secrets,
+      deps.config,
+      deps.coordinator.corpus(deps.config.corpus),
+      () => deps.clock.now(),
+    );
     this.snapshots = new Snapshots(deps.coordinator, deps.blobs, deps.components.engine);
     this.audit = new AuditLog({
       shards: deps.shards,
