@@ -1,10 +1,11 @@
 # Configuration reference
 
-Everything a corpus and a server are configured with: `.kiwi/kiwi.toml`,
-`.kiwi/principals.yaml`, `KIWIOWNERS`, the environment and the command line. Every file
-is read from the same snapshot as the documents it governs (a commit, or the working
-files), and every unknown key is an error. [design.md](design.md) explains why each
-rule is what it is.
+Everything a corpus and a deployment are configured with: the governance files in the
+knowledge repository (`.kiwi/kiwi.toml`, `.kiwi/principals.yaml`, `.kiwi/policy.cedar`,
+`KIWIOWNERS`), the deployment's variables and secrets, and the `kiwi` command line. Every
+governance file is read from the same snapshot as the documents it governs (a commit, or
+the working files), and every unknown key is an error. [deploy.md](deploy.md) sets a
+deployment up step by step; [design.md](design.md) explains why each rule is what it is.
 
 ## Files of a corpus
 
@@ -38,6 +39,54 @@ tables name (`client_secret`, `headers_secret`, a webhook's `secret`) starts wit
 A change to `[atoms]` changes every compile key, so it rebuilds every document; a change
 to the server's tables compiles nothing.
 
+### `[signin]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `signin.provider` | `github` | How people sign in: `github` (through the deployment's forge: Kiwi Connect or its own GitHub App) or `oidc`. There is no page to choose on, so a deployment uses one. |
+| `signin.oidc.issuer` | | The OIDC issuer, an https URL (required with `oidc`). |
+| `signin.oidc.client_id` | | The client id the deployment has at that issuer. |
+| `signin.oidc.client_secret` | none | The name of the secret holding its client secret (`KIWI_USER_…`). |
+| `signin.oidc.scopes` | `["openid", "email"]` | Scopes to ask for, at most 16. |
+
+A GitHub sign-in matches a principal by GitHub's numeric user id, or by a verified e-mail
+for an entry without a `github` id; an OIDC sign-in matches by verified e-mail.
+
+### `[telemetry]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `telemetry.record_requests` | `false` | Audit records carry the call's queries only when true. Query text can itself be confidential: it then leaves with every destination. |
+| `telemetry.archive` | `true` | Keep an NDJSON archive of audit records and events in the blob store, which `kiwi_admin` replays from. |
+| `telemetry.otlp.endpoint` | none | An OpenTelemetry collector (https) for metrics. |
+| `telemetry.otlp.headers_secret` | none | The name of a secret holding its headers, `name=value,name=value`. |
+| `telemetry.webhooks.<name>.url` | | A webhook destination (https); `<name>` is lowercase letters, digits, `-` and `_`. |
+| `telemetry.webhooks.<name>.secret` | | The name of its Standard Webhooks secret (`whsec_…`). |
+| `telemetry.webhooks.<name>.events` | `["kiwi.*"]` | Event types it receives: `kiwi.audit` for call records, a product event such as `kiwi.build.published`, or a prefix `kiwi.build.*`. |
+| `telemetry.webhooks.<name>.batch` | `50` | Events per request, 1 to 100. |
+
+```toml
+[signin]
+provider = "github"
+
+[telemetry]
+record_requests = false
+
+[telemetry.otlp]
+endpoint = "https://otlp.example.com"
+headers_secret = "KIWI_USER_OTLP_HEADERS"
+
+[telemetry.webhooks.siem]
+url = "https://siem.example.com/kiwi"
+secret = "KIWI_USER_SIEM"
+events = ["kiwi.audit", "kiwi.build.*"]
+```
+
+Destinations change with the snapshot that carries them, without a redeploy. Each is
+delivered on its own: CloudEvents 1.0 in batches (`application/cloudevents-batch+json`),
+signed with `webhook-id`, `webhook-timestamp` and `webhook-signature`, at least once,
+retried with backoff (twelve attempts over about 27 hours) and idempotent by event id.
+
 ## `.kiwi/principals.yaml`
 
 ```yaml
@@ -53,7 +102,8 @@ principals:
     owner: alice                # the person answerable for it (required)
     groups: [eng]
 clients:                        # the only clients that sign anyone in
-  - id: claude-code             # a pre-registered id or a CIMD URL; no `labels`: no limit
+  - id: https://claude.ai/oauth/claude-code-client-metadata
+                                # Claude Code's CIMD URL (or a registered id); no `labels`: no limit
     admin: true                 # may carry kiwi:admin for an admin (default false)
   - id: summarizer
     labels: [public, internal]  # the most this client reads for anyone
@@ -121,108 +171,144 @@ product/           owner=@team-product
 Frontmatter `access:` replaces the path rule for one document (an empty `access:` is
 an error); heading attributes (`{#anchor access=finance}`) narrow one section.
 
-## Environment
+## Deployment configuration
+
+The deployment's own configuration: on Cloudflare, the Worker's `vars` and secrets
+(`npx wrangler secret put NAME`); on Node, environment variables, secrets included.
 
 | Variable | Meaning |
 | --- | --- |
-| `KIWI_PRINCIPAL` | `--principal` of `kiwi serve` over stdio. |
-| `KIWI_AGENT` | `--agent` of `kiwi serve`. |
-| `KIWI_SECRET_ENV` | Comma-separated variables a corpus configuration may name for a secret (`api_key_env`, `bearer_env`). No other variable is ever read for one, and the variable `--auth-hs256-env` names is refused even when listed. |
-| `KIWI_CACHE` | Where local models are cached (default `~/.cache/kiwi`). |
-| `HTTPS_PROXY`, `NO_PROXY` | Honoured by outbound HTTP, except to loopback endpoints. |
+| `KIWI_ORIGIN` | The deployment's https origin, on the default port: the OAuth issuer, with the MCP resource at `<origin>/mcp`. `http://localhost:<port>` or `http://127.0.0.1:<port>` only for local use. |
+| `KIWI_CORPUS_NAME` | The corpus it serves (default `default`). |
+| `KIWI_FORGE` | `connect` (default), `github-app` or `none`. |
+| `KIWI_CONNECT_URL` | Kiwi Connect's origin, with `connect` (the project's: `https://connect.kiwi.cooly.me`). |
+| `KIWI_INSTALLATION_ID` | The GitHub App installation on the knowledge repository, with `connect` and `github-app`. |
+| `KIWI_GITHUB_APP_ID`, `KIWI_GITHUB_CLIENT_ID` | Your own App's id (or client id) and client id, with `github-app`. |
+
+| Secret | Meaning |
+| --- | --- |
+| `KIWI_CONNECT_KEY` | The deployment's ES256 private key, a P-256 JWK, with `connect`. |
+| `KIWI_GITHUB_APP_KEY`, `KIWI_GITHUB_CLIENT_SECRET`, `KIWI_GITHUB_WEBHOOK_SECRET` | Your own App's private key (PEM), client secret and webhook secret, with `github-app`. |
+| `KIWI_USER_*` | The secrets `.kiwi/kiwi.toml` names. |
+
+The Node process also reads:
+
+| Variable | Meaning |
+| --- | --- |
+| `KIWI_DATA_DIR` | Where the SQLite files and, with the filesystem store, the blobs live (required). |
+| `KIWI_COMPONENTS` | The module whose default export is `(env) => components`: the engine binding. |
+| `KIWI_S3_BUCKET`, `KIWI_S3_ENDPOINT`, `KIWI_S3_REGION` (default `auto`), `KIWI_S3_PREFIX` | An S3-compatible bucket instead of the filesystem. |
+| `KIWI_S3_ACCESS_KEY_ID`, `KIWI_S3_SECRET_ACCESS_KEY` | Its credentials. |
+| `KIWI_INTERNAL_HOSTS` | Comma-separated hosts on a private network outbound requests may reach; every other request reaches public addresses only. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | The deployment's own OpenTelemetry collector. |
+
+and takes `--port` (default `8787`) and `--host` (default `127.0.0.1`) for HTTP, or
+`--stdio --principal <id>` (with `--client`, default `cli`) for one person's session over
+stdio.
+
+## Endpoints
+
+| Path | Answers |
+| --- | --- |
+| `/mcp` | MCP over stateless Streamable HTTP, for an OAuth access token or a Kiwi token. |
+| `/authorize`, `/oauth/token`, `/oauth/callback` | OAuth 2.1: authorization (straight to sign-in, for a listed client only), tokens, and the sign-in provider's return. |
+| `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource` | The authorization server's metadata and the resource's (RFC 9728); `scopes_supported` lists the corpus's labels. |
+| `/ingest/<corpus>` | Record ingest, for a Kiwi token with `kiwi:ingest:<corpus>`. |
+| `/connect/signal`, `/connect/verify` | GitHub's signals (from Kiwi Connect, or your own App's webhook) and Connect's proof of key. |
+| `/healthz` | `{"ok": true}`. |
+
+Every path but `/mcp` and `/healthz` is rate-limited per client address, and `/mcp` per
+principal.
+
+## Credentials and scopes
+
+- **OAuth 2.1** for people's agents: PKCE, client metadata documents (CIMD), audience
+  binding to `<origin>/mcp`, rotating refresh tokens. An access token lives an hour; a
+  grant idles out after seven days and ends after thirty. A refresh checks the person and
+  the client against the current governance and the deny-list again. No dynamic client
+  registration; only clients listed in `principals.yaml` authorize.
+- **Kiwi tokens** (`kiwi_<id>_<secret>`) for autonomous agents and clients without OAuth:
+  shown once, stored hashed, scoped, expiring and revocable at once. A person issues their
+  own with `kiwi_token` (1 to 90 days); an admin issues an agent's with `kiwi_admin`
+  (`issue_token`, 1 to 365 days, never with `kiwi:admin`). A token never holds more than
+  the credential that issued it, keeps that credential's client, and never outlives it.
+
+| Scope | Grants |
+| --- | --- |
+| `kiwi:read` | reading whatever the principal and the client may |
+| `kiwi:label:<label>` | reading only content with that label |
+| `kiwi:propose` | `kiwi_propose` |
+| `kiwi:ingest:<corpus>` | writing records to that corpus |
+| `kiwi:admin` | `kiwi_admin`, for an admin through a client listed with `admin: true` |
+
+`kiwi_admin` (`action`): `status`, `issue_token`, `list_tokens`, `revoke_token`, `deny` and
+`allow` (a `subject` of `principal:<id>`, `client:<id>`, `token:<id>` or
+`credential:<grant id>`, for a number of `minutes`), `telemetry` (`pause`, `resume` or
+`replay` a destination; a paused destination's events wait on the bus, and a pause
+expires after 24 hours), `register_client` (`client_name`, `redirect_uris`; answers the client id to
+list), and `connect_audit` (every token Kiwi Connect minted for the deployment, and every
+registration change).
 
 ## Command line
 
-Every command that reads a corpus takes the corpus directory and `--worktree` (the
-working files), `--rev <rev>` (a Git revision; default `HEAD` in a repository) and
-`--packs <dir>` (default `<corpus>/.kiwi/packs`). `serve`, `query`, `export` and `gaps`
-answer from the pack built from the very snapshot their policy is read from, and
-refuse when there is none.
+The `kiwi` CLI (`cargo install --path crates/kiwi-cli`) is for authors and CI. Each
+command takes the corpus directory (default `.`) and:
 
-| Command | Flags |
+| Flag | Meaning |
 | --- | --- |
-| `kiwi build <corpus>` | `--embedder <name>` (`hash` needs no model), `--no-bm25`, `--no-vec`, `--as-of <YYYY-MM-DD>`, `--json` |
-| `kiwi serve <corpus>...` | several corpora federate by namespace (`--rev` with one only); `--embedder`, `--no-bm25`, `--no-vec`; `--principal` (stdio), `--agent` (default `local-agent`); `--packs <dir>` and `--state <dir>` (with several corpora, each corpus uses `<dir>/<namespace>`); `--no-audit`; `--watch` (with `--worktree` rebuilds the working files when one changes; otherwise rebuilds `HEAD` when it or a branch moves, so commits stay what is served; not with `--rev`); `--follow` (never builds: serves the pack each store's `CURRENT` names and every pack a `kiwi build` elsewhere makes current, with its snapshot's policy, on a change to the store, on `SIGHUP` and every 30 seconds; not with `--watch` or `--rev`) |
-| `kiwi serve` over HTTP | `--http <addr>`; one of `--auth-hs256-env <VAR>`, `--auth-rs256-pem <file>`, `--auth-jwks <file>` (key files are re-read when their content changes; each key is taken on its own; an empty set revokes all keys; a missing or broken file keeps the keys and is reported), or `--insecure-principal <user>` (loopback only, the `insecure` channel); `--issuer <url>` (required), `--resource <url>` (the token audience; default `http://<addr>/mcp`), `--allowed-host <host>` (repeatable; default localhost). Stateless: every request is authenticated and answered on its own, with no session to expire or exhaust |
-| `kiwi query <corpus> <tool> [json]` | `--principal` (default `anonymous`), `--agent` (default `cli`) |
-| `kiwi lint <corpus>` | `--json`; exit code 1 on errors |
-| `kiwi policy test <corpus>` | runs `.kiwi/policy.tests.yaml` |
-| `kiwi gaps <corpus>` | `--principal <writer>`, `--state <dir>`, `--limit <n>` (100); shows the queries of askers whose view when they asked the writer may read entirely now |
-| `kiwi export <corpus>` | `--format llms-txt` or `jsonl`, `--principal`, `--agent` (default `cli`) |
-| `kiwi gc <corpus>` | `--keep <n>` (default `packs.keep`) |
-| `kiwi audit verify <file>` | `--anchor <hash>` (the expected last hash, to catch truncation) |
-| `kiwi audit export <file>` | `--since <seq>` (print the records after this sequence number; default 0, all), `--format jsonl` (the default), `--anchor <hash>`; prints the records as sinks receive them, only after the whole chain verifies; exit code 1 and nothing printed otherwise |
-| `kiwi bench [corpus]` | `--questions`, `--principals`, `--embedder`, `--repeat`, `--synthetic <atoms>`, `--keep-synthetic <dir>`, `--rerank <model>`, `--rerank-top-k <n>`, `--json`, `--baseline <file>` (TOML: `[tolerance]` `quality`, `latency`, `latency_floor_ms`; `[modes.<mode>]` `recall_at_5`, `recall_at_10`, `mrr`, `p95_ms`; `[timings]` `full_build_ms`, `reload_ms`, `cold_start_ms`; `[scale]` `build_ms`, `exact_p95_ms`, `bm25_p95_ms`, `vec_p95_ms`; exit code 1 on a result behind it by more than the tolerance) |
-| `kiwi info` | the version and compiled-in plugins |
+| `--worktree` | read the working files instead of the committed tree |
+| `--rev <rev>` | read this Git revision (default `HEAD` in a repository) |
+| `--store <dir>` | the local blob directory (default `<corpus>/.kiwi/build`) |
+| `--as-of <YYYY-MM-DD>` | the date review deadlines are checked against (default the commit's date, or today for a directory) |
+| `--json` | print JSON |
+
+| Command | Does |
+| --- | --- |
+| `kiwi build` | builds the snapshot incrementally into the store |
+| `kiwi lint` | prints the lint findings; exit code 1 on errors |
+| `kiwi check` | checks a snapshot as a pull-request check does: it compiles, its ids are unique, it has no lint errors and the policy passes its tests; exit code 1 otherwise |
+| `kiwi policy test` | runs `.kiwi/policy.tests.yaml` against the policy and `principals.yaml` |
 
 ## Proposals
 
-`kiwi_propose` needs a server of a commit (not `--worktree`, not a `--watch` of the
-working files). Its paths are Markdown files outside `.kiwi/`, never the root
-`README.md`, never through `KIWIOWNERS`, never through a file or onto a directory.
+`kiwi_propose` needs the `kiwi:propose` scope and a deployment with a forge (`connect` or
+`github-app`). It writes a branch and opens a pull request; nothing is written to the main
+branch. Who may propose a change to a section, and who may merge without review, are the
+policy's `propose` and `merge` actions.
 
-A proposal that conflicts with content its author cannot see opens as answered, with
-`owner_review: true` in its record (`.kiwi/state/proposals/<id>.json`) and a notice in
-its commit and pull request. With `forge.kind = "github"` the pull request is created
-as a draft labelled `kiwi:owner-review` (the label is created first if missing) in one
-`gh pr create` call; the owners' reviews are then requested one by one with
-`gh pr edit --add-reviewer`. After a failed create Kiwi looks up the branch's pull
-request (`gh pr view`) before retrying, so it never opens two. **Where drafts are not
-available** (private repositories on GitHub's free plan), the pull request is created
-plain and then labelled: owner review then rests on the label and branch protection
-alone, so the protection below is required, not optional. For review requests, an
-owner written `@user` or `@org/team` (frontmatter `owner:` of the file in conflict,
-else its `KIWIOWNERS` `owner=`) is that GitHub user or team; an e-mail owner cannot be
-requested and is listed in the record's `owner_review_unapplied`, with any step `gh`
-failed. These steps are best effort and never change the answer, so the repository must
-enforce them: protect the base branch so that a pull request labelled
-`kiwi:owner-review` cannot merge (a required status check that fails while the label is
-present, or a ruleset on it) until an owner approves, with CODEOWNERS review required
-for the paths those owners hold.
+Review is binding only when the repository enforces it: protect `main` so that every
+change merges through a pull request, and require CODEOWNERS review for the paths owners
+hold.
 
 ## Audit records
 
-One JSON object per line of `.kiwi/state/audit.log`, one per call and corpus. A field
-marked *optional* is left out when empty or unset, so a record hashes the same
-whichever of them it carries.
+Every call writes one record to its corpus's audit chain; product events are records of
+the same chain. Records are compact JSON, and an optional field is left out when empty,
+so a record hashes the same whichever of them it carries. Batches of records are
+hash-chained in the corpus's audit shard and their Merkle roots anchored by the corpus
+coordinator before the call is answered; anchored batches are archived as NDJSON under
+`telemetry/<corpus>/<shard>/<seq>.ndjson` in the blob store and published to the
+destinations, each record as a CloudEvent whose `id` is the record's SHA-256, with
+`kiwiseq` (the batch, which a replay starts from) and `kiwicorpus`.
 
-| Field | Type | Present |
-| --- | --- | --- |
-| `seq` | integer | always; 1, 2, 3... along the chain |
-| `ts` | string, RFC 3339 UTC to the second | always |
-| `principal`, `agent`, `channel` | string | always (`kiwi`, `kiwi`, `local` on a quarantine record) |
-| `tool` | string | always: `kiwi_map`, `kiwi_search`, `kiwi_read`, `kiwi_trace`, `kiwi_feedback`, `kiwi_propose`, `resource`, or `audit-quarantine` |
-| `snapshot` | string | always (empty on a quarantine record); a pinned snapshot for `resource` |
-| `namespace` | string | when not empty |
-| `call` | string, 32 hex | *optional*; on every call record: the call's id, the same on each corpus's record of one call |
-| `atoms` | array of integers | always; pack uids of `ids`, meaningful in that pack only |
-| `blocked` | integer | always; matches withheld by the policy |
-| `status` | `ok`, `refused` or `failed` | *optional*; on every call record |
-| `ids` | array of strings | *optional*; when not empty: stable ids of the visible atoms returned (search results, map nodes, read atoms, trace nodes, a resource), named by a feedback, or changed by a proposal (edited sections, roots of documents written, set or deleted), distinct, in answer order; unqualified on a federated server |
-| `docs` | array of strings | *optional*; when not empty: the distinct document paths (without `.md`) of `ids` |
-| `results` | integer | *optional*; on an `ok` map, search, read, trace or resource: items returned by the whole call |
-| `tokens` | integer | *optional*; on every call record: tokens of the body the caller received, answer or message, with the budget's tokenizer |
-| `budget` | integer | *optional*; on an `ok` map, search or read: the token budget applied |
-| `latency_ms` | integer | *optional*; on every call record: server time until the record |
-| `queries` | array of strings | *optional*; only with `audit.record_requests` and when the call named any |
-| `reference` | string | *optional*; on a `failed` record: the reference the caller was given |
-| `note` | string | local log only, when there is one: why a proposal was refused or failed, conflicts with hidden content, the cause of a failure; a sink and `kiwi audit export` get `note_mac` (64 hex) instead |
-| `quarantined` | object `{file, bytes, blake3}` | on a quarantine record; a sink gets `{file, mac}` |
-| `prev`, `hash` | string, 64 hex | always |
+A call record (`kind: "call"`, CloudEvent type `kiwi.audit`):
 
-On a federated server each corpus consulted writes its own record with its own `ids`,
-`docs`, `atoms` and `blocked`; `call`, `status`, `results`, `tokens`, `budget`,
-`latency_ms`, `queries` and `reference` describe the whole call and repeat on each. A call
-refused or failed before any corpus answered is recorded in every corpus. Count calls
-across logs by `call`: one call is one id however many corpora recorded it.
+| Field | Present |
+| --- | --- |
+| `v`, `kind`, `ts`, `call`, `corpus` | always; `call` is the call's id |
+| `snapshot` | always: the commit the answer is pinned to, empty when no snapshot was consulted |
+| `principal`, `client`, `credential`, `channel` | always; `credential` is `grant:<id>`, `token:<id>` or `stdio`, `channel` is `oauth`, `token` or `stdio` |
+| `tool`, `status`, `latency_ms` | always; `status` is `ok`, `refused` or `failed` |
+| `ids`, `docs` | the stable ids and document paths of the atoms returned, named or changed; only ever of atoms the caller can see |
+| `results`, `blocked`, `tokens`, `budget` | items returned, matches withheld by the policy (a count only), tokens of the answer, the budget applied |
+| `degraded` | when the answer fell back to lexical search |
+| `queries` | only with `[telemetry] record_requests` |
+| `reference` | on a `failed` call: the reference the caller was given |
+| `reason` | on a `refused` call: why, in a word |
 
-## Over HTTP
-
-The server publishes its protected-resource metadata at
-`/.well-known/oauth-protected-resource` followed by the resource's path
-(`/.well-known/oauth-protected-resource/mcp` for `/mcp`), and its `401` and `403`
-challenges name that URL. Tokens need `kiwi:read` or `kiwi:label:<label>` scopes; `sub`
-is the user and `client_id` (or `azp`) the agent.
+An event record (`kind: "event"`) has `v`, `ts`, `corpus`, `type` (for example
+`kiwi.build.published`, `kiwi.token.expiring`, `kiwi.token.revoked`,
+`kiwi.connect.token_minted`) and `data`. Records never hold content.
 
 ## Pinned citations
 
