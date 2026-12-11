@@ -4,6 +4,8 @@
 //!   memtable changed) is refused as stale, never answered.
 //! - Whatever bytes come back as replies, a step never panics: it asks for more, answers,
 //!   refuses or fails.
+//! - Whatever a caller asks (empty and odd ids, needles, cursors, every budget), a run
+//!   ends in a bounded number of steps.
 
 #![allow(clippy::unwrap_used)]
 
@@ -234,5 +236,132 @@ proptest! {
                 }
             }
         });
+    }
+}
+
+/// The example corpus with a note whose every line is longer than the least budget.
+fn long_lines() -> Repo {
+    let mut repo = acme();
+    let mut text = String::from("# Rollout\n");
+    for i in 0..4 {
+        text.push_str(&format!(
+            "\n## Step {i}\n\n{}\n",
+            format!("Step {i} of the rollout retries the zirconium check. ").repeat(12)
+        ));
+    }
+    repo.set("runbooks/rollout.md", text);
+    repo
+}
+
+/// Request text a caller may send: real ids and needles, empty and odd strings, cursors.
+fn text() -> impl Strategy<Value = String> {
+    prop_oneof![
+        prop::sample::select(vec![
+            String::new(),
+            "ADR-005".to_owned(),
+            "glossary".to_owned(),
+            "adr/".to_owned(),
+            "adr/adr-005-idempotency-keys".to_owned(),
+            "idempotency".to_owned(),
+            "rollout".to_owned(),
+            "zirconium".to_owned(),
+            "a".to_owned(),
+            ":".to_owned(),
+            "x:4294967295".to_owned(),
+            "adr/adr-005-idempotency-keys:1".to_owned(),
+            "\u{0}".to_owned(),
+            "#".to_owned(),
+        ]),
+        "[ -~]{0,24}",
+    ]
+}
+
+/// A request of each tool, with arbitrary fields within the tools' bounds.
+fn request() -> impl Strategy<Value = Tool<'static>> {
+    let budget = prop::option::of(prop::sample::select(vec![50u32, 51, 60, 200, 4_000, 32_000]));
+    prop_oneof![
+        (
+            prop::collection::vec(text(), 0..4),
+            budget.clone(),
+            prop::option::of(1u32..60)
+        )
+            .prop_map(|(queries, budget, limit)| Tool::Search(SearchRequest {
+                queries,
+                budget,
+                limit,
+                ..SearchRequest::default()
+            })),
+        (text(), budget.clone(), any::<bool>(), prop::option::of(text())).prop_map(
+            |(needle, budget, ignore_case, after)| Tool::Search(SearchRequest {
+                literal: Some(needle),
+                budget,
+                ignore_case,
+                after,
+                ..SearchRequest::default()
+            })
+        ),
+        (prop::option::of(text()), prop::option::of(0u8..6), budget.clone())
+            .prop_map(|(scope, depth, budget)| Tool::Map(MapRequest { scope, depth, budget })),
+        (
+            prop::collection::vec(text(), 0..4),
+            budget,
+            prop::option::of(text())
+        )
+            .prop_map(|(ids, budget, after)| Tool::Read(ReadRequest {
+                ids,
+                budget,
+                after,
+                ..ReadRequest::default()
+            })),
+        (text(), prop::option::of(0u8..8)).prop_map(|(id, depth)| Tool::Trace(TraceRequest {
+            id,
+            relation: Some("any".into()),
+            depth,
+            ..TraceRequest::default()
+        })),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES").ok().and_then(|c| c.parse().ok()).map_or(64, |c: u32| c / 4).max(16),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Whatever a caller asks, a run ends with an answer or a refusal, in a bounded number
+    /// of steps, and no step spins.
+    #[test]
+    fn arbitrary_requests_always_end(tool in request()) {
+        thread_local! {
+            // The example corpus, with lines longer than the least budget.
+            static SERVED: Served = serve_layered(&long_lines(), "c1", &Layering {
+                records: &["vision.md"],
+                seed: 7,
+                ..Layering::default()
+            });
+        }
+        SERVED.with(|served| {
+            let view = served.view("alice", "claude-code", "stdio");
+            let corpora = corpora(served, &view);
+            let mut replay = Replay::new();
+            let mut ended = false;
+            for _ in 0..256 {
+                match step(&corpora, &tool, &mut replay) {
+                    Step::Calls(calls) => replay.reply(answer(served, &calls)).unwrap(),
+                    // With the shards' real replies, a run never fails: it answers or
+                    // refuses the request.
+                    Step::Failed(error) => {
+                        prop_assert!(false, "{tool:?} failed: {error}");
+                    }
+                    _ => {
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+            prop_assert!(ended, "{tool:?} did not end");
+            Ok(())
+        })?;
     }
 }
