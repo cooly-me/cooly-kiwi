@@ -54,20 +54,39 @@ export interface MemtableRow {
   readonly body: Uint8Array | null;
   /** The record's embedding (engine bytes), `null` until it is embedded. */
   readonly vector: Uint8Array | null;
+  /**
+   * The compile stamp of the governance the record was compiled under (opaque to the
+   * shard); `null` when none was given.
+   */
+  readonly stamp: string | null;
+  /** The record's source as written (opaque, compressed by the writer); `null` if none. */
+  readonly source: Uint8Array | null;
 }
 
-/** The live memtable, read synchronously from the shard's SQLite. */
+/** What changed in a memtable since a version: rows written, and paths gone from it. */
+export interface MemtableChanges {
+  /** Rows written since, tombstones included, by path. */
+  readonly rows: readonly MemtableRow[];
+  /** Paths removed since (flushed, or compiled under another stamp than the active one). */
+  readonly removed: readonly string[];
+  /** The version these changes bring the reader to. */
+  readonly version: number;
+}
+
+/**
+ * The live memtable, read synchronously from the shard's SQLite. It shows a record only
+ * when it was compiled under the active manifest's stamp: a record compiled under another
+ * governance is left out (fails closed) until it is compiled again. Tombstones always show.
+ */
 export interface MemtableReader {
   get(path: string): MemtableRow | null;
-  /** Every row, ordered by path. */
+  /** Every row shown, ordered by path. */
   scan(): Iterable<MemtableRow>;
   count(): number;
-  /**
-   * Changes whenever the rows change (a write applied, rows flushed), so an engine that
-   * indexed the rows knows when to read them again. It counts within one actor's life: an
-   * engine is opened again whenever the actor is.
-   */
+  /** Moves with every change of the rows, durably: equal versions, equal rows. */
   readonly version: number;
+  /** What changed since `version`, for an engine that indexed the rows then. */
+  changes(version: number): MemtableChanges;
 }
 
 export interface ShardEngineContext {
@@ -142,7 +161,12 @@ export interface ShardClient {
    * older than the active one fails with `superseded` and changes nothing, so a late caller
    * can never move a shard back; the same generation again is a no-op.
    */
-  activate(manifest: string, generation: number, segments: readonly string[]): Promise<ShardStatus>;
+  activate(
+    manifest: string,
+    generation: number,
+    segments: readonly string[],
+    stamp?: string | null,
+  ): Promise<ShardStatus>;
   status(): Promise<ShardStatus>;
   /**
    * Runs an engine operation against the active manifest. Fails with `stale_manifest` when
@@ -190,6 +214,10 @@ export interface ShardStatus {
   readonly segments: readonly string[];
   readonly hydrated: readonly string[];
   readonly memtableRows: number;
+  /** Memtable records compiled under another stamp than the active one: not shown. */
+  readonly memtableStale: number;
+  /** The active manifest's compile stamp, if its activation named one. */
+  readonly stamp: string | null;
   /** Sequence number of the last appended audit batch (0 when none). */
   readonly auditSeq: number;
   readonly auditChain: string;
@@ -202,6 +230,10 @@ export type MemtableWrite =
       readonly version: number;
       readonly body: Uint8Array;
       readonly vector?: Uint8Array | null;
+      /** The compile stamp the body was compiled under. */
+      readonly stamp?: string | null;
+      /** The source as written, kept so the record can be compiled again. */
+      readonly source?: Uint8Array | null;
     }
   | { readonly op: "delete"; readonly path: string; readonly version: number }
   | {
@@ -209,6 +241,14 @@ export type MemtableWrite =
       readonly path: string;
       readonly version: number;
       readonly vector: Uint8Array;
+    }
+  /** The record compiled again (another governance): its body and stamp, same version. */
+  | {
+      readonly op: "restamp";
+      readonly path: string;
+      readonly version: number;
+      readonly body: Uint8Array;
+      readonly stamp: string;
     };
 
 export interface IngestReport {
@@ -229,7 +269,12 @@ export interface FlushedRow {
 export interface ShardOps {
   hydrate: { args: { segments: readonly string[] }; result: HydrateReport };
   activate: {
-    args: { manifest: string; generation: number; segments: readonly string[] };
+    args: {
+      manifest: string;
+      generation: number;
+      segments: readonly string[];
+      stamp?: string | null;
+    };
     result: ShardStatus;
   };
   status: { args: Record<never, never>; result: ShardStatus };
@@ -271,8 +316,9 @@ export class RpcShardClient implements ShardClient {
     manifest: string,
     generation: number,
     segments: readonly string[],
+    stamp: string | null = null,
   ): Promise<ShardStatus> {
-    return this.#call("activate", { manifest, generation, segments });
+    return this.#call("activate", { manifest, generation, segments, stamp });
   }
   status(): Promise<ShardStatus> {
     return this.#call("status", {});
@@ -348,7 +394,21 @@ const SHARD_SCHEMA: readonly Migration[] = Object.freeze([
       "CREATE TABLE audit_records (seq INTEGER NOT NULL, idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (seq, idx)) WITHOUT ROWID",
     ]),
   }),
+  Object.freeze({
+    version: 2,
+    statements: Object.freeze([
+      "ALTER TABLE memtable ADD COLUMN stamp TEXT",
+      "ALTER TABLE memtable ADD COLUMN source BLOB",
+      "ALTER TABLE memtable ADD COLUMN seq INTEGER NOT NULL DEFAULT 0",
+      "CREATE INDEX memtable_seq ON memtable (seq)",
+      "CREATE TABLE memtable_removed (path TEXT PRIMARY KEY, seq INTEGER NOT NULL) WITHOUT ROWID",
+      "CREATE TABLE memtable_clock (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL)",
+      "ALTER TABLE active ADD COLUMN stamp TEXT",
+    ]),
+  }),
 ]);
+
+const ROW_COLUMNS = "path, version, deleted, body, vector, stamp, source";
 
 export class ShardCore {
   readonly #sql: SqlStore;
@@ -365,7 +425,7 @@ export class ShardCore {
     this.#blobs = blobs;
     this.#engines = engines;
     migrate(sql, "kiwi_shard", SHARD_SCHEMA);
-    this.#memtable = new SqlMemtableReader(sql);
+    this.#memtable = new SqlMemtableReader(sql, () => this.#active()?.stamp ?? null);
   }
 
   /** Answers one wire request; a {@link PortError} becomes an error result. */
@@ -378,7 +438,12 @@ export class ShardCore {
         case "hydrate":
           return this.hydrate(request.segments);
         case "activate":
-          return this.activate(request.manifest, request.generation, request.segments);
+          return this.activate(
+            request.manifest,
+            request.generation,
+            request.segments,
+            request.stamp ?? null,
+          );
         case "status":
           return this.status();
         case "query":
@@ -492,13 +557,19 @@ export class ShardCore {
     return head.size;
   }
 
-  activate(manifest: string, generation: number, segments: readonly string[]): ShardStatus {
+  activate(
+    manifest: string,
+    generation: number,
+    segments: readonly string[],
+    stamp: string | null = null,
+  ): ShardStatus {
     assertBlobKey(manifest);
     checkGeneration(generation);
     for (const key of segments) {
       assertBlobKey(key);
     }
     check(new Set(segments).size === segments.length, "segments repeat");
+    check(stamp === null || /^[0-9a-f]{64}$/.test(stamp), "a stamp is 64 hex digits");
     const changed = this.#sql.transaction(() => {
       const active = this.#active();
       if (active !== null && generation < active.generation) {
@@ -523,12 +594,13 @@ export class ShardCore {
         }
       }
       this.#sql.exec(
-        "INSERT INTO active (id, manifest, generation, segments) VALUES (1, ?, ?, ?) " +
+        "INSERT INTO active (id, manifest, generation, segments, stamp) VALUES (1, ?, ?, ?, ?) " +
           "ON CONFLICT (id) DO UPDATE SET manifest = excluded.manifest, " +
-          "generation = excluded.generation, segments = excluded.segments",
+          "generation = excluded.generation, segments = excluded.segments, stamp = excluded.stamp",
         manifest,
         generation,
         JSON.stringify(segments),
+        stamp,
       );
       // Segments still being hydrated (complete = 0) belong to a manifest on its way in.
       const keep = new Set(segments);
@@ -558,6 +630,8 @@ export class ShardCore {
         .exec("SELECT key FROM segments WHERE complete = 1 ORDER BY key")
         .map((row) => asString(row.key)),
       memtableRows: asNumber(this.#sql.exec("SELECT count(*) AS n FROM memtable")[0]?.n),
+      memtableStale: this.#memtable.stale(),
+      stamp: active?.stamp ?? null,
       auditSeq: head.seq,
       auditChain: head.chain,
     };
@@ -654,14 +728,27 @@ export class ShardCore {
         Number.isSafeInteger(write.version) && write.version >= 0,
         "a record version is a non-negative integer",
       );
-      if (write.op === "upsert") {
+      if (write.op === "upsert" || write.op === "restamp") {
         check(write.body.byteLength <= MAX_RECORD_BYTES, "a record body is at most 1 MiB");
+      }
+      if ((write.op === "upsert" && write.stamp != null) || write.op === "restamp") {
+        check(/^[0-9a-f]{64}$/.test(write.stamp ?? ""), "a stamp is 64 hex digits");
+      }
+      if (write.op === "upsert") {
+        check(
+          (write.source?.byteLength ?? 0) <= MAX_RECORD_BYTES,
+          "a record source is at most 1 MiB",
+        );
       }
     }
     const incoming = writes.reduce(
       (sum, write) =>
         sum +
-        (write.op === "upsert" ? write.body.byteLength + (write.vector?.byteLength ?? 0) : 0) +
+        (write.op === "upsert"
+          ? write.body.byteLength +
+            (write.vector?.byteLength ?? 0) +
+            (write.source?.byteLength ?? 0)
+          : 0) +
         (write.op === "vector" ? write.vector.byteLength : 0),
       0,
     );
@@ -681,8 +768,21 @@ export class ShardCore {
         const seenVersion = seen === undefined ? -1 : asNumber(seen.version);
         if (write.op === "vector") {
           const rows = this.#sql.exec(
-            "UPDATE memtable SET vector = ? WHERE path = ? AND version = ? AND deleted = 0 RETURNING path",
+            "UPDATE memtable SET vector = ?, seq = ? WHERE path = ? AND version = ? AND deleted = 0 RETURNING path",
             write.vector,
+            this.#memtable.next(),
+            write.path,
+            write.version,
+          );
+          applied += rows.length;
+          continue;
+        }
+        if (write.op === "restamp") {
+          const rows = this.#sql.exec(
+            "UPDATE memtable SET body = ?, stamp = ?, seq = ? WHERE path = ? AND version = ? AND deleted = 0 RETURNING path",
+            write.body,
+            write.stamp,
+            this.#memtable.next(),
             write.path,
             write.version,
           );
@@ -699,21 +799,24 @@ export class ShardCore {
           write.version,
         );
         this.#sql.exec(
-          "INSERT INTO memtable (path, version, deleted, body, vector) VALUES (?, ?, ?, ?, ?) " +
+          "INSERT INTO memtable (path, version, deleted, body, vector, stamp, source, seq) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
             "ON CONFLICT (path) DO UPDATE SET version = excluded.version, deleted = excluded.deleted, " +
-            "body = excluded.body, vector = excluded.vector",
+            "body = excluded.body, vector = excluded.vector, stamp = excluded.stamp, " +
+            "source = excluded.source, seq = excluded.seq",
           write.path,
           write.version,
           write.op === "delete" ? 1 : 0,
           write.op === "upsert" ? write.body : null,
           write.op === "upsert" ? (write.vector ?? null) : null,
+          write.op === "upsert" ? (write.stamp ?? null) : null,
+          write.op === "upsert" ? (write.source ?? null) : null,
+          this.#memtable.next(),
         );
+        this.#sql.exec("DELETE FROM memtable_removed WHERE path = ?", write.path);
         applied += 1;
       }
     });
-    if (applied > 0) {
-      this.#memtable.changed();
-    }
     return { applied, ignored: writes.length - applied };
   }
 
@@ -721,7 +824,8 @@ export class ShardCore {
   memtableBytes(): number {
     return asNumber(
       this.#sql.exec(
-        "SELECT coalesce(sum(coalesce(length(body), 0) + coalesce(length(vector), 0)), 0) AS n FROM memtable",
+        "SELECT coalesce(sum(coalesce(length(body), 0) + coalesce(length(vector), 0) + " +
+          "coalesce(length(source), 0)), 0) AS n FROM memtable",
       )[0]?.n,
     );
   }
@@ -730,7 +834,7 @@ export class ShardCore {
     check(Number.isInteger(limit) && limit >= 1 && limit <= 1000, "limit is 1 to 1000");
     return this.#sql
       .exec(
-        "SELECT path, version, deleted, body, vector FROM memtable WHERE path > ? ORDER BY path LIMIT ?",
+        `SELECT ${ROW_COLUMNS} FROM memtable WHERE path > ? ORDER BY path LIMIT ?`,
         after ?? "",
         limit,
       )
@@ -749,16 +853,22 @@ export class ShardCore {
         );
       }
       for (const row of rows) {
-        removed += this.#sql.exec(
+        const gone = this.#sql.exec(
           "DELETE FROM memtable WHERE path = ? AND version = ? RETURNING path",
           row.path,
           row.version,
         ).length;
+        if (gone > 0) {
+          this.#sql.exec(
+            "INSERT INTO memtable_removed (path, seq) VALUES (?, ?) " +
+              "ON CONFLICT (path) DO UPDATE SET seq = excluded.seq",
+            row.path,
+            this.#memtable.next(),
+          );
+        }
+        removed += gone;
       }
     });
-    if (removed > 0) {
-      this.#memtable.changed();
-    }
     return removed;
   }
 
@@ -837,8 +947,13 @@ export class ShardCore {
     });
   }
 
-  #active(): { manifest: string; generation: number; segments: string[] } | null {
-    const row = this.#sql.exec("SELECT manifest, generation, segments FROM active")[0];
+  #active(): {
+    manifest: string;
+    generation: number;
+    segments: string[];
+    stamp: string | null;
+  } | null {
+    const row = this.#sql.exec("SELECT manifest, generation, segments, stamp FROM active")[0];
     if (row === undefined) {
       return null;
     }
@@ -846,6 +961,7 @@ export class ShardCore {
       manifest: asString(row.manifest),
       generation: asNumber(row.generation),
       segments: JSON.parse(asString(row.segments)) as string[],
+      stamp: row.stamp === null || row.stamp === undefined ? null : asString(row.stamp),
     };
   }
 
@@ -873,6 +989,8 @@ function memtableRow(row: SqlRow): MemtableRow {
     deleted: row.deleted === 1,
     body: row.body === null ? null : asBytes(row.body),
     vector: row.vector === null ? null : asBytes(row.vector),
+    stamp: row.stamp === null || row.stamp === undefined ? null : asString(row.stamp),
+    source: row.source === null || row.source === undefined ? null : asBytes(row.source),
   };
 }
 
@@ -947,36 +1065,52 @@ class SqlBlockSource implements BlockSource {
 }
 
 class SqlMemtableReader implements MemtableReader {
-  #version = 0;
-
-  constructor(readonly sql: SqlStore) {}
+  constructor(
+    readonly sql: SqlStore,
+    /** The active manifest's stamp: a record compiled under another is not shown. */
+    readonly stamp: () => string | null,
+  ) {}
 
   get version(): number {
-    return this.#version;
+    return asNumber(this.sql.exec("SELECT seq FROM memtable_clock")[0]?.seq ?? 0);
   }
 
-  /** Called by the actor after every change of the rows. */
-  changed(): void {
-    this.#version += 1;
+  /** The next version, taken by a change of a row. */
+  next(): number {
+    const seq = this.version + 1;
+    this.sql.exec(
+      "INSERT INTO memtable_clock (id, seq) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET seq = excluded.seq",
+      seq,
+    );
+    return seq;
+  }
+
+  /** Whether a row shows under the active stamp: tombstones always, records on a match. */
+  #shown(row: MemtableRow): boolean {
+    return row.deleted || row.stamp === this.stamp();
   }
 
   get(path: string): MemtableRow | null {
-    const row = this.sql.exec(
-      "SELECT path, version, deleted, body, vector FROM memtable WHERE path = ?",
-      path,
-    )[0];
-    return row === undefined ? null : memtableRow(row);
+    const row = this.sql.exec(`SELECT ${ROW_COLUMNS} FROM memtable WHERE path = ?`, path)[0];
+    if (row === undefined) {
+      return null;
+    }
+    const decoded = memtableRow(row);
+    return this.#shown(decoded) ? decoded : null;
   }
 
   *scan(): Iterable<MemtableRow> {
     let after = "";
     for (;;) {
       const rows = this.sql.exec(
-        "SELECT path, version, deleted, body, vector FROM memtable WHERE path > ? ORDER BY path LIMIT 256",
+        `SELECT ${ROW_COLUMNS} FROM memtable WHERE path > ? ORDER BY path LIMIT 256`,
         after,
       );
       for (const row of rows) {
-        yield memtableRow(row);
+        const decoded = memtableRow(row);
+        if (this.#shown(decoded)) {
+          yield decoded;
+        }
       }
       const last = rows.at(-1);
       if (last === undefined || rows.length < 256) {
@@ -987,6 +1121,46 @@ class SqlMemtableReader implements MemtableReader {
   }
 
   count(): number {
-    return asNumber(this.sql.exec("SELECT count(*) AS n FROM memtable")[0]?.n);
+    const stamp = this.stamp();
+    return asNumber(
+      this.sql.exec("SELECT count(*) AS n FROM memtable WHERE deleted = 1 OR stamp IS ?", stamp)[0]
+        ?.n,
+    );
+  }
+
+  /** Records not shown: compiled under another stamp than the active one. */
+  stale(): number {
+    return asNumber(
+      this.sql.exec(
+        "SELECT count(*) AS n FROM memtable WHERE deleted = 0 AND stamp IS NOT ?",
+        this.stamp(),
+      )[0]?.n,
+    );
+  }
+
+  changes(version: number): MemtableChanges {
+    const now = this.version;
+    const rows: MemtableRow[] = [];
+    const removed: string[] = [];
+    for (const row of this.sql.exec(
+      `SELECT ${ROW_COLUMNS} FROM memtable WHERE seq > ? ORDER BY path`,
+      version,
+    )) {
+      const decoded = memtableRow(row);
+      if (this.#shown(decoded)) {
+        rows.push(decoded);
+      } else {
+        removed.push(decoded.path);
+      }
+    }
+    for (const row of this.sql.exec(
+      "SELECT path FROM memtable_removed WHERE seq > ? ORDER BY path",
+      version,
+    )) {
+      removed.push(asString(row.path));
+    }
+    // The reader's one engine has what came before: it is not asked for again.
+    this.sql.exec("DELETE FROM memtable_removed WHERE seq <= ?", version);
+    return { rows, removed, version: now };
   }
 }

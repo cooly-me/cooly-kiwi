@@ -58,6 +58,8 @@ export function describeShardHost(
         segments: [],
         hydrated: [],
         memtableRows: 0,
+        memtableStale: 0,
+        stamp: null,
         auditSeq: 0,
         auditChain: GENESIS_CHAIN,
       });
@@ -309,6 +311,61 @@ export function describeShardHost(
         Array.from({ length: 4 }, (_, n) => ({ path: `big/${n + 1}`, version: 1 })),
       );
       expect(await shard.ingest([write(8)])).toEqual({ applied: 1, ignored: 0 });
+    });
+
+    it("shows only records compiled under the active stamp, and tells an engine what changed", async () => {
+      const { harness, shard } = await setup();
+      const stamp = (n: number) => n.toString(16).padStart(64, "0");
+      const seg = await segment(harness.blobs, 1);
+      await shard.hydrate([seg.key]);
+      await shard.activate("manifests/s1", 1, [seg.key], stamp(1));
+      const shown = async () =>
+        (
+          parse(await shard.query("manifests/s1", "memtable", new Uint8Array())) as {
+            path: string;
+          }[]
+        ).map((row) => row.path);
+      const changes = async (since: number) =>
+        parse(await shard.query("manifests/s1", "memtable_changes", json({ since }))) as {
+          rows: [string, number, boolean][];
+          removed: string[];
+          version: number;
+        };
+      const start = (await changes(0)).version;
+      await shard.ingest([
+        {
+          op: "upsert",
+          path: "r/a",
+          version: 1,
+          body: utf8("a"),
+          stamp: stamp(1),
+          source: utf8("A"),
+        },
+        { op: "upsert", path: "r/b", version: 1, body: utf8("b"), stamp: stamp(2) },
+        { op: "upsert", path: "r/c", version: 1, body: utf8("c") },
+        { op: "delete", path: "r/d", version: 1 },
+      ]);
+      // A record compiled under another stamp (or none) fails closed; a tombstone shows.
+      expect(await shown()).toEqual(["r/a", "r/d"]);
+      expect(await shard.status()).toMatchObject({ memtableStale: 2, stamp: stamp(1) });
+      const first = await changes(start);
+      expect(first.rows.map(([path]) => path)).toEqual(["r/a", "r/d"]);
+      expect(first.removed.sort()).toEqual(["r/b", "r/c"]);
+      // Compiled again under the active stamp, a record shows; flushed, it is removed.
+      await shard.ingest([
+        { op: "restamp", path: "r/b", version: 1, body: utf8("b2"), stamp: stamp(1) },
+      ]);
+      const second = await changes(first.version);
+      expect(second.rows.map(([path]) => path)).toEqual(["r/b"]);
+      expect(second.removed).toEqual([]);
+      await shard.markFlushed(1, [{ path: "r/a", version: 1 }]);
+      const third = await changes(second.version);
+      expect(third).toMatchObject({ rows: [], removed: ["r/a"] });
+      expect(await changes(third.version)).toMatchObject({ rows: [], removed: [] });
+      const rows = await shard.memtable(null, 10);
+      expect(rows.find((row) => row.path === "r/a")).toBeUndefined();
+      expect(rows.find((row) => row.path === "r/b")?.stamp).toBe(stamp(1));
+      expect(await shown()).toEqual(["r/b", "r/d"]);
     });
 
     it("pages the memtable and drops only rows flushed at their current version", async () => {
