@@ -9,7 +9,7 @@ use kiwi_core::codec::Reader;
 use kiwi_core::codec::Writer;
 use kiwi_core::manifest::ClassStats;
 use kiwi_core::{ClassId, ContentId, KiwiError, Result};
-use kiwi_index::{Analyzer, SegmentReader, build_segment};
+use kiwi_index::{Analyzer, IndexedDoc, SegmentReader, build_segment};
 
 use super::{Held, MEMTABLE_SEGMENT, MemDoc, Memtable, ShardEngine};
 use crate::assemble::{CompiledInput, VectorSource, Vectoring, doc_stats, index_doc};
@@ -59,12 +59,30 @@ fn parse_vectors(bytes: &[u8], into: &mut BTreeMap<[u8; 32], Vec<f32>>) -> Resul
     Ok(())
 }
 
+/// One memtable row as a shard holds it between changes: its record indexed once.
+#[derive(Debug, Clone)]
+pub(super) struct HeldRow {
+    version: u64,
+    deleted: bool,
+    has_vector: bool,
+    doc: Option<IndexedDoc>,
+}
+
 impl ShardEngine {
     /// Replaces this shard's memtable with `rows` (one per path, as the host's reader
     /// scans them), indexing every record into a segment held in memory. The host calls
-    /// it whenever its memtable changes; a run that saw another state is refused as
-    /// stale.
+    /// it when it opens the engine, then [`apply_memtable`](Self::apply_memtable) with what
+    /// changed; a run that saw another state is refused as stale.
     pub fn set_memtable(&mut self, rows: &[MemtableRow]) -> Result<()> {
+        self.mem_rows.clear();
+        self.apply_memtable(rows, &[])
+    }
+
+    /// Applies what changed in the memtable since the host last told this shard: `rows`
+    /// written (added or replaced, tombstones included) and the paths `removed` from it.
+    /// Only those records are indexed; the memtable is then exactly what
+    /// [`set_memtable`](Self::set_memtable) would make of all its rows.
+    pub fn apply_memtable(&mut self, rows: &[MemtableRow], removed: &[String]) -> Result<()> {
         let manifest = &self.snapshot.manifest;
         let governance = Governance::parse(manifest.governance.clone())
             .map_err(|e| KiwiError::Corrupt(format!("the snapshot's governance: {e}")))?;
@@ -74,47 +92,64 @@ impl ShardEngine {
             dims: e.dims,
             network: e.network,
         });
-        let mut rows: Vec<&MemtableRow> = rows.iter().collect();
-        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        for path in removed {
+            self.mem_rows.remove(path);
+        }
+        let mut analyzer = Analyzer::new();
+        for row in rows {
+            let doc = match (&row.body, row.deleted) {
+                (Some(body), false) => {
+                    let mut vectors = BTreeMap::new();
+                    if let Some(bytes) = &row.vector {
+                        parse_vectors(bytes, &mut vectors)?;
+                    }
+                    let vectors = RowVectors(vectors);
+                    let vectoring = Vectoring::new(embedder.as_ref(), &governance, &vectors);
+                    let doc = CompiledDoc::decode(body)
+                        .map_err(|e| KiwiError::Corrupt(format!("a memtable row: {e}")))?;
+                    let input = CompiledInput {
+                        doc,
+                        blob: format!("record:{}", row.version),
+                        key: format!("record:{}:{}", row.path, row.version),
+                    };
+                    let (indexed, _) = index_doc(&input, &vectoring, &mut analyzer)
+                        .map_err(|e| KiwiError::Corrupt(format!("a memtable row: {e}")))?;
+                    Some(indexed)
+                }
+                _ => None,
+            };
+            self.mem_rows.insert(
+                row.path.clone(),
+                HeldRow {
+                    version: row.version,
+                    deleted: row.deleted,
+                    has_vector: row.vector.is_some(),
+                    doc,
+                },
+            );
+        }
+        self.index_memtable()
+    }
+
+    /// Builds the memtable's segment and overlay from the rows held.
+    fn index_memtable(&mut self) -> Result<()> {
+        let manifest = &self.snapshot.manifest;
         let mut version = Writer::new();
         version.str("kiwi-memtable-1");
-        let mut vectors = BTreeMap::new();
-        let mut inputs = Vec::new();
         let mut replaces = Vec::new();
-        for row in &rows {
-            version.str(&row.path);
+        let mut docs: Vec<IndexedDoc> = Vec::new();
+        for (path, row) in &self.mem_rows {
+            version.str(path);
             version.u64(row.version);
             version.bool(row.deleted);
-            version.bool(row.vector.is_some());
-            let path = row.path.strip_suffix(".md").unwrap_or(&row.path);
-            if let Ok(index) = manifest.docs.binary_search_by(|d| d.path.as_str().cmp(path)) {
+            version.bool(row.has_vector);
+            let doc_path = path.strip_suffix(".md").unwrap_or(path);
+            if let Ok(index) = manifest.docs.binary_search_by(|d| d.path.as_str().cmp(doc_path)) {
                 replaces.push(index as u32);
             }
-            if row.deleted {
-                continue;
+            if let Some(doc) = &row.doc {
+                docs.push(doc.clone());
             }
-            let Some(body) = &row.body else {
-                continue;
-            };
-            if let Some(bytes) = &row.vector {
-                parse_vectors(bytes, &mut vectors)?;
-            }
-            let doc =
-                CompiledDoc::decode(body).map_err(|e| KiwiError::Corrupt(format!("a memtable row: {e}")))?;
-            inputs.push(CompiledInput {
-                doc,
-                blob: format!("record:{}", row.version),
-                key: format!("record:{}:{}", row.path, row.version),
-            });
-        }
-        let vectors = RowVectors(vectors);
-        let vectoring = Vectoring::new(embedder.as_ref(), &governance, &vectors);
-        let mut analyzer = Analyzer::new();
-        let mut docs = Vec::with_capacity(inputs.len());
-        for input in &inputs {
-            let (indexed, _) = index_doc(input, &vectoring, &mut analyzer)
-                .map_err(|e| KiwiError::Corrupt(format!("a memtable row: {e}")))?;
-            docs.push(indexed);
         }
         docs.sort_by(|a, b| a.path.cmp(&b.path));
         let version = kiwi_core::ids::hex(&blake3::hash(&version.into_bytes()).as_bytes()[..16]);

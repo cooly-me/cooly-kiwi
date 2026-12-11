@@ -154,3 +154,57 @@ fn a_record_replaces_and_a_delete_removes_snapshot_documents() {
     let answer = ask(&[&served], std::slice::from_ref(&alice), &search("tide table"));
     assert!(!answer.contains("REC-3"), "{answer}");
 }
+
+#[test]
+fn changes_applied_by_delta_answer_as_the_whole_memtable_set_at_once() {
+    let repo = repo();
+    let one = record(
+        &repo,
+        "records/r1.md",
+        "# One\n\nThe payments ledger keeps keys.\n",
+        1,
+    );
+    let two = record(&repo, "records/r2.md", "# Two\n\nThe ledger retries twice.\n", 1);
+    let two_again = record(&repo, "records/r2.md", "# Two\n\nThe ledger retries thrice.\n", 2);
+    let three = record(
+        &repo,
+        "records/r3.md",
+        "# Three\n\nA ledger of harbour weather.\n",
+        1,
+    );
+    let gone = kiwi_engine::query::shard::MemtableRow {
+        path: "notes/plain.md".into(),
+        version: 4,
+        deleted: true,
+        body: None,
+        vector: None,
+    };
+    // By deltas: two rows, then one replaced, one added, one removed and a tombstone.
+    let mut delta = served(&repo, &[one.clone(), two.clone()]);
+    delta.shards[0]
+        .apply_memtable(
+            &[two_again.clone(), three.clone(), gone.clone()],
+            &["records/r1.md".into()],
+        )
+        .unwrap();
+    // At once: the rows the memtable holds after those changes.
+    let whole = served(&repo, &[two_again, three, gone]);
+    let alice = whole.view("alice", "cli", "stdio");
+    for tool in [
+        search("ledger"),
+        search("weather harbour"),
+        read("records/r2"),
+        Tool::Map(MapRequest::default()),
+    ] {
+        assert_eq!(
+            ask(&[&delta], std::slice::from_ref(&alice), &tool),
+            ask(&[&whole], std::slice::from_ref(&alice), &tool)
+        );
+    }
+    let answer = ask(&[&delta], std::slice::from_ref(&alice), &search("ledger"));
+    assert!(
+        answer.contains("thrice") || answer.contains("records/r2"),
+        "{answer}"
+    );
+    assert!(!answer.contains("records/r1"), "{answer}");
+}

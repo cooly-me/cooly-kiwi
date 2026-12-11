@@ -126,6 +126,43 @@ mod bindings {
         }
     }
 
+    /// Memtable rows from JavaScript objects `{path, version, deleted, body?, vector?}`.
+    fn memtable_rows(rows: &Array) -> Result<Vec<kiwi_engine::query::shard::MemtableRow>, JsError> {
+        let field = |row: &JsValue, name: &str| {
+            js_sys::Reflect::get(row, &JsValue::from_str(name))
+                .map_err(|_| JsError::new(&format!("a memtable row has no `{name}`")))
+        };
+        let bytes = |value: JsValue, name: &str| -> Result<Option<Vec<u8>>, JsError> {
+            if value.is_undefined() || value.is_null() {
+                return Ok(None);
+            }
+            value
+                .dyn_into::<Uint8Array>()
+                .map(|b| Some(b.to_vec()))
+                .map_err(|_| JsError::new(&format!("a memtable row's `{name}` must be a Uint8Array")))
+        };
+        let mut out = Vec::with_capacity(rows.length() as usize);
+        for row in rows.iter() {
+            let path = field(&row, "path")?
+                .as_string()
+                .ok_or_else(|| JsError::new("a memtable row's `path` must be a string"))?;
+            let version = field(&row, "version")?;
+            let version = match version.as_f64() {
+                Some(v) if v >= 0.0 && v.fract() == 0.0 && v <= 9_007_199_254_740_991.0 => v as u64,
+                _ => u64::try_from(js_sys::BigInt::from(version))
+                    .map_err(|_| JsError::new("a memtable row's `version` must be a whole number"))?,
+            };
+            out.push(kiwi_engine::query::shard::MemtableRow {
+                path,
+                version,
+                deleted: field(&row, "deleted")?.is_truthy(),
+                body: bytes(field(&row, "body")?, "body")?,
+                vector: bytes(field(&row, "vector")?, "vector")?,
+            });
+        }
+        Ok(out)
+    }
+
     /// One shard's engine over the segments it holds of one snapshot.
     #[wasm_bindgen]
     pub struct ShardEngine(kiwi_engine::query::ShardEngine);
@@ -161,40 +198,20 @@ mod bindings {
         /// u32 LE][dims × f32 LE]` records).
         #[wasm_bindgen(js_name = setMemtable)]
         pub fn set_memtable(&mut self, rows: Array) -> Result<(), JsError> {
-            let field = |row: &JsValue, name: &str| {
-                js_sys::Reflect::get(row, &JsValue::from_str(name))
-                    .map_err(|_| JsError::new(&format!("a memtable row has no `{name}`")))
-            };
-            let bytes = |value: JsValue, name: &str| -> Result<Option<Vec<u8>>, JsError> {
-                if value.is_undefined() || value.is_null() {
-                    return Ok(None);
-                }
-                value
-                    .dyn_into::<Uint8Array>()
-                    .map(|b| Some(b.to_vec()))
-                    .map_err(|_| JsError::new(&format!("a memtable row's `{name}` must be a Uint8Array")))
-            };
-            let mut out = Vec::with_capacity(rows.length() as usize);
-            for row in rows.iter() {
-                let path = field(&row, "path")?
-                    .as_string()
-                    .ok_or_else(|| JsError::new("a memtable row's `path` must be a string"))?;
-                let version = field(&row, "version")?;
-                let version = match version.as_f64() {
-                    Some(v) if v >= 0.0 && v.fract() == 0.0 && v <= 9_007_199_254_740_991.0 => v as u64,
-                    _ => u64::try_from(js_sys::BigInt::from(version))
-                        .map_err(|_| JsError::new("a memtable row's `version` must be a whole number"))?,
-                };
-                out.push(kiwi_engine::query::shard::MemtableRow {
-                    path,
-                    version,
-                    deleted: field(&row, "deleted")?.is_truthy(),
-                    body: bytes(field(&row, "body")?, "body")?,
-                    vector: bytes(field(&row, "vector")?, "vector")?,
-                });
-            }
+            let rows = memtable_rows(&rows)?;
             self.0
-                .set_memtable(&out)
+                .set_memtable(&rows)
+                .map_err(|e| JsError::new(&e.to_string()))
+        }
+
+        /// Applies what changed in the memtable since it was last set or applied: the
+        /// `rows` written (in `setMemtable`'s shape) and the paths `removed`. Only those
+        /// records are indexed again.
+        #[wasm_bindgen(js_name = applyMemtable)]
+        pub fn apply_memtable(&mut self, rows: Array, removed: Vec<String>) -> Result<(), JsError> {
+            let rows = memtable_rows(&rows)?;
+            self.0
+                .apply_memtable(&rows, &removed)
                 .map_err(|e| JsError::new(&e.to_string()))
         }
 
