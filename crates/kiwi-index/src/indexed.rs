@@ -14,7 +14,7 @@ use kiwi_core::model::{AccessDecl, GlossaryDef, Meta, SymEdge, Tokens};
 use kiwi_core::segment::FIELDS;
 use kiwi_core::text;
 
-use crate::analyzer::Analyzer;
+use crate::analyzer::{Analyzer, is_vietnamese};
 use crate::vectors::Quantized;
 
 /// One document, ready to be written into a segment.
@@ -157,16 +157,20 @@ pub fn derive_atom(analyzer: &mut Analyzer, base: AtomBase, vector: Option<Quant
 }
 
 /// Analyses the four BM25F fields of an atom: its terms with their frequency per
-/// field, sorted by term then field, and the number of terms of each field.
+/// field, sorted by term then field, and the number of main terms of each field. An
+/// atom whose text is Vietnamese ([`is_vietnamese`]) also gets its syllable bigrams.
 pub fn analyze_fields(
     analyzer: &mut Analyzer,
     fields: [&str; FIELDS],
 ) -> (Vec<(String, u8, u32)>, [u32; FIELDS]) {
     let mut counts: BTreeMap<(String, u8), u32> = BTreeMap::new();
     let mut lengths = [0u32; FIELDS];
+    let bigrams = fields.iter().any(|text| is_vietnamese(text));
     for (field, text) in fields.iter().enumerate() {
-        analyzer.terms(text, |term| {
-            lengths[field] += 1;
+        analyzer.index_terms(text, bigrams, |term, counted| {
+            if counted {
+                lengths[field] += 1;
+            }
             *counts.entry((term.to_owned(), field as u8)).or_insert(0) += 1;
         });
     }

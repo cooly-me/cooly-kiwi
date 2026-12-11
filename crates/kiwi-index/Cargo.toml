@@ -13,6 +13,7 @@ keywords.workspace = true
 kiwi-core.workspace = true
 blake3.workspace = true
 frostem.workspace = true
+unicode-normalization.workspace = true
 
 [lints]
 workspace = true
