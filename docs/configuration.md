@@ -11,98 +11,62 @@ rule is what it is.
 | Path | Holds |
 | --- | --- |
 | `.kiwi/kiwi.toml` | the configuration below (every key optional) |
-| `.kiwi/policy.cedar` | the Cedar policy (`governance.policy`) |
-| `.kiwi/policy.tests.yaml` | its unit tests, run by `kiwi policy test` (`governance.policy_tests`) |
-| `.kiwi/principals.yaml` | users, groups and agents (`governance.principals`) |
+| `.kiwi/policy.cedar` | the Cedar policy |
+| `.kiwi/policy.tests.yaml` | its unit tests, run by `kiwi policy test` and `kiwi check` |
+| `.kiwi/principals.yaml` | people, agents, clients and admins |
 | `KIWIOWNERS` | access and default owner by path |
-| `.kiwi/packs/` | built packs, `CURRENT` and `index.json` |
-| `.kiwi/state/` | `audit.log`, its note key `audit.log.key` (mode 600; a looser key stops the server), `feedback.jsonl`, proposals |
+| `.kiwi/build/` | the `kiwi` CLI's local blob directory: segments, manifests, the compile cache and `HEAD` (keep it out of the repository) |
 
-Kiwi creates `.kiwi/packs/` and `.kiwi/state/` with a `.gitignore` of `*` (unless one is
-there), so packs, logs and keys never reach the corpus's repository and no file of the
-corpus is changed.
+These five governance files are carried, as bytes, by every snapshot built from them.
 
 Section bodies are read with LF line endings whatever the file uses, so texts, hashes
 and paragraph checks are the same for LF and CRLF files.
 
 ## `.kiwi/kiwi.toml`
 
+The engine reads two tables; `[retrieval]`, `[signin]`, `[telemetry]` and `[records]`
+belong to the server, which validates them. Any other key is an error.
+
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `namespace` | `default` | The corpus's name; ids carry it (`ns:id`) when a server federates several corpora. 1-63 lowercase letters, digits, `-` or `_`; `code` is reserved. |
+| `corpus.namespace` | `default` | The corpus's name; ids carry it (`ns:id`) when a server federates several corpora. 1-63 lowercase letters, digits, `-` or `_`; `code` is reserved. |
 | `atoms.min_tokens` | `50` | Sections below this merge into their parent (same access only). |
-| `atoms.max_tokens` | `800` | Sections above this split at paragraphs. |
-| `governance.hidden` | `invisible` | `invisible`: a hidden id answers like an absent one. `stub`: answers carry a `redacted` count and stubs naming the owner to ask. |
-| `governance.bm25_stats` | `strict` | `strict`: BM25 statistics over the caller's view only. `global`: over the whole corpus (hidden terms can shift scores). |
-| `governance.policy` | `.kiwi/policy.cedar` | The policy file. |
-| `governance.policy_tests` | `.kiwi/policy.tests.yaml` | The policy tests. |
-| `governance.principals` | `.kiwi/principals.yaml` | The principal directory. |
-| `map.budget` | `4000` | Tokens of a `kiwi_map` answer when the request names none (50-32,000): the titles of about 150 documents. |
-| `search.budget` | `1000` | Tokens for each query of a `kiwi_search` when the request names none (50-32,000): ten results with their abstracts. The answer gets this times its number of queries, at most 32,000. |
-| `search.limit` | `10` | Results for each query before the budget cut when the request names none (at most 50). Each query also keeps its own best three, whatever the others rank. |
-| `read.budget` | `12000` | Tokens of text of a `kiwi_read` answer when the request names none (50-32,000): a few long documents whole, under the 25,000-token tool-output ceiling of common MCP clients. |
-| `packs.keep` | `10` | Packs kept after each build, the current one included; older pinned citations stop resolving once their pack goes. |
-| `forge.kind` | `local` | `local`: a branch and a proposal record. `github`: push the branch and open a pull request with `gh`. |
-| `forge.remote` | `origin` | The remote `github` pushes to. |
-| `forge.base` | `main` | The base branch of pull requests. |
-| `plugins.bm25.enabled` | `true` | Build and use the BM25 segment. |
-| `plugins.vec.enabled` | `false` | Build and use the vector segment. |
-| `plugins.vec.embedder` | `fastembed` | `fastembed` (a local ONNX model), `openai` (an OpenAI-compatible API) or `hash` (no model). |
-| `plugins.vec.model` | `multilingual-e5-small` with `fastembed` | Local: `multilingual-e5-small`, `bge-small-en-v1.5`, `all-minilm-l6-v2`. Required with `openai`. |
-| `plugins.vec.url` | none | `openai`: the API base URL (https, or http on loopback). |
-| `plugins.vec.api_key_env` | none | `openai`: the variable holding the key; it must be listed in `KIWI_SECRET_ENV`. |
-| `plugins.vec.dimensions` | none | `openai`: dimensions to ask for (vectors are kept at 384). |
-| `plugins.vec.batch_size` | `64` | `openai`: texts per request. |
-| `plugins.vec.timeout_ms` | `30000` | `openai`: limit for one request. |
-| `plugins.vec.retries` | `4` | `openai`: retries of a failed request. |
-| `plugins.vec.query_prefix`, `passage_prefix` | empty | `openai`: prefixes (`query: ` / `passage: ` for E5 models). |
-| `plugins.rerank.enabled` | `false` | Rerank the top of every search. |
-| `plugins.rerank.backend` | `local` | `local` (an ONNX cross-encoder) or `http`. |
-| `plugins.rerank.model` | `jina-reranker-v2-base-multilingual` locally | Local: also `bge-reranker-base`, `bge-reranker-v2-m3`, `jina-reranker-v1-turbo-en`; `http`: the model name sent with `cohere`. |
-| `plugins.rerank.url` | none | `http`: the endpoint. |
-| `plugins.rerank.format` | `cohere` | `http`: `cohere` (Cohere, Jina, Voyage, vLLM, Infinity) or `tei`. |
-| `plugins.rerank.api_key_env` | none | `http`: the variable holding a bearer token; listed in `KIWI_SECRET_ENV`. |
-| `plugins.rerank.top_k` | 10 local, 20 `http` | Results reranked from the top. |
-| `plugins.rerank.timeout_ms` | `2000` | Limit for one rerank; past it the fused order stands. |
-| `plugins.wasm.components` | none | `[{ name = "…", path = "…" }]`: WebAssembly plugins, governed as `plugin:<name>`. |
-| `audit.record_requests` | `false` | Write what callers asked for into each record's `queries` (search queries, read ids, a map scope, a trace id, a feedback query, the sections and paths a proposal names, a resource URI; each cut to 2,000 characters, at most 50), for the local log and every sink. Query text can be personal or confidential in itself; leave it off unless the log and its sinks may hold it. Contents, rationales, filters and notes are never recorded. |
-| `audit.sinks` | none | `[[audit.sinks]]` tables, below. |
+| `atoms.max_tokens` | `800` | Sections above this split at paragraphs (at least 64, above `min_tokens`). |
 
-`[[audit.sinks]]`: copies of every audit record (a record's `note` is replaced by
-`note_mac`, a keyed BLAKE3 under `audit.log.key`; a quarantine record's hash and length
-of the torn bytes by `quarantined.mac`).
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `kind` | required | `stdout`, `stderr`, `http` or `syslog` (`stdout` is refused over stdio). |
-| `url` | none | `http`: the collector (https, or http on loopback). |
-| `bearer_env` | none | `http`: the variable holding a bearer token; listed in `KIWI_SECRET_ENV`. |
-| `batch` | `100` | `http`: records per request (1-10,000). |
-| `flush_ms` | `1000` | `http`: the longest a record waits for its batch (10-600,000). |
-| `timeout_ms` | `5000` | `http`: limit for one request (100-600,000). |
-| `retries` | `5` | `http`: retries of a failed batch (at most 20). |
-| `queue` | `10000` | Records held while the sink is slow or down, then dropped and counted (1-1,000,000). |
-| `address` | none | `syslog`: `udp://host:port` or `unix:///dev/log`. |
-| `facility` | `local0` | `syslog`: `local0`-`local7`, `user` or `auth`. |
+A change to `[atoms]` changes every compile key, so it rebuilds every document; a change
+to the server's tables compiles nothing.
 
 ## `.kiwi/principals.yaml`
 
 ```yaml
-users:
+principals:
   - id: alice                   # the Cedar principal Kiwi::User::"alice"
-    name: Alice (engineering)   # display name (commit author of her proposals)
+    name: Alice (engineering)   # display name
     groups: [eng, staff]        # each a Cedar parent Kiwi::Group::"<group>"
-    emails: [alice@acme.test]   # matched against `git config user.email` over stdio
-agents:                         # an allow-list of agents (MCP clients)
-  - id: claude-code             # no `labels`: no limit beyond the user's own
+    sso: true                   # may sign in
+    github: 583231              # GitHub's numeric user id
+    emails: [alice@acme.test]   # verified e-mails she signs in with
+  - id: release-bot
+    kind: agent                 # an autonomous agent, holding an agent token
+    owner: alice                # the person answerable for it (required)
+    groups: [eng]
+clients:                        # an allow-list of clients (MCP client software)
+  - id: claude-code             # a pre-registered id or a CIMD URL; no `labels`: no limit
   - id: summarizer
-    labels: [public, internal]  # the most this agent reads for anyone
-default_agent:
-  labels: []                    # an unlisted agent, or a token naming no client
+    labels: [public, internal]  # the most this client reads for anyone
+default_client:
+  labels: []                    # a client not listed, or a credential naming none
+dynamic:
+  labels: []                    # dynamically registered clients
+admins: [alice]                 # people who administer the deployment
 ```
 
-`(unidentified)` is reserved: it is the agent of a token that names no client, and
-always gets `default_agent`.
+A person signs in only with `sso: true`, matched by GitHub id or a verified e-mail; an
+agent never signs in (no `sso`, `github` or `emails`) and its `owner` must be a person
+listed here. Ids, GitHub ids and e-mails are unique; `plugin:` ids are reserved for
+plugins, and `(unidentified)`, `(dynamic)` and `plugin` for clients. Cedar sees each
+principal as a `Kiwi::User` with `groups` and `kind` (`person`, `agent`, or `unknown`
+for an id not listed), and a context with the `client` and the `channel`.
 
 ## `KIWIOWNERS`
 

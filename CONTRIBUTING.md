@@ -7,55 +7,41 @@ design arguments. For a larger change, open an issue first to agree on the appro
 
 ## Development
 
-Requirements: Rust 1.95 or newer (wasmtime 48 needs it), Git, and for the
-example WebAssembly plugin the `wasm32-unknown-unknown` target.
+Requirements: Rust 1.95 or newer with the `wasm32-unknown-unknown` target, and Git.
 
 ```sh
-cargo build                          # every plugin and backend compiled in
-cargo build --no-default-features    # navigation only (map, read, exact lookups)
-cargo test --all-features            # unit, integration, leak, federation and MCP tests
-cargo test --no-default-features
-cargo clippy --all-targets --all-features -- -D warnings
-cargo clippy --no-default-features -- -D warnings
+cargo build
+cargo test --workspace                # unit, integration and equivalence tests
+cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
+# Every engine crate builds for wasm32; the bindings are kiwi-wasm.
+cargo clippy --target wasm32-unknown-unknown -p kiwi-core -p kiwi-compile -p kiwi-policy \
+  -p kiwi-index -p kiwi-lint -p kiwi-engine -p kiwi-wasm -- -D warnings
+cargo build --release --target wasm32-unknown-unknown -p kiwi-wasm
 ```
 
-The `kiwi` binary's features: `bm25`, `vec` (with the `hash` embedder), `openai`
-(embeddings from an OpenAI-compatible API), `fastembed` (local ONNX models for
-embeddings and reranking; it links ONNX Runtime), `rerank` (cross-encoder reranking
-over HTTP), `wasm`, `http`. The Linux release leaves out `fastembed`, whose prebuilt
-ONNX Runtime needs glibc 2.38; check that set too:
+Library crates (everything but `kiwi-cli`) never touch the file system, threads,
+sockets, a clock or randomness: the host hands them bytes and a block reader. The
+equivalence property test (`crates/kiwi-engine/tests/equivalence.rs`) builds random
+commit sequences incrementally and fresh and requires the same snapshot;
+`PROPTEST_CASES=2000 cargo test --release -p kiwi-engine --test equivalence` runs it
+longer. The build bench measures what one changed document costs at 10,000 and 100,000
+atoms: `cargo bench -p kiwi-engine --bench build`.
 
-```sh
-cargo clippy --all-targets --no-default-features --features bm25,vec,openai,rerank,wasm,http -- -D warnings
-cargo test --no-default-features --features bm25,vec,openai,rerank,wasm,http
-```
-
-The tests build the fixture corpus with the `hash` embedder and run the network
-plugins (embeddings, rerank, audit sinks) against local mock servers, so they need no
-model download and no network. The benchmark suite (`bench/run.sh`, described in
-[docs/design.md](docs/design.md#results)) is not part of `cargo test`; CI runs it on
-every release and nightly. `kiwi bench` with the default configuration downloads the
-`multilingual-e5-small` ONNX model once into `~/.cache/kiwi` (override with
-`KIWI_CACHE`).
-
-Rebuild the example plugin after changing `crates/kiwi-wasm/wit/plugin.wit`:
-
-```sh
-cd plugins/example-lint
-cargo build --release --target wasm32-unknown-unknown
-cp target/wasm32-unknown-unknown/release/kiwi_example_lint.wasm example_lint.wasm
-```
+The TypeScript host and apps are a pnpm workspace (`pnpm install`, `pnpm lint`,
+`pnpm typecheck`, `pnpm test`).
 
 ## Pull requests
 
 - One topic per pull request; conventional commit messages (`feat(core): ...`,
   `fix(mcp): ...`, `docs: ...`).
 - New behaviour comes with tests next to the code and, for anything a caller can
-  observe, an integration test in `crates/kiwi-cli/tests`.
-- Anything that touches retrieval, ranking or tool output must keep
-  `crates/kiwi-cli/tests/leak.rs` green: hidden content may not change a single byte
-  of what a principal receives.
+  observe, an integration test (`crates/kiwi-engine/tests` for builds,
+  `crates/kiwi-cli/tests` for the CLI).
+- Anything that touches builds must keep the equivalence test green: an incremental
+  snapshot is the same as a fresh build of the same commit.
+- Anything that touches retrieval, ranking or tool output must keep the leak suites
+  green: hidden content may not change a single byte of what a principal receives.
 - Tool output must stay byte-stable for a given snapshot and request (sorted lists,
   fixed field order, rounded scores).
 - Public items carry rustdoc; library code does not `unwrap()` on input.

@@ -108,15 +108,21 @@ The wasm API is small and sans-IO:
 
 | Call | Input | Output |
 | --- | --- | --- |
-| `compile_key(input)` | path, bytes hash, defaults, compile config | the content-addressed key |
+| `plan(manifest, tree)` | the served manifest, the commit's tree (path, blob id) and its governance files | which documents compile (with their compile keys and `KIWIOWNERS` defaults), how many keep their place, which are removed |
+| `compile_key(input)` | path, bytes hash (the blob id), defaults, compile config | the content-addressed key |
 | `compile(input)` | path, bytes, KIWIOWNERS defaults, compile config | a `CompiledDoc` (bytes) |
-| `assemble(plan)` | previous manifest, compiled docs, removed paths, governance | new segment bytes, new manifest bytes, key-check result, lint delta |
+| `passages(doc)` | a `CompiledDoc` | each atom's text to embed, its access chain and the hash its vector is supplied under |
+| `assemble(plan)` | previous manifest, compiled docs, removed paths, governance, vectors by passage hash, the previous segments over a `BlockSource` | new segment bytes, new manifest bytes, key-check result, lint delta, whether a merge is due |
 | `merge(manifest, segments)` | a manifest and its segment readers | merged base segment, new manifest |
+| `manifest_summary(manifest)` | a manifest | its segments (to hydrate), lineage, lint state |
 | `view(governance, identity)` | the manifest's governance, an identity | an opaque view (allowed classes) |
 | `shard_stats(view, query)` | a view and parsed queries, over a `BlockSource` | per-shard live statistics (phase 1) |
 | `shard_search(view, query, stats)` | the same, plus global statistics | scored candidates (phase 2) |
 | `read`, `map`, `trace`, `literal` | view, ids or scopes, budget, over a `BlockSource` | the tool answer parts |
 | `fuse`, `cut` | per-shard candidates, budget | the final, budget-cut answer |
+
+Key checks and lint read other documents' keys and edges, so `assemble` reads the
+previous segments by range through the same `BlockSource` queries use.
 
 `BlockSource` is a synchronous `read(segment, offset, len) -> bytes`, backed by SQLite in
 both hosts (a Durable Object's storage on Cloudflare, a file on Node). Shards hydrate
@@ -128,20 +134,29 @@ the network once its shard is warm.
 A snapshot is a **manifest** plus immutable **segments**, all content-addressed in the blob
 store.
 
-- **Segments** hold a group of documents: the document and atom tables (L0, L1, token
-  counts, chain hash), L2 bodies compressed per block (`lz4_flex`), postings by term
-  partitioned by class, field lengths, binary and int8 vectors laid out by class, the
-  key FST, symbolic outgoing edges and the reverse-edge table keyed by target, the
-  glossary, paragraph hashes, and the trigram index. Each section has an offset in the
-  header so it can be read by range.
+- **Segments** hold a group of whole documents, sorted by path: the document and atom
+  tables (L0, L1, token counts, chain hash), L2 bodies compressed per block
+  (`lz4_flex`), postings by term partitioned by class, field lengths, binary and int8
+  vectors laid out by class, the key FST, symbolic outgoing edges and the reverse-edge
+  table keyed by target, the glossary, paragraph hashes, and the trigram index. Each
+  section has an offset in the header so it can be read by range, and the document and
+  atom tables are record tables, so one record is two small reads. A segment is a pure
+  function of its documents: a merge of every segment is byte-identical to a fresh
+  build's base.
+- **Edges are symbolic**: an edge stores the folded key it names, never a position, and
+  resolves when read against the live documents' keys; two edges that resolve to one
+  target are one. A segment's edges never change when another document does.
 - **The manifest** holds: the document table ordered by `(path, atom index)`, which is the
   snapshot's single global order (every tie, successor choice, literal walk and trace
   order follows it); the segments and their tombstone bitmaps; live statistics per
   `(segment, class)` (live atom count, total field lengths); the governance
   (`policy.cedar`, `principals.yaml`, `KIWIOWNERS`, `kiwi.toml`); lineage (`commit`,
-  `parent`); the path → blob table; for a record corpus, the governance hash it uses.
-- **Classes** are identified by the hash of their access chain, never by rank, so adding a
-  chain renumbers nothing.
+  `parent`); the path → blob table (each document's blob id and compile key, and the
+  governance files' blobs); each document's contribution to the live statistics and its
+  `review_by`; the lint state (findings with their dependency keys); for a record
+  corpus, the governance hash it uses.
+- **Classes** are identified by the hash of their access chain (the first 16 bytes of
+  its BLAKE3), never by rank, so adding a chain renumbers nothing.
 - **Two tiers**: one base segment plus at most N deltas (default 8). Past N, or past a
   tombstone ratio, the deltas and base are merged into a new base.
 - **Versions**: `format_revision` (how segments are read) and `compile_revision` (how
@@ -155,17 +170,22 @@ durable job with id `<corpus>/<commit>`.
 
 1. **Diff**: read the commit's tree (with the forge credentials); compare blob shas with the
    served manifest. A truncated tree is walked subtree by subtree.
-2. **Compile**: each changed document's compile key is looked up in the compile cache (blob
+2. **Compile**: each changed document's compile key (its path, blob id, `KIWIOWNERS`
+   defaults and the compile configuration) is looked up in the compile cache (blob
    store, per deployment); only misses compile. Proposals, PR checks and merges share the
-   cache, so a document compiles once.
+   cache, so a document compiles once. With the same `KIWIOWNERS` and configuration, a
+   document whose blob is unchanged keeps its place without computing its key.
 3. **Assemble**: the changed documents become a delta segment; their old versions become
    tombstones. Merges always start from the newest manifest under the lease.
 4. **Key checks**: only new keys are looked up across segments. A duplicate id fails the
    build; the previous snapshot keeps serving.
-5. **Lint** is state per manifest: each finding carries the dependency keys of its rule
-   (keys a changed or removed document had or has, its outgoing edges, glossary keys, the
-   `status`/`supersedes` it refers to). A change reruns only rules whose keys it touches;
-   `review-overdue` rescans metadata each snapshot. Lint never blocks publishing.
+5. **Lint** is state per manifest, kept in the manifest: each finding carries the
+   dependency keys of its rule (the subject document, the keys its links and references
+   name, the edges that target its keys, the terms it defines). A change re-evaluates
+   only the subjects it can affect, found through the segments' key FSTs, reverse-edge
+   tables and the findings' keys, from the keys a changed or removed document had or
+   has, its outgoing edges and its glossary terms; `review-overdue` rescans the
+   manifest's `review_by` dates each snapshot. Lint never blocks publishing.
 6. **Publish**: write the manifest, move the pointer forward only to a descendant of the
    served commit. A force-push re-roots explicitly.
 7. **Reconcile**: a scheduled tick compares the forge head with the served commit; a lost
@@ -345,10 +365,14 @@ Three streams, three open standards, never mixed:
 
 ## Configuration
 
-- **Governance as code** in the knowledge repository's `.kiwi/`: `kiwi.toml` (corpus,
-  atoms, retrieval, sign-in providers, telemetry destinations, record corpora),
-  `principals.yaml` (people with `sso` and GitHub ids or emails, agents with owners,
-  clients, groups, admins), `policy.cedar` with `policy.tests.yaml`, `KIWIOWNERS`.
+- **Governance as code** in the knowledge repository's `.kiwi/`: `kiwi.toml` (`[corpus]`
+  and `[atoms]`, read by the engine; `[retrieval]`, `[signin]`, `[telemetry]` and
+  `[records]`, read by the server; any other key is an error),
+  `principals.yaml` (`principals`: people with `sso` and GitHub ids or emails, agents
+  with `kind: agent` and an `owner`, each with its groups; `clients` with their label
+  grants; `default_client` and `dynamic` grants; `admins`), `policy.cedar` (whose
+  context carries the `client` and the `channel`) with `policy.tests.yaml`,
+  `KIWIOWNERS`.
 - **Deployment configuration**: hostname, jurisdiction, platform secrets. On Cloudflare
   this is the Worker's configuration; on Node, environment variables.
 
