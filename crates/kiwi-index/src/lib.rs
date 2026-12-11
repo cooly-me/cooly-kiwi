@@ -20,10 +20,13 @@ pub mod keyed;
 pub mod segment;
 pub mod vectors;
 
-pub use analyzer::{ANALYZER_REVISION, Analyzer};
+pub use analyzer::{ANALYZER_REVISION, Analyzer, EXACT_PREFIX, QueryTerm, TermKind, is_vietnamese};
 pub use indexed::{
     AtomBase, INDEX_REVISION, IndexedAtom, IndexedDoc, analyze_fields, derive_atom, doc_keys,
     paragraph_hashes, passage, passage_hash, trigrams,
 };
-pub use segment::{RangeSource, SegmentReader, StoredDoc, StoredEdge, build_segment, live_df};
+pub use segment::{
+    BodyBlock, PartitionHead, RangeSource, SegmentReader, StoredDoc, StoredEdge, build_segment, live_df,
+    postings_directory, postings_pairs,
+};
 pub use vectors::{DIMS, Quantized};

@@ -28,7 +28,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: bench
-      - run: cargo build --release --no-default-features --features bm25,vec,openai,rerank,wasm,http
+      - run: cargo build --release -p kiwi-cli
       - run: bench/run.sh --out target/bench
       - uses: actions/upload-artifact@v4
         if: always()

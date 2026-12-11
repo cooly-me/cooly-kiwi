@@ -79,9 +79,11 @@ crates/
   kiwi-core      ids, model, manifest and segment formats (read and write), text, dates
   kiwi-compile   Markdown → CompiledDoc, compile keys (pure)
   kiwi-policy    labels, chains, directory, Cedar gate (no audit, no sinks, no network)
-  kiwi-index     BM25F, dense (binary + int8), live statistics, fusion, trigram, paragraph hashes
+  kiwi-index     the analyzer, BM25F postings, dense (binary + int8), live statistics, trigram,
+                 paragraph hashes
   kiwi-lint      rules with dependency keys; lint state
-  kiwi-engine    build planner (delta, merge, key checks), query executor over a BlockSource
+  kiwi-engine    build planner (delta, merge, key checks), shard engine over a BlockSource,
+                 query coordinator (rounds, fusion, budget cut, federation)
   kiwi-wasm      wasm-bindgen bindings of kiwi-engine: a build module and a query module
                  without the compiler
   kiwi-cli       the native authoring CLI
@@ -119,12 +121,10 @@ The wasm API is small and sans-IO:
 | `backfill(manifest, embedder, vectors)` | the served manifest, vectors by passage hash, over a `BlockSource` | a delta rewriting the vectors of kept documents (no compile), new manifest |
 | `merge(manifest, segments)` | a manifest and its segment readers | merged base segment, new manifest |
 | `manifest_summary(manifest)` | a manifest | its segments (to hydrate), lineage, lint state |
-| `view(governance, identity)` | the manifest's governance, an identity | an opaque view (allowed classes) |
+| `view(manifest, identity, governance?)` | a manifest, an identity, and optionally the manifest whose governance judges it (a pinned snapshot under the current policy) | the view: the allowed classes |
 | `embedder_classes(manifest, embedder)` | a manifest, the embedder | the classes the embedder may read: their atoms have vectors, and only they are scanned densely |
-| `shard_stats(view, query)` | a view and parsed queries, over a `BlockSource` | per-shard live statistics (phase 1) |
-| `shard_search(view, query, stats)` | the same, plus global statistics | scored candidates (phase 2) |
-| `read`, `map`, `trace`, `literal` | view, ids or scopes, budget, over a `BlockSource` | the tool answer parts |
-| `fuse`, `cut` | per-shard candidates, budget | the final, budget-cut answer |
+| `ShardEngine(snapshot, segments, read_block).query(op, request)`, `setMemtable(rows)` | one shard's segments of a snapshot over a `BlockSource`, and its memtable's rows; an operation (a JSON envelope) | the shard's part of an answer, about visible atoms by global ordinal: `lookup` (exact keys), `incoming` (edges by key), `atoms` (by ordinal range, bodies and edges on request), `stats` (phase 1: live document frequencies of the view, and the dense candidates by Hamming distance), `search` (phase 2: BM25F with the global statistics, int8 rescoring, a listing by filters), `map`, `literal` (a page from a cursor), `paragraphs`, `overlay` (the memtable's state) |
+| `QueryRun(call).step()` | the corpora (snapshot, shard layout, view, settings), the tool and its request; the replies so far | the next round of calls (to shards, and to the `Embedder` and `Reranker` ports), or the answer: its byte-stable JSON, its cursor's payload and pointer, and each corpus's audit part |
 | `governance_info(files)`, `governance_view(files, identity)` | governance files, an identity | the directory, labels and namespace the server reads; the labels an identity reads without group limits |
 | `manifest_info(manifest)`, `doc_facts(doc)` | a manifest, a `CompiledDoc` | what the orchestration needs: id, lineage, segments, documents and their compile keys, governance files, lint; a document's path, id and whether it declares `access:` |
 | `policy_tests(files)` | governance files | `kiwi policy test`'s cases, run |
@@ -147,6 +147,22 @@ ranges and settle in a few rounds; a merge fetches its segments whole first.
 build`: cargo, wasm-bindgen's `no-modules` glue wrapped in a factory, `wasm-opt -Oz`) and
 binds it: Workers import it as a precompiled module, Node compiles it from the package. The
 factory gives every engine its own instance and memory, so no module state holds one.
+
+**A query is a coordinator in rounds.** The coordinator (`QueryRun`) runs in the server
+and does no I/O: it answers a tool call by rounds of shard operations, merging each
+round's answers before it decides the next (search: exact keys; the query embeddings;
+phase 1; phase 2 with the graph neighbours; the successors of deprecated atoms when any
+rank; the ranked atoms; the reranker when it is not skipped). It is deterministic, so the
+server keeps the replies and steps it again with them (a replay); the server's loop is
+`step → scatter the round → step` until the answer. Every shard answer is ordered by
+global ordinal, every merge by score then ordinal, every float summed in a fixed order,
+so an answer is the same whatever the shard layout. Every shard request is an envelope
+naming the manifest the run reads (and, for a record corpus, the memtable version it
+read); a shard serving another refuses it as `stale_manifest`, the run stops as `stale`,
+and the server runs the call again on what is served now, so no answer mixes two
+snapshots. The replies are kept per round, each round's count checked, and the answers
+decoded from them cached between steps, so a step decodes nothing twice. Natively
+(`kiwi query`, `kiwi bench` and the tests) the shards answer in the same process.
 
 `BlockSource` is a synchronous `read(segment, offset, len) -> bytes`, backed by SQLite in
 both hosts (a Durable Object's storage on Cloudflare, a file on Node). Shards hydrate
@@ -200,7 +216,12 @@ and the pointer that publishes the snapshot names that hash, so a request reads 
   trigrams, paragraph hashes, passages, quantisation, key folding) and how access is
   matched; a snapshot of another compile revision or configuration is rebuilt in full,
   and an incremental assembly on it is refused. The engine reads format N−1 (the manifest
-  reader does) and re-encodes in the background. "Byte-identical" is defined within one
+  reader does, and the segment reader reads revisions 2 and 3) and re-encodes in the
+  background. Segment revision 3 puts each postings record's partition directory (class,
+  field, posting count, byte length) ahead of the pairs, so a reader fetches the directory
+  and then only the partitions of the caller's classes, and adds a keyed paragraph index
+  (paragraph hash → atoms); on a revision-2 segment a record is read whole and paragraphs
+  are found by scanning. "Byte-identical" is defined within one
   engine version.
 - **Vectors** belong to an embedder: each is supplied under the hash of the embedder's
   model, the dimensions and the passage, and only for atoms whose class the embedder's
@@ -320,6 +341,19 @@ directory). A body is one call: `write` (upserts and deletes), `begin`, `put`, `
   `kiwi.reconcile.done`.
 - The corpus's governance is files in the knowledge repository; its manifest pins the
   governance hash.
+- **Reading the memtable.** The shard holding it gives its rows (`MemtableReader.scan()`:
+  path with `.md`, version, tombstone, the compiled record, its vector records) to its
+  engine (`setMemtable`) whenever they change; the engine indexes them into a segment held
+  in memory and reads it like the snapshot's, under the same view. A run's first round
+  asks that shard for the memtable's state (`overlay`: its version, the snapshot documents
+  its records replace or delete, its documents and statistics, and the classes the snapshot
+  does not list with their chains); every later request carries the version, and the run
+  leaves out the replaced documents on every shard. Memtable documents take the ordinals
+  after the snapshot's, in path order, so until a flush a record ranks among ties as the
+  last documents, not where a fresh build would put it. A memtable class the snapshot does
+  not list is judged during the run for the caller, the embedder and the reranker when the
+  query names them (`identity`, `embedder_plugin`, `reranker_plugin`); a view given as bare
+  classes reads none of them.
 
 ## Queries
 
@@ -331,26 +365,58 @@ directory). A body is one call: `write` (upserts and deletes), `begin`, `put`, `
    A partition stores its posting count, which is its live document frequency when its
    segment has no tombstones; otherwise the count walks the partition, skipping
    tombstoned atoms (bounded by the partition, and merges bound the dead share).
-   Results do not depend on the shard layout.
-3. **BM25F** over breadcrumb, title, abstract and body, with per-language analyzers
-   (Vietnamese: syllables plus syllable bigrams, and a diacritic-folded field).
+   Results do not depend on the shard layout. Exact-key lookups say which kinds each key
+   needs (an id or a term for a one-word window; a whole query also its headings and
+   titles), and a shard skips holders of other kinds unread.
+3. **BM25F** over title, breadcrumb, abstract and body (weights 3.0, 1.5, 0.25 and 1.0;
+   length normalisation 0.3, 0.3, 0.5 and 0.75; `k1` 1.2), each field with its own
+   document frequency and saturation, summed. One analyzer for every language: a token's
+   main term is folded to ASCII and stemmed (English Snowball), so Vietnamese typed
+   without diacritics matches; a token with diacritics adds its exact form (`^toán`),
+   weighted 0.25 at query time (`exact_weight`), which tells `toán` from `toàn`; a
+   Vietnamese atom adds its syllable bigrams, weighted 0 by default (`bigram_weight`: on
+   Kiwi-Bench's catalogue of near-duplicate records they cost recall at every weight
+   tried, so a deployment turns them on from its own labels).
 4. **Dense** (optional): query embedding through the `Embedder` port (Matryoshka 256);
-   exact binary scan over allowed vectors up to about 250k per shard, int8 rescoring of the
-   top 200; above that, IVF partitioned by class with exact rescans of probed lists.
-   Sub-queries are embedded in one call and cached; when the embedder is unavailable or
-   over quota the query falls back to lexical and says `degraded`.
+   in phase 1 each shard scans the codes of the allowed vectors exactly (Hamming
+   distance) and returns its nearest 200; the coordinator keeps the global nearest 200,
+   and in phase 2 the shards holding them rescore them with int8 values, so the
+   candidates do not depend on the layout. A shard holding more than 250,000 live
+   vectors in the view that pass the filters (`setDenseCap` lowers it) does not scan: the
+   other shards' candidates still count, and the answer says `degraded`, tier `vec`, for
+   that corpus only. This is the one place an answer may depend on the layout: which
+   shard holds more than the cap. Shards are sized below it, and an IVF partitioned by
+   class is the step beyond it, once its recall is proven against the exact scan. Sub-queries are embedded in one call; when the
+   embedder is unavailable or over quota the query falls back to lexical and says
+   `degraded`.
 5. **The embedder is a principal** (`plugin:<name>`): it only ever receives classes its
    policy allows; other classes are lexical-only.
-6. **Fusion**: RRF; a convex weight once a deployment has labels from its Kiwi-Bench.
-7. **Adaptive rerank** through the `Reranker` port: skipped on a clear margin or an exact
-   id; otherwise the top 20–30 abstracts.
-8. **Answers** at L1 within the budget, encrypted and MACed cursors, breadcrumbs of
-   readable ancestors only. Literal search uses trigrams; `kiwi://atom/{id}@{rev}` uses
-   paragraph hashes. Federation answers several corpora in one call, each corpus audited
-   with the call's id.
-9. **Isolation inside a shared process**: a shard holds at most 24 MB in memory (term
-   dictionary and block cache), has its own wasm instance, and no module-scope mutable
-   state exists anywhere in the server (a lint rule and a test).
+6. **Fusion**: RRF; a convex weight once a deployment has labels from its Kiwi-Bench
+   (`lexical_weight`: the lexical and dense lists then count by their score over their
+   best, at their shares).
+7. **Adaptive rerank** through the `Reranker` port: skipped on a clear margin (the
+   first fused score at least `rerank_margin` times the second's) or an exact match on
+   top; otherwise the top `rerank_top_k` abstracts the reranker's policy lets it read.
+8. **Answers** at L1 within the budget, breadcrumbs of readable ancestors only. A
+   cursor (`more.next.after`, a literal page's `next.after`) leaves the engine as a
+   plain payload with its JSON pointer; the server seals it (encrypts and MACs it) and
+   opens it again. Literal search uses trigrams to skip atoms, then matches exact lines;
+   a page reads at most 8,192 visible atoms (in global order, so whatever the layout) and
+   ends with a cursor when it stops there, which bounds a needle of fewer than three
+   letters. A map is read level by level, each shard answering in chunks of 512 nodes in
+   breadth-first order; the walk stops once nothing more fits or 64 nodes in a row did
+   not, and a federated map asks every corpus's level in the same rounds. A trace asks for
+   the edges of only the nodes that will expand. `kiwi://atom/{id}@{rev}` reads the atom in
+   the pinned snapshot the server names and checks its paragraph hashes against the
+   current one through the paragraph index. Federation answers several
+   corpora in one call, ids qualified `namespace:id`, each corpus audited with the
+   call's id.
+9. **Isolation inside a shared process**: a shard holds at most 24 MB in memory: a
+   block cache of 12 MiB in front of the `BlockSource` (64 KiB blocks; reads of 256 KiB
+   or more, the dense scan's codes and rescored values bypass it), 4 MiB of decoded
+   rows, and one operation's working set; it reads by range and never loads a section
+   whole. It has its own wasm instance, and no module-scope mutable state exists anywhere
+   in the server (a lint rule and a test).
 
 ## Ports and adapters
 

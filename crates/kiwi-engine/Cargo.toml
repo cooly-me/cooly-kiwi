@@ -1,6 +1,6 @@
 [package]
 name = "kiwi-engine"
-description = "Kiwi engine, build side: the planner, delta segments, tombstones, merges and key checks"
+description = "Kiwi engine: the build planner, delta segments, merges and key checks, and the sharded query executor"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -30,6 +30,8 @@ thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+serde_yaml_ng.workspace = true
+unicode-normalization.workspace = true
 
 [[bench]]
 name = "build"

@@ -10,7 +10,8 @@
 //! ```
 //!
 //! Keys are in byte order. A lookup binary-searches the index one key at a time (two
-//! small reads each), then reads the one block that may hold the key. The postings,
+//! small reads each), then walks the one block that may hold the key entry by entry,
+//! reading each key and skipping its record, and reads only the record it finds. The postings,
 //! keys and reverse-edge sections are such tables.
 
 use std::borrow::Cow;
@@ -122,28 +123,25 @@ pub fn record_by_range<'s>(
     read(base + 4 + 4 * (u64::from(count) + 1) + start, end - start)
 }
 
-/// Scans one block's entries for `key`.
-fn scan_block(block: &[u8], key: &str) -> Result<Option<Vec<u8>>> {
-    let mut r = Reader::new(block);
-    while !r.is_done() {
-        let found = r.str()?;
-        let record = r.bytes()?;
-        if found == key {
-            return Ok(Some(record.to_vec()));
-        }
-        if found > key {
-            break;
-        }
-    }
-    Ok(None)
-}
-
 /// Looks `key` up in the keyed table of `len` bytes that `read` reads by range.
 pub fn lookup<'s>(
     read: &dyn Fn(u64, u64) -> Result<Cow<'s, [u8]>>,
     len: u64,
     key: &str,
 ) -> Result<Option<Vec<u8>>> {
+    match locate(read, len, key)? {
+        Some((offset, record_len)) => Ok(Some(read(offset, record_len)?.into_owned())),
+        None => Ok(None),
+    }
+}
+
+/// Where the record of `key` is in the keyed table: `(offset, length)`, found by range
+/// without reading the record.
+pub fn locate<'s>(
+    read: &dyn Fn(u64, u64) -> Result<Cow<'s, [u8]>>,
+    len: u64,
+    key: &str,
+) -> Result<Option<(u64, u64)>> {
     if len < HEADER {
         return Err(KiwiError::Corrupt("a keyed table is truncated".into()));
     }
@@ -178,8 +176,49 @@ pub fn lookup<'s>(
     if lo == 0 {
         return Ok(None);
     }
-    let block = record_by_range(read, blocks_base, blocks, lo - 1)?;
-    scan_block(&block, key)
+    // Walk the block by range: each entry's key is read, its record skipped unless it
+    // is the one, so a block of large records (postings) is never read whole.
+    let offsets = read(blocks_base + 4 + 4 * u64::from(lo - 1), 8)?;
+    let (start, stop) = (u64::from(u32_at(&offsets, 0)?), u64::from(u32_at(&offsets, 4)?));
+    if stop < start {
+        return Err(KiwiError::Corrupt("record offsets are out of order".into()));
+    }
+    let data = blocks_base + 4 + 4 * (u64::from(blocks) + 1);
+    let (mut at, end) = (data + start, data + stop);
+    while at < end {
+        let (key_len, n) = varint_at(read, at, end)?;
+        let key_start = at + n;
+        let key_end = key_start
+            .checked_add(key_len)
+            .filter(|e| *e <= end)
+            .ok_or_else(|| KiwiError::Corrupt("a keyed entry is out of its block".into()))?;
+        let found = read(key_start, key_len)?;
+        let (record_len, n) = varint_at(read, key_end, end)?;
+        let record_start = key_end + n;
+        let record_end = record_start
+            .checked_add(record_len)
+            .filter(|e| *e <= end)
+            .ok_or_else(|| KiwiError::Corrupt("a keyed record is out of its block".into()))?;
+        match found.as_ref().cmp(key.as_bytes()) {
+            std::cmp::Ordering::Equal => return Ok(Some((record_start, record_len))),
+            std::cmp::Ordering::Greater => return Ok(None),
+            std::cmp::Ordering::Less => at = record_end,
+        }
+    }
+    Ok(None)
+}
+
+/// The varint at `at` (before `end`) and its length in bytes.
+fn varint_at<'s>(read: &dyn Fn(u64, u64) -> Result<Cow<'s, [u8]>>, at: u64, end: u64) -> Result<(u64, u64)> {
+    let bytes = read(at, (end - at).min(10))?;
+    let mut value = 0u64;
+    for (i, byte) in bytes.iter().enumerate() {
+        value |= u64::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            return Ok((value, i as u64 + 1));
+        }
+    }
+    Err(KiwiError::Corrupt("a varint runs past its block".into()))
 }
 
 /// A keyed table read from its whole bytes.

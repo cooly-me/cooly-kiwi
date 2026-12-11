@@ -453,7 +453,7 @@ carries the MCP protocol.
 
 `kiwi_search` takes up to 8 queries written by the agent (keywords, synonyms, ids, a
 hypothetical answer), optional filters, a token budget and a limit, both for each query. The planner
-(`kiwi-core/src/engine.rs`) runs its tiers from cheap to expensive:
+(`kiwi-engine/src/query/coord/search.rs`) runs its tiers from cheap to expensive:
 
 1. **Exact.** Each whole query, and each window of up to four words in it, is looked up
    in the FST: atom and document ids, paths, titles and glossary terms. A matched
@@ -463,25 +463,29 @@ hypothetical answer), optional filters, a token budget and a limit, both for eac
 2. **Structural.** Filters on `type`, `status`, `owner`, `tags` and `path` intersect
    facet bitmaps with the view. Documents one typed hop away from an exact match
    (through declared relations, not mentions or code links) join as a graph prior.
-3. **Lexical** (`kiwi-bm25`). BM25 (k1 = 1.2) over title, breadcrumb and body,
-   weighted 3.0, 1.5 and 1.0, with length normalisation b = 0.3, 0.3 and 0.75: titles
+3. **Lexical.** BM25F (k1 = 1.2) over title, breadcrumb, abstract and body, weighted
+   3.0, 1.5, 0.25 and 1.0, with length normalisation b = 0.3, 0.3, 0.5 and 0.75: titles
    are a few words long, and the body's 0.75 would rank a shorter title that misses a
-   query word above a longer one that has them all. Text is cut into alphanumeric runs, lowercased,
-   folded to ASCII (Lucene's folding table: Vietnamese `thanh toán` matches
-   `thanh toan`) and stemmed with the Snowball English stemmer. Postings live in the
-   pack as an rkyv segment: an FST from term to ordinal, and per term and field one
-   partition per permission class of (uid gap, frequency) varint pairs. A query
-   accumulates scores over the partitions in the view and keeps the candidates.
-4. **Semantic** (`kiwi-vec`). Binary-quantized embeddings: each atom's embedding is
-   truncated to 384 dimensions (Matryoshka), stored as 384 sign bits (48 bytes) and as
-   int8 values. A search embeds its queries in one batched call, compares their bits
-   with every candidate by Hamming distance (XOR and population count, NEON on
-   aarch64), and re-scores the closest with the int8 dot product. There is no vector
-   database and no approximate index. Embeddings come from a local ONNX model
-   (`fastembed`) or any OpenAI-compatible embeddings API (`openai`: batched requests,
-   a timeout, retries with backoff, the key read from an environment variable; a
-   search waits at most 5 s for its query embeddings, with one retry); with the local
-   model, embedding the query dominates the latency of this tier.
+   query word above a longer one that has them all; the abstract mostly repeats the
+   body, so it only nudges. Text is cut into alphanumeric runs, lowercased, folded to
+   ASCII (Lucene's folding table: Vietnamese `thanh toán` matches `thanh toan`) and
+   stemmed with the Snowball English stemmer. A token with diacritics also indexes its
+   exact form, which a query with diacritics adds at weight 0.25, so `toán` ranks above
+   `toàn` for it; a Vietnamese atom also indexes its syllable bigrams, off by default at
+   query time (`bigram_weight`). Postings live in segments as a keyed table from term to
+   one partition per (permission class, field) of (local id gap, frequency) varints. A
+   query's statistics are summed over the shards in phase 1 (only live postings of the
+   view's classes count), and each shard scores its candidates with them in phase 2.
+4. **Semantic.** Binary-quantized embeddings from the host's `Embedder` port: each
+   atom's embedding is cut to 256 dimensions (Matryoshka), stored as 256 sign bits and
+   as int8 values, only for classes the embedder's policy lets it read. A search embeds
+   its queries in one call; every shard compares their bits with every allowed vector by
+   Hamming distance, the global nearest 200 per query are rescored with the int8 dot
+   product by the shards that hold them. There is no vector database and no approximate
+   index; a shard scans at most 250,000 live vectors that pass the view and the filters,
+   and one holding more leaves its candidates out (`degraded`) while the others' count.
+   Kiwi-Bench uses the deterministic `hash`
+   embedder, which needs no model.
 5. **Fusion.** Reciprocal rank fusion (`k = 60`) across tiers and queries, weighted by
    tier (whole-query exact matches highest). Every list is credited to the query that
    produced it (a glossary expansion to the query that matched the term), and each
@@ -547,7 +551,7 @@ contents. This mode is the baseline every plugin is measured against.
 
 Every answer is cut to a token budget, counted with cl100k. A request may name its own
 (`budget`, at least 50); when it names none, the corpus's `kiwi.toml` default applies,
-and when that names none, the constant in `kiwi-core/src/engine.rs`. No answer exceeds
+and when that names none, the constant in `kiwi-engine/src/query/config.rs`. No answer exceeds
 `MAX_BUDGET`, 32,000 tokens. The defaults are sized for agents doing long research, and
 the tool descriptions state them, so a model knows it can ask for more:
 

@@ -1,4 +1,5 @@
-//! Kiwi engine, build side: from a commit to a snapshot.
+//! Kiwi engine: from a commit to a snapshot (the build side), and from a tool call to
+//! its answer (the [`query`] side).
 //!
 //! 1. [`plan`](plan::plan) a commit against the served manifest: which documents
 //!    compile (looked up first in the compile cache by their compile key), which keep
@@ -28,6 +29,7 @@ pub mod passages;
 pub mod plan;
 #[cfg(feature = "compile")]
 pub mod propose;
+pub mod query;
 pub mod snapshot;
 
 pub use assemble::{
@@ -35,7 +37,7 @@ pub use assemble::{
     Vectoring, assemble, backfill, index_doc, reindex,
 };
 #[cfg(feature = "compile")]
-pub use build::{BuildCounts, Built, Commit, build, compile_cached};
+pub use build::{BuildCounts, Built, Commit, build, build_embedded, compile_cached};
 pub use error::{EngineError, KeyConflict, Result};
 pub use governance::{EmbedderSpec, Governance, compile_revision};
 pub use io::{BlockSource, CompileCache, MemoryBlocks, MemoryCache, SegmentRange};

@@ -1,6 +1,9 @@
 //! `kiwi`: the native authoring CLI. Builds, lints and checks a corpus from a directory
-//! or a Git commit into a local blob directory, and runs the policy's unit tests.
+//! or a Git commit into a local blob directory, runs the policy's unit tests, answers
+//! tool calls on the built snapshot, and runs Kiwi-Bench.
 
+mod bench;
+mod query;
 mod source;
 mod store;
 
@@ -10,13 +13,16 @@ use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use kiwi_core::manifest::{Manifest, MergePolicy};
 use kiwi_core::model::{Finding, Severity};
-use kiwi_engine::governance::{Governance, POLICY_TESTS, is_governance};
-use kiwi_engine::{Built, Commit, CompileCache, EngineError, KeyConflict, NoVectors, build};
+use kiwi_engine::governance::{EmbedderSpec, Governance, POLICY_TESTS, is_governance};
+use kiwi_engine::{Built, Commit, CompileCache, EngineError, KeyConflict, build_embedded};
 use kiwi_policy::policytest;
 use serde::Serialize;
 
 use crate::source::{Snapshot, SourceMode};
 use crate::store::{ReadOnlyCache, Store};
+
+#[global_allocator]
+static ALLOCATOR: bench::CountingAlloc = bench::CountingAlloc;
 
 #[derive(Parser)]
 #[command(
@@ -50,6 +56,10 @@ struct SourceArgs {
     /// Print JSON.
     #[arg(long)]
     json: bool,
+    /// Embed passages with this embedder (`hash`: the deterministic stand-in that needs
+    /// no model), governed by the policy as the local plugin `plugin:hash`.
+    #[arg(long, value_parser = ["hash"])]
+    embedder: Option<String>,
 }
 
 impl SourceArgs {
@@ -95,6 +105,11 @@ enum Command {
         #[command(subcommand)]
         command: PolicyCommand,
     },
+    /// Answer a tool call on the store's snapshot as a principal would get it.
+    Query(query::QueryArgs),
+    /// Kiwi-Bench: search quality on a corpus and its questions, latency and shard
+    /// memory at synthetic scale points, checked against a baseline.
+    Bench(bench::BenchArgs),
 }
 
 #[derive(Subcommand)]
@@ -112,6 +127,8 @@ fn main() {
         Command::Policy {
             command: PolicyCommand::Test(args),
         } => cmd_policy_test(&args),
+        Command::Query(args) => query::run(&args),
+        Command::Bench(args) => bench::run(&args),
     };
     match outcome {
         Ok(code) => std::process::exit(code),
@@ -123,7 +140,12 @@ fn main() {
 }
 
 /// Builds `snapshot` on top of the store's served snapshot, without writing it.
-fn build_snapshot(snapshot: &Snapshot, store: &Store, cache: &dyn CompileCache) -> Result<Built> {
+fn build_snapshot(
+    snapshot: &Snapshot,
+    store: &Store,
+    cache: &dyn CompileCache,
+    embedder: Option<&str>,
+) -> Result<Built> {
     let previous: Option<Manifest> = store.head()?;
     let blocks = store.blocks(previous.as_ref())?;
     let fetch = |path: &str| -> kiwi_engine::Result<Vec<u8>> {
@@ -133,22 +155,41 @@ fn build_snapshot(snapshot: &Snapshot, store: &Store, cache: &dyn CompileCache) 
             .map(|f| f.bytes.clone())
             .ok_or_else(|| EngineError::Invalid(format!("{path} is not in the snapshot")))
     };
-    Ok(build(
+    let commit = Commit {
+        source: snapshot.kind,
+        commit: snapshot.commit.clone(),
+        as_of: snapshot.as_of.clone(),
+        tree: snapshot.tree(),
+        fetch: &fetch,
+        records: None,
+        embedder: embedder_spec(embedder),
+    };
+    Ok(build_embedded(
         previous.as_ref(),
         &blocks,
         cache,
-        Commit {
-            source: snapshot.kind,
-            commit: snapshot.commit.clone(),
-            as_of: snapshot.as_of.clone(),
-            tree: snapshot.tree(),
-            fetch: &fetch,
-            records: None,
-            embedder: None,
-        },
-        &NoVectors,
+        commit,
+        &hash_embed_all,
         MergePolicy::default(),
     )?)
+}
+
+/// The embedder a `--embedder` names.
+pub(crate) fn embedder_spec(name: Option<&str>) -> Option<EmbedderSpec> {
+    name.map(|name| EmbedderSpec {
+        name: name.to_owned(),
+        model: kiwi_engine::query::embed::HASH_MODEL.to_owned(),
+        dims: kiwi_index::DIMS as u32,
+        network: false,
+    })
+}
+
+/// The hash embedder over many texts.
+pub(crate) fn hash_embed_all(texts: &[String]) -> Vec<Vec<f32>> {
+    texts
+        .iter()
+        .map(|t| kiwi_engine::query::embed::hash_embed(t))
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -179,7 +220,7 @@ fn cmd_build(args: &SourceArgs) -> Result<i32> {
     let snapshot = args.snapshot()?;
     let store = args.store();
     let _lock = store.lock()?;
-    let built = build_snapshot(&snapshot, &store, &store.cache())?;
+    let built = build_snapshot(&snapshot, &store, &store.cache(), args.embedder.as_deref())?;
     let id = store.publish(&built.segments, &built.manifest, &built.manifest_bytes)?;
     let (errors, warnings) = counts(&built.manifest.lint);
     let out = BuildOutput {
@@ -255,7 +296,12 @@ fn print_findings(findings: &[Finding], json: bool) -> Result<()> {
 fn cmd_lint(args: &SourceArgs) -> Result<i32> {
     let snapshot = args.snapshot()?;
     let store = args.store();
-    let built = build_snapshot(&snapshot, &store, &ReadOnlyCache(store.cache()))?;
+    let built = build_snapshot(
+        &snapshot,
+        &store,
+        &ReadOnlyCache(store.cache()),
+        args.embedder.as_deref(),
+    )?;
     print_findings(&built.manifest.lint, args.json)?;
     let (errors, warnings) = counts(&built.manifest.lint);
     if !args.json {
@@ -338,7 +384,12 @@ fn cmd_check(args: &SourceArgs) -> Result<i32> {
         policy_passed: None,
         policy_failed: None,
     };
-    match build_snapshot(&snapshot, &store, &ReadOnlyCache(store.cache())) {
+    match build_snapshot(
+        &snapshot,
+        &store,
+        &ReadOnlyCache(store.cache()),
+        args.embedder.as_deref(),
+    ) {
         Ok(built) => {
             let (errors, warnings) = counts(&built.manifest.lint);
             out.lint_errors = errors;

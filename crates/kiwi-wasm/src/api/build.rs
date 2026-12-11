@@ -575,6 +575,7 @@ mod tests {
             &view(
                 &manifest,
                 r#"{"principal":"alice","client":"cli","channel":"http"}"#,
+                None,
             )
             .unwrap(),
         )

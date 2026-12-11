@@ -39,6 +39,26 @@ tables name (`client_secret`, `headers_secret`, a webhook's `secret`) starts wit
 A change to `[atoms]` changes every compile key, so it rebuilds every document; a change
 to the server's tables compiles nothing.
 
+### `[retrieval]`
+
+The query engine reads this table as it is (the server passes it as each corpus's
+`config`), and refuses any other key.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `retrieval.map_budget` | `4000` | `kiwi_map` tokens when a call names none. |
+| `retrieval.search_budget` | `1000` | `kiwi_search` tokens for each query when a call names none. |
+| `retrieval.search_limit` | `10` | `kiwi_search` results for each query when a call names none (at most 50). |
+| `retrieval.read_budget` | `12000` | `kiwi_read` tokens (and a `literal` page's) when a call names none. Every budget is at least 50 and at most 32,000. |
+| `retrieval.rrf_k` | `60` | The `k` of reciprocal rank fusion. |
+| `retrieval.approved_boost` | `1.02` | Score multiplier for atoms of approved documents. |
+| `retrieval.hidden` | `invisible` | How atoms the caller may not see are shown: `invisible`, or `stub` (stubs that name the owner, and `redacted` counts). |
+| `retrieval.lexical_weight` | none | A convex fusion of the lexical and dense lists, the lexical share in `0..=1`; none fuses them by rank. |
+| `retrieval.rerank_top_k` | `0` | Results from the top a reranker reorders; 0 is off. |
+| `retrieval.rerank_margin` | `1.5` | The rerank is skipped when the first fused score is this many times the second's. |
+| `retrieval.exact_weight` | `0.25` | The weight of a query word's exact form, with its diacritics, added to its folded form's. |
+| `retrieval.bigram_weight` | `0` | The weight of a query's Vietnamese syllable bigrams. |
+
 ### `[signin]`
 
 | Key | Default | Meaning |
@@ -273,6 +293,7 @@ command takes the corpus directory (default `.`) and:
 | `--store <dir>` | the local blob directory (default `<corpus>/.kiwi/build`) |
 | `--as-of <YYYY-MM-DD>` | the date review deadlines are checked against (default the commit's date, or today for a directory) |
 | `--json` | print JSON |
+| `--embedder hash` | embed passages with the deterministic `hash` embedder (no model; for tests and Kiwi-Bench) |
 
 | Command | Does |
 | --- | --- |
@@ -280,6 +301,8 @@ command takes the corpus directory (default `.`) and:
 | `kiwi lint` | prints the lint findings; exit code 1 on errors |
 | `kiwi check` | checks a snapshot as a pull-request check does: it compiles, its ids are unique, it has no lint errors and the policy passes its tests; exit code 1 otherwise |
 | `kiwi policy test` | runs `.kiwi/policy.tests.yaml` against the policy and `principals.yaml` |
+| `kiwi query --tool <map\|search\|read\|trace\|resource> --request <json> --principal <id> [--client cli] [--channel stdio] [--shards n]` | answers a tool call on the store's snapshot as that principal gets it, through the shards and coordinator a server runs |
+| `kiwi bench [corpus] [--questions] [--principals] [--embedder hash] [--synthetic n]… [--baseline file]` | Kiwi-Bench: quality per mode on a corpus and its questions, and latency, bytes read and shard memory per tool at synthetic scale points |
 
 ## Proposals
 

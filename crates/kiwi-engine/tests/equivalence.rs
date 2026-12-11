@@ -3,7 +3,12 @@
 //! built incrementally on the previous one is logically identical to a fresh build of
 //! the same commit — the same global order, documents, atoms, bodies, postings,
 //! vectors, live statistics, keys, edges, lint findings and governance — and a build
-//! that fails fails the same way both ways.
+//! that fails fails the same way both ways. At the end of each sequence every tool
+//! answers byte for byte the same, for every principal, on the fresh build served by
+//! one shard, on the incremental snapshot spread over shards at random, and on the
+//! incremental snapshot merged — each with the same records in shard 0's memtable (a
+//! new record and a newer version of a snapshot document), searched with a reranker for
+//! one principal and in stub mode for the other.
 //!
 //! `PROPTEST_CASES` sets the number of sequences (64 by default).
 
@@ -11,7 +16,7 @@
 
 mod common;
 
-use common::{Repo, Store, embedder};
+use common::{Options, Repo, Served, Store, ask_opts, battery, compiled, embedder, record_row};
 use kiwi_core::ClassId;
 use kiwi_core::manifest::{ClassStats, Manifest, MergePolicy};
 use kiwi_engine::EngineError;
@@ -310,13 +315,99 @@ fn failure(error: &EngineError) -> String {
     }
 }
 
-fn run(sequence: &[Vec<Op>], policy: MergePolicy) -> Result<(), TestCaseError> {
+/// Who the answers are compared for.
+const PRINCIPALS: &str = "principals:\n  - id: alice\n    groups: [staff, legal, finance]\n  - id: bob\n    groups: []\nclients:\n  - id: cli\n";
+
+/// The calls compared at the end of a sequence.
+fn tools() -> Vec<kiwi_engine::query::Tool<'static>> {
+    let searches = vec![
+        vec!["payments ledger".to_owned(), "Thanh toan".to_owned()],
+        vec!["ADR-1 decision".to_owned(), "idempotent keys retry".to_owned()],
+    ];
+    let ids = vec!["ADR-1".to_owned(), "notes/n1".to_owned(), "glossary".to_owned()];
+    let mut tools = battery(&searches, &ids, &["ledger"]);
+    tools.retain(|t| !matches!(t, kiwi_engine::query::Tool::Map(r) if r.scope.as_deref() == Some("vision")));
+    tools
+}
+
+/// Every answer of [`tools`] on `served`, for each principal: alice's searches are
+/// reranked, bob sees stubs.
+fn answers(served: &Served) -> Vec<String> {
+    let mut out = Vec::new();
+    for (principal, options) in [
+        (
+            "alice",
+            Options {
+                rerank: true,
+                ..Options::default()
+            },
+        ),
+        (
+            "bob",
+            Options {
+                stub: true,
+                ..Options::default()
+            },
+        ),
+    ] {
+        let view = served.view(principal, "cli", "stdio");
+        for tool in tools() {
+            out.push(ask_opts(
+                &[served],
+                std::slice::from_ref(&view),
+                &tool,
+                options,
+                None,
+            ));
+        }
+    }
+    out
+}
+
+/// The memtable rows of the records: a new one, and a newer version of `notes/n1.md`
+/// when the repository has it.
+fn records(repo: &Repo, model: &str) -> Vec<kiwi_engine::query::shard::MemtableRow> {
+    let mut with = repo.clone();
+    with.set(
+        "records/r1.md",
+        "---\nid: REC-1\n---\n# Ledger record\n\nThe payments ledger keeps idempotent keys for every retry.\n",
+    );
+    let mut paths = vec!["records/r1"];
+    if let Some(text) = repo.files.get("notes/n1.md") {
+        with.set("notes/n1.md", format!("{text}\nA ledger line the record adds.\n"));
+        paths.push("notes/n1");
+    }
+    let (governance, docs, _) = compiled(&with);
+    docs.iter()
+        .filter(|input| paths.contains(&input.doc.path.as_str()))
+        .map(|input| record_row(input, &governance, &embedder(model), 3))
+        .collect()
+}
+
+/// Segments spread over up to three shards, at random.
+fn layout(segments: usize, seed: u64) -> Vec<Vec<usize>> {
+    let mut shards: Vec<Vec<usize>> = vec![Vec::new(); 3];
+    for segment in 0..segments {
+        let pick = (seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(segment as u64 * 1442695040888963407)
+            >> 33)
+            % 3;
+        shards[pick as usize].push(segment);
+    }
+    shards.retain(|s| !s.is_empty());
+    shards
+}
+
+fn run(sequence: &[Vec<Op>], policy: MergePolicy, seed: u64) -> Result<(), TestCaseError> {
     let mut repo = Repo::default();
+    repo.set(".kiwi/principals.yaml", PRINCIPALS);
     repo.set("KIWIOWNERS", OWNERS[0]);
     repo.set(".kiwi/kiwi.toml", CONFIGS[0]);
     repo.set(".kiwi/policy.cedar", POLICIES[1]);
     let mut incremental = Store::new(policy);
     let mut model = "m1";
+    let mut last: Option<(Store, usize)> = None;
     for (i, ops) in sequence.iter().enumerate() {
         for op in ops {
             match op {
@@ -365,11 +456,12 @@ fn run(sequence: &[Vec<Op>], policy: MergePolicy) -> Result<(), TestCaseError> {
                 // A merge of the incremental snapshot writes the fresh build's base.
                 let merged = kiwi_engine::merge(im, &incremental.blocks).unwrap();
                 prop_assert_eq!(
-                    merged.segment.map(|(id, _)| id),
+                    merged.segment.as_ref().map(|(id, _)| *id),
                     fm.segments.first().map(|s| s.id),
                     "the merged base differs at commit {}",
                     i
                 );
+                last = Some((fresh, i));
             }
             (Err(a), Err(b)) => prop_assert_eq!(failure(&a), failure(&b), "failures differ at commit {}", i),
             (Ok(_), Err(b)) => {
@@ -377,6 +469,35 @@ fn run(sequence: &[Vec<Op>], policy: MergePolicy) -> Result<(), TestCaseError> {
             }
             (Err(a), Ok(_)) => prop_assert!(false, "only the fresh build failed at commit {}: {}", i, a),
         }
+        if !matches!(&last, Some((_, at)) if *at == i) {
+            last = None;
+        }
+    }
+    // The last commit built both ways with every vector: compare the answers.
+    if let Some((fresh, _)) = last {
+        let (fm, im) = (
+            fresh.manifest.as_ref().unwrap(),
+            incremental.manifest.as_ref().unwrap(),
+        );
+        let rows = records(&repo, model);
+        let expected = answers(&Served::new(fm, &fresh.blocks, &[]).with_memtable(&rows));
+        let spread =
+            Served::new(im, &incremental.blocks, &layout(im.segments.len(), seed)).with_memtable(&rows);
+        prop_assert_eq!(
+            &answers(&spread),
+            &expected,
+            "answers differ on the incremental snapshot"
+        );
+        let merged = kiwi_engine::merge(im, &incremental.blocks).unwrap();
+        let mut blocks = incremental.blocks.clone();
+        if let Some((_, bytes)) = merged.segment {
+            blocks.insert(bytes);
+        }
+        prop_assert_eq!(
+            &answers(&Served::new(&merged.manifest, &blocks, &[]).with_memtable(&rows)),
+            &expected,
+            "answers differ on the merged snapshot"
+        );
     }
     Ok(())
 }
@@ -393,7 +514,8 @@ proptest! {
         sequence in commits(),
         max_deltas in 1u32..4,
         max_dead_permille in prop::sample::select(vec![200u32, 500, 1000]),
+        seed in any::<u64>(),
     ) {
-        run(&sequence, MergePolicy { max_deltas, max_dead_permille })?;
+        run(&sequence, MergePolicy { max_deltas, max_dead_permille }, seed)?;
     }
 }
