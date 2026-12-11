@@ -10,13 +10,13 @@ import type { KiwiNodeOptions, NodeComponents } from "./serve.js";
  * `kiwi-node`: a self-hosted deployment in one process.
  *
  *     KIWI_ORIGIN=https://kiwi.example.com KIWI_DATA_DIR=/var/lib/kiwi \
- *     KIWI_COMPONENTS=@kiwi/engine-wasm/node node kiwi-node.mjs [--port 8787] [--host 0.0.0.0]
+ *     KIWI_COMPONENTS=@kiwi/adapter-node/main node kiwi-node.mjs [--port 8787] [--host 0.0.0.0]
  *     node kiwi-node.mjs --stdio --principal alice [--client cli]
  *
  * | Variable | Meaning |
  * | --- | --- |
  * | `KIWI_DATA_DIR` | where the SQLite files and (by default) the blobs live |
- * | `KIWI_COMPONENTS` | the module whose default export is `(env) => components` (the engine binding) |
+ * | `KIWI_COMPONENTS` | the module whose default export is `(env) => components`: `@kiwi/adapter-node/main` binds the engine's wasm build module |
  * | `KIWI_S3_ENDPOINT`, `KIWI_S3_BUCKET`, `KIWI_S3_REGION`, `KIWI_S3_PREFIX` | an S3 bucket instead of the filesystem |
  * | `KIWI_S3_ACCESS_KEY_ID`, `KIWI_S3_SECRET_ACCESS_KEY` | its credentials |
  * | `KIWI_INTERNAL_HOSTS` | hosts on the private network outbound requests may reach (comma-separated) |

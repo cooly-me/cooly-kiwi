@@ -24,6 +24,7 @@ import {
   type ProposeTarget,
   type View,
 } from "@kiwi/engine";
+import { PortError, type ShardEngineFactory } from "@kiwi/ports";
 import { z } from "zod";
 import { instantiateBuildModule, type RawBuildModule, type RawOutput } from "./raw.js";
 
@@ -626,5 +627,12 @@ export class WasmEngine implements KiwiEngine {
       throw new EngineError("the governance was not parsed by this engine");
     }
     return labelView(this.build, files, governance, identity);
+  }
+}
+
+/** Refuses to open a shard engine: the deployment binds no query module. */
+export class UnboundShardEngines implements ShardEngineFactory {
+  open(): never {
+    throw new PortError("not_found", "this deployment binds no query module");
   }
 }

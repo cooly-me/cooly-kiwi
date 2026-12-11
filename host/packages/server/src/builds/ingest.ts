@@ -182,9 +182,22 @@ export class RecordIngest implements IngestService {
   }
 
   /**
-   * The ingest calls, for the HTTP entry and for an RPC binding on the same platform account
-   * (whose caller names an agent of the directory).
+   * The RPC entry for a binding on the same platform account: the binding is the credential,
+   * and the caller names who writes, a principal of the served directory.
    */
+  async rpc(corpusName: string, principal: string, raw: unknown): Promise<IngestAnswer> {
+    const governance = await servedGovernance(this.#context);
+    if (governance === null) {
+      return refuse(404, "not_found", `${corpusName} is not a record corpus`);
+    }
+    const directory = this.#context.deps.engine.governance(governance.files).directory;
+    if (!directory.principals.some((entry) => entry.id === principal)) {
+      return refuse(403, "unknown_principal", `${principal} is not in principals.yaml`);
+    }
+    return this.ingest(corpusName, principal, raw);
+  }
+
+  /** The ingest calls, once the caller is known. */
   async ingest(corpusName: string, principal: string, raw: unknown): Promise<IngestAnswer> {
     const parsed = ingestBodySchema.safeParse(raw);
     if (!parsed.success) {

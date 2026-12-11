@@ -1,6 +1,7 @@
 import type { ForgeSignal } from "@kiwi/connect-client";
 import type { AnswerFacts, EngineIdentity, Governance, View } from "@kiwi/engine";
 import type { JobDefinition, JsonValue, Pointer, ScheduledTask, TelemetryScope } from "@kiwi/ports";
+import { ToolRefusal } from "./mcp/calls.js";
 import type { MapArgs, ReadArgs, SearchArgs, TraceArgs, ProposeArgs } from "./mcp/schemas.js";
 
 /**
@@ -103,4 +104,34 @@ export interface IngestRequest {
 /** Record ingest (`POST /ingest/<corpus>`): upserts, deletes and reconcile sessions. */
 export interface IngestService {
   handle(ingest: IngestRequest): Promise<Response>;
+}
+
+/**
+ * The query orchestration of a deployment that binds no query side yet: every read tool is
+ * refused as unavailable, so builds, proposals and ingest run while queries do not.
+ */
+export class UnservedQueries implements QueryOrchestrator {
+  #refuse(): never {
+    throw new ToolRefusal("unavailable", "This deployment does not serve queries.");
+  }
+
+  async map(): Promise<ToolAnswer> {
+    return this.#refuse();
+  }
+
+  async search(): Promise<ToolAnswer> {
+    return this.#refuse();
+  }
+
+  async read(): Promise<ToolAnswer> {
+    return this.#refuse();
+  }
+
+  async trace(): Promise<ToolAnswer> {
+    return this.#refuse();
+  }
+
+  async resource(): Promise<ToolAnswer | null> {
+    return this.#refuse();
+  }
 }

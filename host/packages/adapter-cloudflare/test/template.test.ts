@@ -58,6 +58,8 @@ describe("wrangler template", () => {
       "KIWI_ORIGIN",
       "KIWI_CORPUS_NAME",
       "KIWI_FORGE",
+      "KIWI_REPOSITORY",
+      "KIWI_BRANCH",
     ]);
   });
 

@@ -3,3 +3,4 @@ node_modules
 dist
 .wrangler
 host/packages/engine-wasm/wasm
+host/packages/adapter-cloudflare/test/.generated

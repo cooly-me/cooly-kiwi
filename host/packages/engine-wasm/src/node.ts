@@ -1,5 +1,9 @@
 import { readFile } from "node:fs/promises";
 
+interface WasmCompiler {
+  compile(bytes: Uint8Array<ArrayBuffer>): Promise<WebAssembly.Module>;
+}
+
 /**
  * The build module on Node: compiled from the package's `wasm/kiwi_build.wasm` (built by
  * `pnpm --filter @kiwi/engine-wasm build`). On Workers the module is imported as a
@@ -15,5 +19,7 @@ export async function loadBuildModule(): Promise<WebAssembly.Module> {
       `the build module is missing at ${url.pathname}: run pnpm --filter @kiwi/engine-wasm build`,
     );
   }
-  return WebAssembly.compile(bytes);
+  // Node's globals hold WebAssembly; a project typed for Node alone declares only its types.
+  const runtime = (globalThis as unknown as { WebAssembly: WasmCompiler }).WebAssembly;
+  return runtime.compile(bytes);
 }
