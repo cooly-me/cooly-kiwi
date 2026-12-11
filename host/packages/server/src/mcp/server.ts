@@ -193,7 +193,7 @@ export function buildMcpServer(context: CallContext): McpServer {
       title: "Feedback",
       description:
         "Record whether atoms answered a query: useful, wrong, or missing (knowledge that should " +
-        "exist). Missing feeds the writers' knowledge-gap queue.",
+        "exist). Kiwi keeps each verdict with the corpus.",
       inputSchema: feedbackSchema,
       annotations: WRITE,
     },
