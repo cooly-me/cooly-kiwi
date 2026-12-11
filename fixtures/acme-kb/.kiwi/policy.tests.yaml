@@ -23,3 +23,7 @@ tests:
   - { name: platform merges internal directly, principal: paul, action: merge, label: internal, expect: allow }
   - { name: others need review, principal: alice, action: merge, label: internal, expect: deny }
   - { name: no direct merge of confidential, principal: erin, action: merge, label: confidential, groups: [finance], expect: deny }
+  - { name: the embedder is sent public content, principal: "plugin:embedder", channel: network, label: public, expect: allow }
+  - { name: the embedder is sent nothing internal, principal: "plugin:embedder", channel: network, label: internal, expect: deny }
+  - { name: the reranker is sent public content, principal: "plugin:reranker", channel: network, label: public, expect: allow }
+  - { name: local models read everything, principal: "plugin:hash", channel: local, label: confidential, groups: [finance], expect: allow }

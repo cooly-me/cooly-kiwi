@@ -33,9 +33,10 @@ permit (principal in Kiwi::Group::"staff", action == Kiwi::Action::"propose", re
 permit (principal in Kiwi::Group::"platform", action == Kiwi::Action::"merge", resource)
 when { resource.label == "public" || resource.label == "internal" };
 
-// Models on this machine (`plugin:<name>` on the `local` channel) may read everything. A
-// model reached over the network (channel `network`, such as Workers AI) reads nothing
-// here: a deployment permits it the labels it may be sent.
+// Models on this machine (`plugin:<name>` on the `local` channel) may read everything.
+// Models reached over the network (`plugin:embedder` and `plugin:reranker` on Workers AI or
+// an OpenAI-compatible endpoint) are sent only what the public rule above lets anyone read:
+// public sections are searched by meaning too, everything else lexically.
 permit (principal, action == Kiwi::Action::"read", resource)
 when { context.client == "plugin" && context.channel == "local" };
 

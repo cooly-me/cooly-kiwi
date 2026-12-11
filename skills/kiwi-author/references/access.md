@@ -109,7 +109,14 @@ tests:
 
 Each case names `principal`, `label` and `expect` (`allow` or `deny`), and optionally
 `groups`, `client` (its grant in `principals.yaml` then applies too), `channel` (default
-`stdio`) and `action` (`read`, `propose` or `merge`; default `read`).
+`stdio`) and `action` (`read`, `propose` or `merge`; default `read`). A case whose principal
+is `plugin:embedder` or `plugin:reranker` asks what that model may be sent, on the channel
+`network` or `local`:
+
+```yaml
+  - { name: the embedder is sent public content, principal: "plugin:embedder",
+      channel: network, label: public, expect: allow }
+```
 
 ## Principals, clients and grants
 
