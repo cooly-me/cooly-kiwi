@@ -1,7 +1,10 @@
 import type { Governance, KiwiEngine } from "@kiwi/engine";
 import {
   PortError,
+  blake3Hex,
   fromUtf8,
+  getVerified,
+  sha256Hex,
   utf8,
   type BlobStore,
   type CorpusCoordinator,
@@ -17,9 +20,38 @@ import { readSettings, type ServerSettings } from "./settings.js";
  */
 export const BLOB_LAYOUT = Object.freeze({
   manifest: (id: string): string => `manifests/${id}`,
-  segment: (id: string): string => `segments/${id}`,
-  /** The governance files of a manifest, extracted once, so a request never reads a manifest. */
-  governance: (manifest: string): string => `governance/${manifest}.json`,
+  /**
+   * A segment by its engine id. Engine ids are BLAKE3, so the key does not end in a bare
+   * hex digest, which the shard would check as SHA-256 while hydrating.
+   */
+  segment: (id: string): string => `segments/${id}.seg`,
+  /** The engine id of a segment key, or `null` for another key. */
+  segmentId: (key: string): string | null =>
+    /^segments\/([0-9a-f]{64})\.seg$/.exec(key)?.[1] ?? null,
+  /** A compiled document by its compile key: the compile cache builds, checks and proposals share. */
+  compiled: (key: string): string => `compile/${key}`,
+  /** A build job's scratch (its plan and vectors), removed when the job ends. */
+  scratch: (job: string): string => `builds/${job}/`,
+  /** An open pull request's latest check: its head and base manifest. */
+  openCheck: (corpus: string, pull: number): string => `checks/${corpus}/open/${pull}`,
+  openChecks: (corpus: string): string => `checks/${corpus}/open/`,
+  /** A check's result, keyed by the hash of (head tree, base manifest). */
+  checkResult: (corpus: string, key: string): string => `checks/${corpus}/results/${key}`,
+  /** A reconcile session of a record corpus: its state and the paths each put sent. */
+  ingestSession: (corpus: string, session: string): string => `ingest/${corpus}/${session}/`,
+  /** A running job's pin: the keys garbage collection keeps for it. */
+  pin: (job: string): string => `gc/pins/${job}`,
+  pins: "gc/pins/",
+  /** Garbage collection's record of unreferenced keys: the current run, and its pages. */
+  gcCurrent: "gc/current.json",
+  gcPage: (run: number, page: number): string =>
+    `gc/runs/${String(run).padStart(12, "0")}/${String(page).padStart(8, "0")}`,
+  gcRun: (run: number): string => `gc/runs/${String(run).padStart(12, "0")}/`,
+  /**
+   * The governance files of a snapshot as JSON, under the SHA-256 of that JSON: the pointer
+   * names the hash, so a request reads them (checked) and never reads a manifest.
+   */
+  governance: (hash: string): string => `governance/${hash}`,
   /** The NDJSON archive of a corpus's audit and event batches, by sequence number. */
   archive: (corpus: string, shard: number, seq: number): string =>
     `telemetry/${corpus}/${shard}/${String(seq).padStart(12, "0")}.ndjson`,
@@ -27,6 +59,49 @@ export const BLOB_LAYOUT = Object.freeze({
 });
 
 const filesSchema = z.record(z.string(), z.string());
+
+/** The JSON a snapshot's governance files are kept as, and its key's hash. */
+export function governanceBlob(files: Readonly<Record<string, string>>): {
+  readonly bytes: Uint8Array;
+  readonly hash: string;
+} {
+  const sorted = Object.fromEntries(Object.entries(files).sort(([a], [b]) => (a < b ? -1 : 1)));
+  const bytes = utf8(JSON.stringify(sorted));
+  return { bytes, hash: sha256Hex(bytes) };
+}
+
+/**
+ * The governance files a pointer serves: from their JSON, checked against the hash the
+ * pointer names, or else from the manifest itself (checked against its id).
+ */
+export async function governanceFiles(
+  blobs: BlobStore,
+  engine: KiwiEngine,
+  pointer: Pointer,
+): Promise<Readonly<Record<string, string>>> {
+  if (pointer.governance !== null) {
+    const bytes = await getVerified(blobs, BLOB_LAYOUT.governance(pointer.governance));
+    const parsed = filesSchema.safeParse(JSON.parse(fromUtf8(bytes)));
+    if (!parsed.success) {
+      throw new PortError("integrity", `governance ${pointer.governance} is not governance files`);
+    }
+    return parsed.data;
+  }
+  return engine.manifestSummary(await readManifest(blobs, pointer.manifest)).governanceFiles;
+}
+
+/** A manifest's bytes, checked against the content id they are kept under. */
+export async function readManifest(blobs: BlobStore, id: string): Promise<Uint8Array> {
+  const bytes = await blobs.get(BLOB_LAYOUT.manifest(id));
+  if (bytes === null) {
+    throw new PortError("not_found", `manifest ${id} is not in the blob store`);
+  }
+  // Manifests are addressed by the BLAKE3 of their bytes, as the engine computes ids.
+  if (blake3Hex(bytes) !== id) {
+    throw new PortError("integrity", `manifest ${id} does not match its id`);
+  }
+  return bytes;
+}
 
 /** A corpus's served snapshot with the server's settings from its governance. */
 export interface ServedSnapshot extends CorpusSnapshot {
@@ -59,7 +134,7 @@ export class Snapshots {
   }
 
   async at(corpus: string, pointer: Pointer): Promise<ServedSnapshot> {
-    const parsed = await this.#governanceOf(pointer.manifest);
+    const parsed = await this.#governanceOf(pointer);
     const blobs = this.#blobs;
     let manifest: Uint8Array | null = null;
     return {
@@ -75,38 +150,16 @@ export class Snapshots {
   }
 
   async #governanceOf(
-    manifest: string,
+    pointer: Pointer,
   ): Promise<{ governance: Governance; settings: ServerSettings }> {
-    const known = this.#parsed.get(manifest);
+    const known = this.#parsed.get(pointer.manifest);
     if (known !== undefined) {
       return known;
     }
-    const files = await this.#filesOf(manifest);
+    const files = await governanceFiles(this.#blobs, this.#engine, pointer);
     const governance = this.#engine.governance(files);
     const parsed = { governance, settings: readSettings(governance.kiwiToml) };
-    this.#parsed.set(manifest, parsed);
+    this.#parsed.set(pointer.manifest, parsed);
     return parsed;
   }
-
-  async #filesOf(manifest: string): Promise<Readonly<Record<string, string>>> {
-    const key = BLOB_LAYOUT.governance(manifest);
-    const cached = await this.#blobs.get(key);
-    if (cached !== null) {
-      const parsed = filesSchema.safeParse(JSON.parse(fromUtf8(cached)));
-      if (parsed.success) {
-        return parsed.data;
-      }
-    }
-    const summary = this.#engine.manifestSummary(await readManifest(this.#blobs, manifest));
-    await this.#blobs.put(key, utf8(JSON.stringify(summary.governanceFiles)), { ifAbsent: true });
-    return summary.governanceFiles;
-  }
-}
-
-async function readManifest(blobs: BlobStore, id: string): Promise<Uint8Array> {
-  const bytes = await blobs.get(BLOB_LAYOUT.manifest(id));
-  if (bytes === null) {
-    throw new PortError("not_found", `manifest ${id} is not in the blob store`);
-  }
-  return bytes;
 }

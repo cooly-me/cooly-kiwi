@@ -148,3 +148,17 @@ function rotr(x: number, n: number): number {
 export function sha256Sync(bytes: Uint8Array): Uint8Array {
   return new Sha256().update(bytes).digest();
 }
+
+/** HMAC-SHA-256 (RFC 2104), synchronous. */
+export function hmacSha256(key: Uint8Array, message: Uint8Array): Uint8Array {
+  const block = new Uint8Array(64);
+  block.set(key.length > 64 ? new Sha256().update(key).digest() : key);
+  const inner = new Sha256()
+    .update(block.map((byte) => byte ^ 0x36))
+    .update(message)
+    .digest();
+  return new Sha256()
+    .update(block.map((byte) => byte ^ 0x5c))
+    .update(inner)
+    .digest();
+}

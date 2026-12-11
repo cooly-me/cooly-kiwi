@@ -482,7 +482,9 @@ hypothetical answer), optional filters, a token budget and a limit, both for eac
    its queries in one call; every shard compares their bits with every allowed vector by
    Hamming distance, the global nearest 200 per query are rescored with the int8 dot
    product by the shards that hold them. There is no vector database and no approximate
-   index; a shard scans at most 250,000 vectors. Kiwi-Bench uses the deterministic `hash`
+   index; a shard scans at most 250,000 live vectors that pass the view and the filters,
+   and one holding more leaves its candidates out (`degraded`) while the others' count.
+   Kiwi-Bench uses the deterministic `hash`
    embedder, which needs no model.
 5. **Fusion.** Reciprocal rank fusion (`k = 60`) across tiers and queries, weighted by
    tier (whole-query exact matches highest). Every list is credited to the query that

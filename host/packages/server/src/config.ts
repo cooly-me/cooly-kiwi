@@ -15,6 +15,8 @@ import { z } from "zod";
  * | `KIWI_CONNECT_URL` | Kiwi Connect's origin (with `connect`) |
  * | `KIWI_INSTALLATION_ID` | the GitHub App installation on the knowledge repository |
  * | `KIWI_GITHUB_APP_ID`, `KIWI_GITHUB_CLIENT_ID` | the deployment's own App (with `github-app`) |
+ * | `KIWI_REPOSITORY` | the knowledge repository, `owner/name` (builds, PR checks, proposals) |
+ * | `KIWI_BRANCH` | the branch served (default `main`) |
  *
  * Secrets: `KIWI_CONNECT_KEY` (the deployment's ES256 private JWK, with `connect`);
  * `KIWI_GITHUB_APP_KEY`, `KIWI_GITHUB_CLIENT_SECRET`, `KIWI_GITHUB_WEBHOOK_SECRET` (with
@@ -25,6 +27,10 @@ export interface DeploymentConfig {
   readonly origin: string;
   readonly corpus: string;
   readonly forge: ForgeConfig;
+  /** The knowledge repository (`owner/name`); `null` when the deployment builds nothing. */
+  readonly repository: string | null;
+  /** The branch whose head is served. */
+  readonly branch: string;
 }
 
 export type ForgeConfig =
@@ -59,6 +65,14 @@ const envSchema = z.object({
   KIWI_INSTALLATION_ID: installation.optional(),
   KIWI_GITHUB_APP_ID: z.string().min(1).optional(),
   KIWI_GITHUB_CLIENT_ID: z.string().min(1).optional(),
+  KIWI_REPOSITORY: z
+    .string()
+    .regex(/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/, "owner/name")
+    .optional(),
+  KIWI_BRANCH: z
+    .string()
+    .regex(/^[A-Za-z0-9._/-]{1,200}$/)
+    .default("main"),
 });
 
 export class ConfigError extends Error {
@@ -94,7 +108,13 @@ export function readConfig(env: Readonly<Record<string, unknown>>): DeploymentCo
   } catch {
     throw new ConfigError("KIWI_CORPUS_NAME is not a valid corpus name");
   }
-  return { origin, corpus: vars.KIWI_CORPUS_NAME, forge: forgeOf(vars) };
+  return {
+    origin,
+    corpus: vars.KIWI_CORPUS_NAME,
+    forge: forgeOf(vars),
+    repository: vars.KIWI_REPOSITORY ?? null,
+    branch: vars.KIWI_BRANCH,
+  };
 }
 
 function forgeOf(vars: z.infer<typeof envSchema>): ForgeConfig {

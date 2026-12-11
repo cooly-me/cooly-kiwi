@@ -12,6 +12,8 @@
 //   KIWI_CONNECT_URL      Kiwi Connect's origin (with "connect")
 //   KIWI_INSTALLATION_ID  the GitHub App installation on the knowledge repository
 //   KIWI_GITHUB_APP_ID, KIWI_GITHUB_CLIENT_ID   your own App (with "github-app")
+//   KIWI_REPOSITORY       the knowledge repository, owner/name (builds, PR checks, proposals)
+//   KIWI_BRANCH           the branch served (default "main")
 //
 // Secrets (`npx kiwi secret set NAME`, or `wrangler secret put NAME`):
 //   KIWI_CONNECT_KEY      the deployment's ES256 private JWK (with "connect")
@@ -30,6 +32,8 @@
     "KIWI_ORIGIN": "https://kiwi.example.com",
     "KIWI_CORPUS_NAME": "default",
     "KIWI_FORGE": "connect",
+    "KIWI_REPOSITORY": "acme/knowledge",
+    "KIWI_BRANCH": "main",
   },
   "durable_objects": {
     "bindings": [
@@ -51,6 +55,8 @@
     "consumers": [{ "queue": "kiwi-events", "max_batch_size": 100, "max_retries": 15 }],
   },
   "workflows": [{ "binding": "KIWI_JOBS", "name": "kiwi-jobs", "class_name": "KiwiJobs" }],
+  // Record ingest over RPC: another Worker on the account binds this one's KiwiIngest
+  // entrypoint ({ "binding": "KIWI", "service": "kiwi", "entrypoint": "KiwiIngest" }).
   "ai": { "binding": "KIWI_AI" },
   "analytics_engine_datasets": [{ "binding": "KIWI_METRICS", "dataset": "kiwi_metrics" }],
   // Workers Rate Limiting, per client address on the OAuth and Connect routes and per
@@ -58,7 +64,8 @@
   "ratelimits": [
     { "name": "KIWI_RATE_LIMIT", "namespace_id": "5101", "simple": { "limit": 300, "period": 60 } },
   ],
-  // The server's tasks (kiwiCrons): audit batches each minute, Connect mints and OAuth
-  // cleanup each hour, token expiry notices each day.
-  "triggers": { "crons": ["* * * * *", "0 * * * *", "0 0 * * *"] },
+  // The server's tasks (kiwiCrons): audit batches each minute, the build reconcile tick every
+  // five minutes, Connect mints and OAuth cleanup each hour, token expiry notices and garbage
+  // collection each day.
+  "triggers": { "crons": ["* * * * *", "*/5 * * * *", "0 * * * *", "0 0 * * *"] },
 }

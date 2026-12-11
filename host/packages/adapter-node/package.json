@@ -8,7 +8,8 @@
     "node": ">=22.5"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./main": "./src/main.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -31,7 +32,8 @@
     "@opentelemetry/sdk-metrics": "3.1.2",
     "@opentelemetry/sdk-trace": "3.1.2",
     "aws4fetch": "^1.0.20",
-    "undici": "6.22.0"
+    "undici": "6.22.0",
+    "@kiwi/engine-wasm": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.19.0",

@@ -314,6 +314,54 @@ export function describeCorpusCoordinator(
     });
 
     describe("lint state and feedback", () => {
+      it("carries the governance hash a publisher names on its pointer", async () => {
+        const { corpus } = await setup();
+        const lease = await leased(corpus);
+        const governance = "a".repeat(64);
+        const first = await corpus.publish({
+          lease,
+          from: null,
+          commit: commit(1),
+          manifest: "manifests/1",
+          lineage: [],
+          governance,
+        });
+        expect(first).toMatchObject({ ok: true, pointer: { governance } });
+        expect((await corpus.head())?.governance).toBe(governance);
+        await corpus.publish({
+          lease,
+          from: commit(1),
+          commit: commit(2),
+          manifest: "manifests/2",
+          lineage: [commit(1)],
+        });
+        expect((await corpus.head())?.governance).toBeNull();
+        await expect(
+          corpus.publish({
+            lease,
+            from: commit(2),
+            commit: commit(3),
+            manifest: "manifests/3",
+            lineage: [commit(2)],
+            governance: "not a hash",
+          }),
+        ).rejects.toSatisfy((e) => isPortError(e, "invalid_argument"));
+      });
+
+      it("keeps an audit note once per key", async () => {
+        const { corpus } = await setup();
+        expect(await corpus.note("call-1")).toBeNull();
+        expect(await corpus.putNote("call-1", "a hidden conflict", "ab".repeat(16))).toBe(true);
+        expect(await corpus.putNote("call-1", "another", "cd".repeat(16))).toBe(false);
+        expect(await corpus.note("call-1")).toMatchObject({
+          note: "a hidden conflict",
+          nonce: "ab".repeat(16),
+        });
+        await expect(corpus.putNote("call-2", "x", "not hex")).rejects.toSatisfy((e) =>
+          isPortError(e, "invalid_argument"),
+        );
+      });
+
       it("stores lint state per manifest", async () => {
         const { corpus } = await setup();
         expect(await corpus.lintState("manifests/1")).toBeNull();

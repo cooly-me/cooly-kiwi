@@ -150,6 +150,8 @@ The deployment's variables for Connect:
 | `KIWI_FORGE`           | `connect`                              |
 | `KIWI_CONNECT_URL`     | `https://connect.kiwi.cooly.me`        |
 | `KIWI_INSTALLATION_ID` | the installation's id                  |
+| `KIWI_REPOSITORY`      | the knowledge repository, `owner/name` |
+| `KIWI_BRANCH`          | `main`, or the branch you serve        |
 
 To make the key yourself and set it as the secret:
 
@@ -220,9 +222,9 @@ The process reads everything from its environment. Secrets are environment varia
 | ------------------------------------------------------------ | ----------------------------------------------------------------------------- |
 | `KIWI_ORIGIN`                                                | the https origin your proxy serves (`http://localhost:<port>` for local use)  |
 | `KIWI_DATA_DIR`                                              | where the SQLite files and, by default, the blobs live (required)             |
-| `KIWI_COMPONENTS`                                            | the module that binds the engine: its default export is `(env) => components` |
+| `KIWI_COMPONENTS`                                            | the module that binds the engine: its default export is `(env) => components` (`@kiwi/adapter-node/main`) |
 | `KIWI_CORPUS_NAME`                                           | the corpus (default `default`)                                                |
-| `KIWI_FORGE`, `KIWI_CONNECT_URL`, `KIWI_INSTALLATION_ID`     | as on Cloudflare                                                              |
+| `KIWI_FORGE`, `KIWI_CONNECT_URL`, `KIWI_INSTALLATION_ID`, `KIWI_REPOSITORY`, `KIWI_BRANCH` | as on Cloudflare                                             |
 | `KIWI_CONNECT_KEY`                                           | the deployment's ES256 private JWK (secret)                                   |
 | `KIWI_S3_BUCKET`, `KIWI_S3_ENDPOINT`, `KIWI_S3_REGION`, `KIWI_S3_PREFIX` | an S3 bucket instead of the filesystem (`KIWI_S3_REGION` defaults to `auto`) |
 | `KIWI_S3_ACCESS_KEY_ID`, `KIWI_S3_SECRET_ACCESS_KEY`         | its credentials                                                               |

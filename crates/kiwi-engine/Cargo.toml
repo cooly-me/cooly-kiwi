@@ -13,7 +13,7 @@ keywords.workspace = true
 default = ["compile"]
 # Compiling documents in the build (`build`, `compile_cached`); without it the engine
 # assembles, merges and reads documents compiled elsewhere.
-compile = ["kiwi-compile/compile"]
+compile = ["kiwi-compile/compile", "dep:serde_yaml_ng"]
 
 [dependencies]
 kiwi-core.workspace = true
@@ -25,6 +25,7 @@ blake3.workspace = true
 roaring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]

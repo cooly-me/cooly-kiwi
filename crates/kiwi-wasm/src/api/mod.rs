@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "build")]
 pub mod build;
+#[cfg(feature = "build")]
+pub mod host;
 pub mod query;
 #[cfg(feature = "build")]
 pub use build::*;

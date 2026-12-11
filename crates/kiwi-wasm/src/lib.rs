@@ -18,6 +18,8 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 pub mod api;
+#[cfg(all(target_arch = "wasm32", feature = "build"))]
+mod host_bindings;
 
 #[cfg(target_arch = "wasm32")]
 mod bindings {
@@ -247,7 +249,7 @@ mod bindings {
     }
 
     #[cfg(feature = "build")]
-    mod build {
+    pub(crate) mod build {
         use js_sys::{Array, Function, Object, Reflect, Uint8Array};
         use wasm_bindgen::prelude::*;
 

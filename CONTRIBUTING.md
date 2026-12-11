@@ -32,7 +32,11 @@ what each principal may not read and require every answer to stay the same. The 
 atoms: `cargo bench -p kiwi-engine --bench build`.
 
 The TypeScript host and apps are a pnpm workspace (`pnpm install`, `pnpm lint`,
-`pnpm typecheck`, `pnpm test`).
+`pnpm typecheck`, `pnpm test`). The host binds the engine's wasm build module, which
+`pnpm --filter @kiwi/engine-wasm build` makes from `kiwi-wasm` before the host is typechecked
+or tested: it needs the `wasm32-unknown-unknown` target and the wasm-bindgen CLI at the
+version `Cargo.lock` pins (`cargo install wasm-bindgen-cli --version <it>`, or
+`WASM_BINDGEN=<path>`).
 
 ## Pull requests
 

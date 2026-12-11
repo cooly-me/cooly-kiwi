@@ -123,13 +123,30 @@ The wasm API is small and sans-IO:
 | `manifest_summary(manifest)` | a manifest | its segments (to hydrate), lineage, lint state |
 | `view(manifest, identity, governance?)` | a manifest, an identity, and optionally the manifest whose governance judges it (a pinned snapshot under the current policy) | the view: the allowed classes |
 | `embedder_classes(manifest, embedder)` | a manifest, the embedder | the classes the embedder may read: their atoms have vectors, and only they are scanned densely |
-| `ShardEngine(snapshot, segments, read_block).query(op, request)` | one shard's segments of a snapshot over a `BlockSource`; an operation (JSON) | the shard's part of an answer, about visible atoms by global ordinal: `lookup` (exact keys), `incoming` (edges by key), `atoms` (by ordinal range, bodies and edges on request), `stats` (phase 1: live document frequencies of the view, and the dense candidates by Hamming distance), `search` (phase 2: BM25F with the global statistics, int8 rescoring, a listing by filters), `map`, `literal` (a page from a cursor), `paragraphs` |
+| `ShardEngine(snapshot, segments, read_block).query(op, request)`, `setMemtable(rows)` | one shard's segments of a snapshot over a `BlockSource`, and its memtable's rows; an operation (a JSON envelope) | the shard's part of an answer, about visible atoms by global ordinal: `lookup` (exact keys), `incoming` (edges by key), `atoms` (by ordinal range, bodies and edges on request), `stats` (phase 1: live document frequencies of the view, and the dense candidates by Hamming distance), `search` (phase 2: BM25F with the global statistics, int8 rescoring, a listing by filters), `map`, `literal` (a page from a cursor), `paragraphs`, `overlay` (the memtable's state) |
 | `QueryRun(call).step()` | the corpora (snapshot, shard layout, view, settings), the tool and its request; the replies so far | the next round of calls (to shards, and to the `Embedder` and `Reranker` ports), or the answer: its byte-stable JSON, its cursor's payload and pointer, and each corpus's audit part |
+| `governance_info(files)`, `governance_view(files, identity)` | governance files, an identity | the directory, labels and namespace the server reads; the labels an identity reads without group limits |
+| `manifest_info(manifest)`, `doc_facts(doc)` | a manifest, a `CompiledDoc` | what the orchestration needs: id, lineage, segments, documents and their compile keys, governance files, lint; a document's path, id and whether it declares `access:` |
+| `policy_tests(files)` | governance files | `kiwi policy test`'s cases, run |
+| `propose_targets(manifest, request)`, `propose(manifest, request)` | the served manifest, the caller's identity and changes (and, for `propose`, the targets' text at the base), over a `BlockSource` | the files to read; then the whole-file changes with hidden sections put back, `direct` or `review`, lint on the caller's view, and the conflicts for an owner's review |
 
 Key checks and lint read other documents' keys and edges, so `assemble` reads the
 previous segments by range through the same `BlockSource` queries use. `kiwi-wasm` builds
-two modules: the build module (everything above `view`, and the rest) and the query
-module, which has no compiler and no tokenizer data; a shard loads only the query module.
+two modules: the build module (everything above `view`, and the calls below the table) and
+the query module, which has no compiler and no tokenizer data; a shard loads only the query
+module.
+
+Outside a shard (builds, merges, backfills, PR checks, proposals) the segments are in the
+blob store, which answers asynchronously, while the engine reads synchronously. The host
+runs the call against the 64 KiB blocks it has fetched, records every block a run missed,
+fetches them and runs the call again; calls are pure, so a run that missed changes nothing,
+and a run that went on past a miss is never trusted. Incremental calls read a few small
+ranges and settle in a few rounds; a merge fetches its segments whole first.
+
+`host/packages/engine-wasm` builds the build module (`pnpm --filter @kiwi/engine-wasm
+build`: cargo, wasm-bindgen's `no-modules` glue wrapped in a factory, `wasm-opt -Oz`) and
+binds it: Workers import it as a precompiled module, Node compiles it from the package. The
+factory gives every engine its own instance and memory, so no module state holds one.
 
 **A query is a coordinator in rounds.** The coordinator (`QueryRun`) runs in the server
 and does no I/O: it answers a tool call by rounds of shard operations, merging each
@@ -139,8 +156,13 @@ rank; the ranked atoms; the reranker when it is not skipped). It is deterministi
 server keeps the replies and steps it again with them (a replay); the server's loop is
 `step → scatter the round → step` until the answer. Every shard answer is ordered by
 global ordinal, every merge by score then ordinal, every float summed in a fixed order,
-so an answer is the same whatever the shard layout. Natively (`kiwi query`, `kiwi bench`
-and the tests) the shards answer in the same process.
+so an answer is the same whatever the shard layout. Every shard request is an envelope
+naming the manifest the run reads (and, for a record corpus, the memtable version it
+read); a shard serving another refuses it as `stale_manifest`, the run stops as `stale`,
+and the server runs the call again on what is served now, so no answer mixes two
+snapshots. The replies are kept per round, each round's count checked, and the answers
+decoded from them cached between steps, so a step decodes nothing twice. Natively
+(`kiwi query`, `kiwi bench` and the tests) the shards answer in the same process.
 
 `BlockSource` is a synchronous `read(segment, offset, len) -> bytes`, backed by SQLite in
 both hosts (a Durable Object's storage on Cloudflare, a file on Node). Shards hydrate
@@ -150,9 +172,13 @@ the network once its shard is warm.
 ## Snapshots: manifest and segments
 
 A snapshot is a **manifest** plus immutable **segments**, all content-addressed in the blob
-store, under `manifests/<id>` and `segments/<id>` (`BLOB_LAYOUT` in the server, which also
-keeps each manifest's governance files beside it, so a request never reads a manifest to
-learn who may call).
+store, under `manifests/<id>` and `segments/<id>.seg` (`BLOB_LAYOUT` in the server). Engine
+ids are the BLAKE3 of the bytes, and every reader checks them: a shard hashes a segment as
+it hydrates it, the server hashes a manifest before decoding it. The blob store's
+verification is explicit per key family: `<…>/<64 hex>.seg` is BLAKE3, a bare `<…>/<64 hex>`
+SHA-256. A snapshot's governance files are kept as JSON under `governance/<SHA-256 of it>`,
+and the pointer that publishes the snapshot names that hash, so a request reads them
+(checked) and never reads a manifest to learn who may call.
 
 - **Segments** hold a group of whole documents, sorted by path: the document and atom
   tables (L0, L1, token counts, chain hash), L2 bodies compressed per block
@@ -190,7 +216,12 @@ learn who may call).
   trigrams, paragraph hashes, passages, quantisation, key folding) and how access is
   matched; a snapshot of another compile revision or configuration is rebuilt in full,
   and an incremental assembly on it is refused. The engine reads format N−1 (the manifest
-  reader does) and re-encodes in the background. "Byte-identical" is defined within one
+  reader does, and the segment reader reads revisions 2 and 3) and re-encodes in the
+  background. Segment revision 3 puts each postings record's partition directory (class,
+  field, posting count, byte length) ahead of the pairs, so a reader fetches the directory
+  and then only the partitions of the caller's classes, and adds a keyed paragraph index
+  (paragraph hash → atoms); on a revision-2 segment a record is read whole and paragraphs
+  are found by scanning. "Byte-identical" is defined within one
   engine version.
 - **Vectors** belong to an embedder: each is supplied under the hash of the embedder's
   model, the dimensions and the passage, and only for atoms whose class the embedder's
@@ -203,15 +234,27 @@ learn who may call).
 ## Incremental builds
 
 One writer per corpus at a time, held by a lease in the corpus coordinator. A build is a
-durable job with id `<corpus>/<commit>`.
+durable job with id `<corpus>/<commit>` (`<corpus>/<commit>/g<generation>` when it lost a
+race and builds again on the newer head, `<corpus>/<commit>/<hour>` when the reconcile tick
+retries a failed one), in steps whose outputs are keys: `plan` (the tree, the governance
+and the engine's plan, kept in the job's scratch in the blob store), `compile-<n>` (64
+documents a step; a build of many documents reads the commit's archive in one
+`compile-archive` step instead of one request per blob), `embed`, `assemble`, `hydrate`,
+`publish`, `activate` and `follow`. The lease is renewed on a timer inside every step and
+once more when it ends: a step that lost it fails and is retried, taking the lease again,
+so nothing is written as if it were still held. A build pins the compiled documents it
+will read until it ends, so garbage collection keeps them.
 
 1. **Diff**: read the commit's tree (with the forge credentials); compare blob shas with the
    served manifest. A truncated tree is walked subtree by subtree.
 2. **Compile**: each changed document's compile key (its path, blob id, `KIWIOWNERS`
    defaults and the compile configuration) is looked up in the compile cache (blob
-   store, per deployment); only misses compile. Proposals, PR checks and merges share the
-   cache, so a document compiles once. With the same `KIWIOWNERS` and configuration, a
-   document whose blob is unchanged keeps its place without computing its key.
+   store, per deployment, `compile/<key>`); only misses are fetched and compile.
+   Proposals, PR checks, record ingest and merges share the cache, so a document compiles
+   once. With the same `KIWIOWNERS` and configuration, a document whose blob is unchanged
+   keeps its place without computing its key. The passages of compiled documents whose
+   classes the embedder may read are embedded on the backfill lane; when the embedder is
+   unavailable they stay missing and a backfill writes them.
 3. **Assemble**: the changed documents become a delta segment; their old versions become
    tombstones. Merges always start from the newest manifest under the lease.
 4. **Key checks**: only new keys are looked up across segments. A duplicate id fails the
@@ -223,36 +266,94 @@ durable job with id `<corpus>/<commit>`.
    tables and the findings' keys, from the keys a changed or removed document had or
    has, its outgoing edges and its glossary terms; `review-overdue` rescans the
    manifest's `review_by` dates each snapshot. Lint never blocks publishing.
-6. **Publish**: write the manifest, move the pointer forward only to a descendant of the
-   served commit. A force-push re-roots explicitly.
-7. **Reconcile**: a scheduled tick compares the forge head with the served commit; a lost
-   signal is rebuilt.
-8. **GC**: mark-and-sweep over manifests within retention (default one year, so `@rev`
-   citations resolve), running builds and open PR checks.
+6. **Publish**: write the manifest, hydrate the shards, move the pointer forward only to a
+   descendant of the served commit (its lineage from the forge's comparison, every page of
+   it), then activate the shards at the pointer's generation, in one step that hydrates
+   whatever a shard lacks first. A served snapshot that is no longer the one the build
+   planned on (another commit, or the same commit rebuilt by a merge or a backfill) starts
+   the build again on it. A force-push re-roots explicitly, and only to the commit the
+   branch points at (commits with no common ancestor too); a build of a commit the branch
+   has moved past publishes nothing. A merge is started when due, a backfill when vectors are missing, and every open
+   pull request is checked again on the new base.
+7. **Reconcile**: a scheduled tick (every five minutes) compares the forge head with the
+   served commit and rebuilds a lost signal; it starts a backfill of a snapshot missing
+   vectors (so vectors return once the AI gate lets backfills through), flushes record
+   memtables, activates the served manifest on any shard behind its pointer's generation,
+   and runs the deployment's reconcile hooks.
+8. **GC**: mark-and-sweep (daily) over manifests within retention (default one year, so
+   `@rev` citations resolve), the served one, the base of every open pull request's check,
+   and the pins of running builds; live are their governance files, segments and
+   documents' compiled forms. A key is deleted only when it is still unreferenced at a
+   collection at least a day after the first that found it (a week for check results), so
+   what a running build, check, proposal or reconcile session wrote before it is referenced
+   is never taken from it. The sweep streams: prefixes are listed page by page and merged
+   in key order with the previous collection's first sightings, kept as pages too.
 9. **Governance**: a policy or principals change is a new manifest only; a KIWIOWNERS
    change recompiles documents whose defaults changed; a config change rebuilds fully,
    fanned out in batches, while the old snapshot serves.
 
 **PR checks** are keyed by `(head tree, base manifest)`: full-corpus lint, key checks and
-`kiwi policy test` on the head merged with the current base, posted as a check run.
-**Proposals** (`kiwi_propose`) compile into the shared cache, lint on the caller's view,
-and write through the forge's API (blobs, tree, commit, ref, pull request), keeping
-today's behaviour: a draft with `kiwi:owner-review` when hidden content conflicts,
-reviewers requested one by one, look-up before retry, fail-closed diffs.
+`kiwi policy test` on the head merged with the current base (GitHub's test merge commit),
+posted as the `kiwi` check run on the head, each finding annotated at its atom's line. A
+check fails on invalid governance, documents that do not compile, duplicate ids, failing
+policy tests and new lint errors; existing findings are annotated, never held against the
+pull request. What exceeds a check run (65,535 characters of summary or text, 50
+annotations) is cut with a notice. Each open pull request keeps
+a record of its latest check's base, which GC keeps; a closed one drops it.
+**Proposals** (`kiwi_propose`) are planned by the engine on the caller's view: every touched
+file is cut to the sections the caller reads, the changes apply there, permissions are
+decided per access chain (`propose` before and after; `direct` only with `merge` on every
+touched chain, no new file and no access change; an access change needs `merge` on the new
+chain and review), lint runs on the snapshot as the caller sees it, and only then are the
+real files made, every hidden section put back after the visible one it followed. The
+change is written through the forge's API (blobs, a tree on the base's, a commit with a
+`Proposed-by:` trailer, a branch, a pull request), keeping today's behaviour: a draft with
+`kiwi:owner-review` when hidden content conflicts (and the owners of the files in conflict
+requested one by one), look-up before retry, and fail-closed diffs (the commit must change
+the planned files and nothing else before the branch exists). The conflicts are the call's
+audit `note`, kept by the corpus coordinator only; the call's record carries `note_mac`
+(HMAC-SHA-256 of the note under a nonce kept beside it), `kiwi.proposal.opened` counts them,
+and a failure whose cause may concern hidden content is logged as the bare fact.
 
 ## Record corpora
 
-A corpus with `source = "records"` takes upserts and deletes by path with a monotonic
-`version`, through the HTTP ingest API (Kiwi token with `kiwi:ingest:<corpus>`) or an RPC
-binding on the same platform account.
+A record corpus is declared in the knowledge repository's `kiwi.toml`
+(`[records.<corpus>] prefixes = [...]`, `max_rows`) and takes upserts and deletes by path with
+a monotonic `version`, through the HTTP ingest API (`POST /ingest/<corpus>`, Kiwi token with
+`kiwi:ingest:<corpus>`) or an RPC binding on the same platform account (the `KiwiIngest`
+entrypoint on Cloudflare: the binding is the credential, the caller names a principal of the
+directory). A body is one call: `write` (upserts and deletes), `begin`, `put`, `commit`,
+`abort`.
 
-- Records land in the shard's **memtable** (SQLite) and are searchable as soon as they are
-  embedded; a background flush turns them into a segment.
-- A **reconcile session** (`begin`, `put`…, `commit(count)`) deletes absent records only
-  when complete and counted; an empty set or more than `max_rows` is refused.
+- Records compile through the shared compile cache into the memtable of the corpus's
+  shard 0 (SQLite) and are searchable as soon as they are embedded, which the ingest call
+  does at once; a background flush (batched by minute and keyed by the corpus's pointer
+  generation, at most 2,000 rows each, chained while records keep arriving) turns them into
+  a segment, publishes it and drops the rows it holds. A record whose ids another record
+  holds is refused at ingest (against the served records and the call's earlier records),
+  and a flush refuses and drops one that arrived concurrently, so it never blocks the rest.
+- Over RPC the caller is checked against the deny-list, and a session's calls must come
+  from the principal that began it.
+- A **reconcile session** (`begin`, `put`…, `commit(count, version)`) deletes absent records
+  only when complete and counted; an empty set or more than `max_rows` is refused.
 - Paths must fall under the corpus's declared prefixes; frontmatter `access:` is refused.
+  Every refused record emits `kiwi.ingest.rejected`; a committed session emits
+  `kiwi.reconcile.done`.
 - The corpus's governance is files in the knowledge repository; its manifest pins the
   governance hash.
+- **Reading the memtable.** The shard holding it gives its rows (`MemtableReader.scan()`:
+  path with `.md`, version, tombstone, the compiled record, its vector records) to its
+  engine (`setMemtable`) whenever they change; the engine indexes them into a segment held
+  in memory and reads it like the snapshot's, under the same view. A run's first round
+  asks that shard for the memtable's state (`overlay`: its version, the snapshot documents
+  its records replace or delete, its documents and statistics, and the classes the snapshot
+  does not list with their chains); every later request carries the version, and the run
+  leaves out the replaced documents on every shard. Memtable documents take the ordinals
+  after the snapshot's, in path order, so until a flush a record ranks among ties as the
+  last documents, not where a fresh build would put it. A memtable class the snapshot does
+  not list is judged during the run for the caller, the embedder and the reranker when the
+  query names them (`identity`, `embedder_plugin`, `reranker_plugin`); a view given as bare
+  classes reads none of them.
 
 ## Queries
 
@@ -264,7 +365,9 @@ binding on the same platform account.
    A partition stores its posting count, which is its live document frequency when its
    segment has no tombstones; otherwise the count walks the partition, skipping
    tombstoned atoms (bounded by the partition, and merges bound the dead share).
-   Results do not depend on the shard layout.
+   Results do not depend on the shard layout. Exact-key lookups say which kinds each key
+   needs (an id or a term for a one-word window; a whole query also its headings and
+   titles), and a shard skips holders of other kinds unread.
 3. **BM25F** over title, breadcrumb, abstract and body (weights 3.0, 1.5, 0.25 and 1.0;
    length normalisation 0.3, 0.3, 0.5 and 0.75; `k1` 1.2), each field with its own
    document frequency and saturation, summed. One analyzer for every language: a token's
@@ -278,10 +381,12 @@ binding on the same platform account.
    in phase 1 each shard scans the codes of the allowed vectors exactly (Hamming
    distance) and returns its nearest 200; the coordinator keeps the global nearest 200,
    and in phase 2 the shards holding them rescore them with int8 values, so the
-   candidates do not depend on the layout. A shard holding more than 250,000 vectors in
-   the view does not scan (the answer says `degraded`, tier `vec`): shards are sized
-   below that, and an IVF partitioned by class is the step beyond it, once its recall is
-   proven against the exact scan. Sub-queries are embedded in one call; when the
+   candidates do not depend on the layout. A shard holding more than 250,000 live
+   vectors in the view that pass the filters (`setDenseCap` lowers it) does not scan: the
+   other shards' candidates still count, and the answer says `degraded`, tier `vec`, for
+   that corpus only. This is the one place an answer may depend on the layout: which
+   shard holds more than the cap. Shards are sized below it, and an IVF partitioned by
+   class is the step beyond it, once its recall is proven against the exact scan. Sub-queries are embedded in one call; when the
    embedder is unavailable or over quota the query falls back to lexical and says
    `degraded`.
 5. **The embedder is a principal** (`plugin:<name>`): it only ever receives classes its
@@ -296,8 +401,14 @@ binding on the same platform account.
    cursor (`more.next.after`, a literal page's `next.after`) leaves the engine as a
    plain payload with its JSON pointer; the server seals it (encrypts and MACs it) and
    opens it again. Literal search uses trigrams to skip atoms, then matches exact lines;
-   `kiwi://atom/{id}@{rev}` reads the atom in the pinned snapshot the server names and
-   checks its paragraph hashes against the current one. Federation answers several
+   a page reads at most 8,192 visible atoms (in global order, so whatever the layout) and
+   ends with a cursor when it stops there, which bounds a needle of fewer than three
+   letters. A map is read level by level, each shard answering in chunks of 512 nodes in
+   breadth-first order; the walk stops once nothing more fits or 64 nodes in a row did
+   not, and a federated map asks every corpus's level in the same rounds. A trace asks for
+   the edges of only the nodes that will expand. `kiwi://atom/{id}@{rev}` reads the atom in
+   the pinned snapshot the server names and checks its paragraph hashes against the
+   current one through the paragraph index. Federation answers several
    corpora in one call, ids qualified `namespace:id`, each corpus audited with the
    call's id.
 9. **Isolation inside a shared process**: a shard holds at most 24 MB in memory: a
@@ -314,9 +425,9 @@ complete when it passes every suite.
 
 | Port | Contract | Cloudflare | Node |
 | --- | --- | --- | --- |
-| `BlobStore` | immutable content-addressed objects; range reads; conditional put; list by prefix; delete for GC | R2 | filesystem or S3 |
+| `BlobStore` | immutable content-addressed objects (verified per key family: BLAKE3 or SHA-256); range reads; conditional put; list by prefix; delete for GC | R2 | filesystem or S3 |
 | `ShardHost` | addressable single-threaded shard actors per `(corpus, shard)`: query phases, hydrate, memtable ingest, audit batch append | Durable Object `ShardDO` (SQLite) | in-process actors, one SQLite file per shard |
-| `CorpusCoordinator` | write lease, pointer CAS with lineage, commit → manifest, lint state, feedback, token hashes, deny-list, single-use claims (replay guards), audit anchors | Durable Object `CorpusDO` | SQLite |
+| `CorpusCoordinator` | write lease, pointer CAS with lineage (naming the governance's hash), commit → manifest, lint state, feedback, token hashes, deny-list, single-use claims (replay guards), audit anchors, audit notes | Durable Object `CorpusDO` | SQLite |
 | `JobRunner` | durable, idempotent jobs by id with retried steps; step outputs are hashes and keys | Workflows | SQLite job table and a worker loop |
 | `EventBus` | at-least-once topics with one consumer per destination | Queues | SQLite outbox |
 | `Scheduler` | periodic ticks | cron triggers | intervals |
@@ -515,6 +626,10 @@ Connect** (`apps/connect`, a Worker and a Durable Object):
    there) and returns a signed identity assertion (GitHub id, verified email, audience the
    deployment, five minutes).
 
+Builds, checks and proposals honour GitHub's rate limits: a short wait (`retry-after`, or
+until `x-ratelimit-reset`, with a margin that grows per attempt) is sat out in the request,
+a longer one fails the step, which the job retries later.
+
 Registration has no web page: `npx kiwi connect` runs GitHub's device flow to prove the
 person administers the installation, then registers the deployment's URL and public key.
 Every token Connect mints is audited and visible to the deployment through `kiwi_admin`.
@@ -597,8 +712,10 @@ Three streams, three open standards, never mixed:
   on an attribute that does not exist can never fail open.
 - **Deployment configuration**: hostname (`KIWI_ORIGIN`), the corpus (`KIWI_CORPUS_NAME`;
   `KIWI_CORPUS` is the coordinator's binding), the forge (`KIWI_FORGE`, `KIWI_CONNECT_URL`,
-  `KIWI_INSTALLATION_ID`, or an own App's ids), jurisdiction, platform secrets. On Cloudflare
-  this is the Worker's configuration; on Node, environment variables.
+  `KIWI_INSTALLATION_ID`, or an own App's ids), the knowledge repository (`KIWI_REPOSITORY`,
+  `owner/name`) and the branch served (`KIWI_BRANCH`, default `main`), jurisdiction, platform
+  secrets. On Cloudflare this is the Worker's configuration; on Node, environment variables.
+  The embedder is the policy's principal `plugin:embedder`.
 
 ## What 0.3 removes
 

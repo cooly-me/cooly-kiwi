@@ -107,6 +107,16 @@ delivered on its own: CloudEvents 1.0 in batches (`application/cloudevents-batch
 signed with `webhook-id`, `webhook-timestamp` and `webhook-signature`, at least once,
 retried with backoff (twelve attempts over about 27 hours) and idempotent by event id.
 
+### `[records]`
+
+`[records.<corpus>]` declares a record corpus fed through the ingest API, governed by the
+same files:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `records.<corpus>.prefixes` | (required) | Path prefixes, each ending in `/`; every record path is a `.md` path under one of them. |
+| `records.<corpus>.max_rows` | `100000` | The most records a reconcile session may count. |
+
 ## `.kiwi/principals.yaml`
 
 ```yaml
@@ -204,6 +214,8 @@ The deployment's own configuration: on Cloudflare, the Worker's `vars` and secre
 | `KIWI_CONNECT_URL` | Kiwi Connect's origin, with `connect` (the project's: `https://connect.kiwi.cooly.me`). |
 | `KIWI_INSTALLATION_ID` | The GitHub App installation on the knowledge repository, with `connect` and `github-app`. |
 | `KIWI_GITHUB_APP_ID`, `KIWI_GITHUB_CLIENT_ID` | Your own App's id (or client id) and client id, with `github-app`. |
+| `KIWI_REPOSITORY` | The knowledge repository, `owner/name`: builds, PR checks and proposals need it. |
+| `KIWI_BRANCH` | The branch whose head is served (default `main`). |
 
 | Secret | Meaning |
 | --- | --- |

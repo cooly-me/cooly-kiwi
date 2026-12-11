@@ -1,5 +1,6 @@
 export * from "./ai.js";
 export * from "./audit.js";
+export * from "./blake3.js";
 export * from "./blob-store.js";
 export * from "./bytes.js";
 export * from "./clock.js";
