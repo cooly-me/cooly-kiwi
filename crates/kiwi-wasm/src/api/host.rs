@@ -254,7 +254,7 @@ impl ChangeJson {
     }
 }
 
-/// The request of [`propose_targets`] and [`propose`].
+/// The request of [`propose_targets`] and [`propose()`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProposeRequest {
@@ -262,7 +262,7 @@ pub struct ProposeRequest {
     pub identity: IdentityJson,
     /// The changes, in order.
     pub changes: Vec<ChangeJson>,
-    /// The text at the base of every target (for [`propose`]), by file.
+    /// The text at the base of every target (for [`propose()`]), by file.
     #[serde(default)]
     pub files: BTreeMap<String, String>,
 }
