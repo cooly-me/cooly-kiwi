@@ -31,9 +31,10 @@ import { wasmNodeComponents } from "../src/main.js";
 /**
  * What one tool call costs the deployment's actors, the guard on the server's latency: the
  * coordinator is asked once (`session`: the pointer, the token and the deny-list together),
- * the audit shard once to keep the call's record (its anchoring follows in the background),
- * the shards once per round of the engine's run, and nothing content-addressed (governance,
- * manifests, views) is read or computed again once a call has.
+ * a corpus on one shard once (its read runs there, `run`), the audit shard once to keep the
+ * call's record (its anchoring follows in the background), and nothing content-addressed
+ * (governance, manifests, views) is read or computed again once a call has. A read on the
+ * shard answers exactly what the same read round by round answers.
  */
 
 const root = mkdtempSync(join(tmpdir(), "kiwi-node-cost-"));
@@ -72,9 +73,12 @@ interface Harness extends BuildHarness {
   take(): string[];
 }
 
-async function harness(env: Record<string, string>): Promise<Harness> {
-  const corpus = uniqueName("corpus");
-  const github = new FakeGitHub();
+async function harness(
+  env: Record<string, string>,
+  options: { github?: FakeGitHub; corpus?: string; onShard?: boolean } = {},
+): Promise<Harness> {
+  const corpus = options.corpus ?? uniqueName("corpus");
+  const github = options.github ?? new FakeGitHub();
   const embedder = new FakeEmbedder();
   const components = wasmNodeComponents({
     module,
@@ -85,6 +89,7 @@ async function harness(env: Record<string, string>): Promise<Harness> {
     embedder,
     reranker: new FakeReranker(),
     archiveThreshold: 3,
+    ...(options.onShard === undefined ? {} : { onShard: options.onShard }),
   });
   const origin = "http://localhost:8787";
   const node = await KiwiNode.create({
@@ -98,7 +103,7 @@ async function harness(env: Record<string, string>): Promise<Harness> {
       KIWI_REPOSITORY: github.repository,
       ...env,
     },
-    dataDir: join(root, corpus),
+    dataDir: join(root, `${corpus}-${options.onShard === false ? "rounds" : "shard"}`),
     components,
   });
   nodes.push(node);
@@ -201,16 +206,18 @@ describe("request cost", () => {
     const embedded = h.embedder.calls;
     const second = await call(h, bearer, "kiwi_search", search);
     expect(second.text).toBe(first.text);
-    // One round trip to the coordinator, the record corpus's pointer, the shard's rounds and
-    // the call's record: nothing else before the answer.
-    const rounds = second.foreground.filter((op) => op === `${h.corpus}/0 query`).length;
-    expect(rounds).toBeGreaterThan(0);
-    expect(rounds).toBeLessThanOrEqual(6);
-    expect(second.foreground.filter((op) => !op.endsWith(" query")).sort()).toEqual(
-      [`${h.corpus} session`, `${h.corpus}/0 appendAudit`, `${records} head`].sort(),
+    // One round trip to the coordinator, the record corpus's pointer, the read on the shard
+    // and the call's record: nothing else before the answer.
+    expect(second.foreground.sort()).toEqual(
+      [
+        `${h.corpus} session`,
+        `${h.corpus}/0 run`,
+        `${h.corpus}/0 appendAudit`,
+        `${records} head`,
+      ].sort(),
     );
-    // The query's embedding is asked once, ahead of the run, and the run takes it.
-    expect(h.embedder.calls - embedded).toBe(1);
+    // The query's embedding was kept from the first call: the embedder is not asked again.
+    expect(h.embedder.calls - embedded).toBe(0);
 
     const read = { ids: ["A-1"] };
     const before = await call(h, bearer, "kiwi_read", read);
@@ -224,6 +231,38 @@ describe("request cost", () => {
     expect(misses(again.timing)).toBe(misses(before.timing));
     expect(again.timing).toMatch(/kiwi\.session;dur=/);
     expect(again.timing).not.toMatch(/kiwi\.(pointer|token);/);
+  });
+
+  it("answers on the shard exactly as round by round", async () => {
+    const github = new FakeGitHub();
+    const corpus = uniqueName("corpus");
+    const onShard = await harness({ KIWI_SHARDS: "1" }, { github, corpus });
+    const rounds = await harness({ KIWI_SHARDS: "1" }, { github, corpus, onShard: false });
+    const sha = github.commit("main", { ...governanceOf(onShard), ...BUILD_DOCS });
+    for (const h of [onShard, rounds]) {
+      expect((await push(h, sha)).state).toBe("succeeded");
+    }
+    const [a, b] = await Promise.all([token(onShard), token(rounds)]);
+    const calls: [string, Record<string, unknown>][] = [
+      ["kiwi_search", { queries: ["visible text", "guide", "A-1"] }],
+      ["kiwi_search", { literal: "text", ignore_case: true }],
+      ["kiwi_read", { ids: ["A-1", "guide/b"] }],
+      ["kiwi_map", {}],
+      ["kiwi_trace", { id: "B-1", relation: "any" }],
+    ];
+    for (const [tool, args] of calls) {
+      const here = await call(onShard, a, tool, args);
+      const there = await call(rounds, b, tool, args);
+      expect(
+        here.foreground.some((op) => op.endsWith(" run")),
+        tool,
+      ).toBe(true);
+      expect(
+        there.foreground.some((op) => op.endsWith(" run")),
+        tool,
+      ).toBe(false);
+      expect(here.text, tool).toBe(there.text);
+    }
   });
 
   it("names no phase unless the deployment asks for server timing", async () => {

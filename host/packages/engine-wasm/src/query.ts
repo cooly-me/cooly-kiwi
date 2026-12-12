@@ -20,6 +20,9 @@ import {
   type ShardEngine,
   type ShardEngineContext,
   type ShardEngineFactory,
+  type ShardPluginCall,
+  type ShardRunOutcome,
+  type ShardRunReply,
 } from "@kiwi/ports";
 import { z } from "zod";
 import {
@@ -626,6 +629,84 @@ class WasmShard implements ShardEngine {
     }
   }
 
+  /**
+   * Runs a read tool here: the stepped coordinator on this shard's instance, over a snapshot
+   * of its own (so nothing the shard does meanwhile, a new activation or a dropped instance,
+   * frees what the run reads), its shard calls answered by {@link query} as a round trip
+   * would answer them, its embedder and reranker calls through `plugins`.
+   */
+  async run(input: unknown, plugins: ShardPluginCall): Promise<ShardRunOutcome> {
+    const { instance } = this.ensure();
+    const raw = instance.raw;
+    let snapshot: RawSnapshot | null = null;
+    let run: RawQueryRun | null = null;
+    try {
+      snapshot = call(() => new raw.Snapshot(this.#manifest));
+      const open = call(() => new raw.QueryRun(queryJson(input as QueryInput)));
+      run = open;
+      const own = snapshot;
+      call(() => open.setSnapshot(0, own));
+      for (let round = 0; round < MAX_RUN_ROUNDS; round += 1) {
+        const step = json(
+          stepSchema,
+          call(() => open.step()),
+          "a step",
+        );
+        if ("done" in step) {
+          return {
+            kind: "done",
+            answer: step.done.answer,
+            cursor: step.done.cursor,
+            audit: step.done.audit,
+          };
+        }
+        if ("invalid" in step) {
+          return { kind: "invalid", message: step.invalid };
+        }
+        if ("stale" in step) {
+          return { kind: "stale", message: step.stale };
+        }
+        const replies = await Promise.all(step.calls.map((c) => this.#answer(c, plugins)));
+        call(() =>
+          open.reply(replies.map((reply) => (reply instanceof Uint8Array ? reply : reply.error))),
+        );
+      }
+      throw new EngineError(`a run took more than ${MAX_RUN_ROUNDS} rounds`);
+    } finally {
+      run?.free();
+      snapshot?.free();
+    }
+  }
+
+  /** One call of a run's round: this shard's, or a plugin's. */
+  async #answer(
+    target: { target: z.infer<typeof targetSchema>; op: string; request: string },
+    plugins: ShardPluginCall,
+  ): Promise<ShardRunReply> {
+    const to = target.target;
+    if (to.to === "embed" || to.to === "rerank") {
+      try {
+        return await plugins({ target: to.to, op: target.op, request: target.request });
+      } catch (error) {
+        return { error: message(error) };
+      }
+    }
+    if (to.to !== "shard" || to.corpus !== 0 || to.shard !== 0) {
+      throw new PortError("unsupported", "a run on a shard reads that shard alone");
+    }
+    try {
+      return this.query(target.op, new TextEncoder().encode(target.request));
+    } catch (error) {
+      const failure = shardFailure(error);
+      return {
+        error:
+          failure.code === "stale_manifest"
+            ? `stale_manifest: ${failure.message}`
+            : failure.message,
+      };
+    }
+  }
+
   close(): void {
     const open = this.#open;
     this.release();
@@ -633,3 +714,6 @@ class WasmShard implements ShardEngine {
     this.#closed = true;
   }
 }
+
+/** The rounds a run on a shard may take, as the server's loop allows. */
+const MAX_RUN_ROUNDS = 4096;

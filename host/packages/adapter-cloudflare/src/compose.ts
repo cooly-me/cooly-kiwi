@@ -17,7 +17,7 @@ import {
   readConfig,
   type BuildDeps,
 } from "@kiwi/server";
-import { workersAiEmbedder, workersAiReranker } from "./ai.js";
+import { workersAiEmbedder, workersAiOf, workersAiReranker } from "./ai.js";
 import { DurableLaneGate } from "./ai-gate.js";
 import { R2BlobStore } from "./blob-r2.js";
 import { DurableCorpusCoordinator, DurableShardHost } from "./durable.js";
@@ -54,6 +54,11 @@ export interface WorkerComposition {
    * Without it each invocation keeps its own.
    */
   readonly cache?: ImmutableCache;
+  /**
+   * Whether a call that reads one shard runs on its `ShardDO` in one round trip (default);
+   * off, every call runs round by round from the Worker (tests compare the two).
+   */
+  readonly onShard?: boolean;
   /** The most live vectors one exact dense scan of a shard reads (the engine's default if unset). */
   readonly denseCap?: number;
   /** Replacements for tests: the forge, outbound HTTP to GitHub, the embedder, the reranker. */
@@ -92,15 +97,13 @@ export function wasmWorkerComponents(
     const coordinator = new DurableCorpusCoordinator(env.KIWI_CORPUS);
     const secrets = new WorkerSecrets(variables);
     const fetch = composition.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    const ai = workersAiOf(env);
     const port =
       composition.embedder !== undefined
         ? composition.embedder
-        : env.KIWI_AI === undefined
+        : ai === null
           ? null
-          : workersAiEmbedder(
-              env.KIWI_AI as unknown as Parameters<typeof workersAiEmbedder>[0],
-              new DurableLaneGate(env.KIWI_AI_GATE, clock),
-            );
+          : workersAiEmbedder(ai, new DurableLaneGate(env.KIWI_AI_GATE, clock));
     return {
       config,
       engine,
@@ -141,16 +144,15 @@ export function wasmWorkerComponents(
   const query = new ShardQueries({
     engine,
     ...(composition.cache === undefined ? {} : { cache: composition.cache }),
+    ...(composition.onShard === undefined ? {} : { onShard: composition.onShard }),
     plugins: () => {
+      const ai = workersAiOf(env);
       const reranker =
         composition.reranker !== undefined
           ? composition.reranker
-          : env.KIWI_AI === undefined
+          : ai === null
             ? null
-            : workersAiReranker(
-                env.KIWI_AI as unknown as Parameters<typeof workersAiReranker>[0],
-                new DurableLaneGate(env.KIWI_AI_GATE, new SystemClock()),
-              );
+            : workersAiReranker(ai, new DurableLaneGate(env.KIWI_AI_GATE, new SystemClock()));
       return {
         embedder: orchestration.context.deps.embedder,
         reranker: reranker === null ? null : { port: reranker, name: RERANKER_NAME, network: true },
@@ -165,6 +167,7 @@ export function wasmWorkerComponents(
     signals: orchestration.signals,
     jobs: orchestration.jobs,
     ...(composition.cache === undefined ? {} : { cache: composition.cache }),
+    shardPlugins: query.shardPlugins,
     shardEngines: new WasmShardEngines(
       composition.queryModule,
       composition.denseCap === undefined ? {} : { denseCap: composition.denseCap },

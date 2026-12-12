@@ -36,6 +36,11 @@ export interface NodeComposition {
   readonly archiveThreshold?: number;
   /** Records one step of a record corpus's rewrite compiles (tests make it small). */
   readonly rewriteBatch?: number;
+  /**
+   * Whether a call that reads one shard runs on it in one call (default); off, every call
+   * runs round by round (tests compare the two).
+   */
+  readonly onShard?: boolean;
 }
 
 export function wasmNodeComponents(
@@ -53,17 +58,20 @@ export function wasmNodeComponents(
   const orchestration = new BuildOrchestration(bound);
   // The process's cache of content-addressed values, shared by the server and its queries.
   const cache = new ImmutableCache();
+  const query = new ShardQueries({
+    engine,
+    cache,
+    ...(composition.onShard === undefined ? {} : { onShard: composition.onShard }),
+    plugins: () => ({
+      embedder: bound().embedder,
+      reranker: reranker === null ? null : { port: reranker, name: RERANKER_NAME, network: true },
+    }),
+  });
   return {
     engine,
     cache,
-    query: new ShardQueries({
-      engine,
-      cache,
-      plugins: () => ({
-        embedder: bound().embedder,
-        reranker: reranker === null ? null : { port: reranker, name: RERANKER_NAME, network: true },
-      }),
-    }),
+    query,
+    shardPlugins: query.shardPlugins,
     proposals: orchestration.proposals,
     ingest: orchestration.ingest,
     signals: orchestration.signals,

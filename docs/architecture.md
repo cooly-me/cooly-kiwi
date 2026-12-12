@@ -186,10 +186,16 @@ the caller's tool error. The server keeps the decoded snapshots of the manifests
 last (each decoded once, counted while calls use it, closed only once evicted and unused);
 the manifests' bytes, their parsed governance, each caller's view and each plugin's
 classes per manifest and governance are kept in the isolate's `ImmutableCache`, across
-requests. A search's query embedding is asked for as its run starts, so the embedder
-works while the first round goes to the shards; the run takes it when it asks for exactly
-those texts (the search's distinct trimmed queries), and asks the embedder itself
-otherwise. A run that
+requests. A call that reads one corpus on one shard, with no pinned snapshot, runs on that
+shard in one round trip (`ShardClient.run`): the shard's engine steps the same
+coordinator over its own snapshot of the manifest, answers each round's shard calls where
+the segments are, and reaches the query embedder and reranker through the same plugin
+calls as the server (`QueryPluginCalls`); a call that reads more, or a shard that cannot,
+runs round by round from the server, with the same answer (a test compares the two). A
+search's query embedding is asked for as its run starts, so the embedder works while the
+first round runs; the run takes it when it asks for exactly those texts (the search's
+distinct trimmed queries), and asks the embedder itself otherwise. Query embeddings are
+kept in the `ImmutableCache` by model, dimensions and text. A run that
 asks an empty round 1,024 times in a row, or takes more than 4,096 rounds, fails instead
 of spinning. Builds activate and queries read the same shard layout, from one setting
 (`KIWI_SHARDS`).
@@ -494,7 +500,7 @@ complete when it passes every suite.
 | Port | Contract | Cloudflare | Node |
 | --- | --- | --- | --- |
 | `BlobStore` | immutable content-addressed objects (verified per key family: BLAKE3 or SHA-256); range reads; conditional put; list by prefix; delete for GC | R2 | filesystem or S3 |
-| `ShardHost` | addressable single-threaded shard actors per `(corpus, shard)`: query phases, hydrate, memtable ingest, audit batch append | Durable Object `ShardDO` (SQLite) | in-process actors, one SQLite file per shard |
+| `ShardHost` | addressable single-threaded shard actors per `(corpus, shard)`: query phases, a whole read run on one shard, hydrate, memtable ingest, audit batch append | Durable Object `ShardDO` (SQLite) | in-process actors, one SQLite file per shard |
 | `CorpusCoordinator` | write lease, pointer CAS with lineage (naming the governance's hash), commit → manifest, lint state, feedback and knowledge gaps, token hashes, deny-list, a request's session (pointer, token and denied caller subjects in one call), single-use claims (replay guards), audit anchors, audit notes | Durable Object `CorpusDO` | SQLite |
 | `JobRunner` | durable, idempotent jobs by id with retried steps; step outputs are hashes and keys | Workflows | SQLite job table and a worker loop |
 | `EventBus` | at-least-once topics with one consumer per destination | Queues | SQLite outbox |
@@ -564,7 +570,8 @@ How the ports are built:
   so the isolate keeps what it derived from content-addressed inputs across requests:
   parsed governance (by the hash the pointer names), manifests' bytes (by id, checked once),
   callers' views and plugins' classes (by both manifests' ids and every field of the
-  identity). It stays safe where a mutable module value would not: a value is a pure
+  identity), and query embeddings (by the model, its dimensions and the text, which name
+  everything a vector is a function of). It stays safe where a mutable module value would not: a value is a pure
   function of the inputs its key names, so a hit is what computing it again would give, for
   any request, corpus or caller; values are frozen (bytes copied out), failures are not
   kept, and the cache is bounded in bytes (16 MiB by default) and dropped with the isolate,

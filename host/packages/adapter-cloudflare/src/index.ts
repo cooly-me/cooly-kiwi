@@ -16,7 +16,7 @@ import {
   type ShardHost,
   type Telemetry,
 } from "@kiwi/ports";
-import { workersAiEmbedder, workersAiReranker } from "./ai.js";
+import { workersAiEmbedder, workersAiOf, workersAiReranker } from "./ai.js";
 import { DurableLaneGate } from "./ai-gate.js";
 import { JobIndex } from "./job-index.js";
 import { R2BlobStore } from "./blob-r2.js";
@@ -92,6 +92,7 @@ export function createWorkerPorts(bindings: KiwiEnv, options: WorkerPortsOptions
       : { otlp: { endpoint: options.otlpEndpoint, headers: options.otlpHeaders ?? {} } }),
   });
   const gate = new DurableLaneGate(env.KIWI_AI_GATE, clock);
+  const ai = workersAiOf(env);
   return {
     clock,
     random,
@@ -109,19 +110,7 @@ export function createWorkerPorts(bindings: KiwiEnv, options: WorkerPortsOptions
       options.delivery,
     ),
     oauthKV: env.KIWI_OAUTH_KV,
-    embedder:
-      env.KIWI_AI === undefined
-        ? null
-        : workersAiEmbedder(
-            env.KIWI_AI as unknown as Parameters<typeof workersAiEmbedder>[0],
-            gate,
-          ),
-    reranker:
-      env.KIWI_AI === undefined
-        ? null
-        : workersAiReranker(
-            env.KIWI_AI as unknown as Parameters<typeof workersAiReranker>[0],
-            gate,
-          ),
+    embedder: ai === null ? null : workersAiEmbedder(ai, gate),
+    reranker: ai === null ? null : workersAiReranker(ai, gate),
   };
 }

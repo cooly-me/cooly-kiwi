@@ -1,3 +1,4 @@
+import type { KiwiEnv } from "./env.js";
 import {
   AiFailure,
   GatedEmbedder,
@@ -10,7 +11,49 @@ import {
 
 /** The part of the Workers AI binding Kiwi calls. */
 export interface WorkersAi {
-  run(model: string, inputs: Record<string, unknown>): Promise<unknown>;
+  run(
+    model: string,
+    inputs: Record<string, unknown>,
+    options?: { readonly gateway?: AiGatewayOptions },
+  ): Promise<unknown>;
+}
+
+/** How a Workers AI call goes through an AI Gateway (its `gateway` option). */
+export interface AiGatewayOptions {
+  readonly id: string;
+  readonly skipCache: boolean;
+  readonly cacheTtl: number;
+}
+
+/**
+ * How long an AI Gateway keeps a model's answer: a model gives the same input the same
+ * embedding (and the same scores), so a week.
+ */
+export const AI_GATEWAY_CACHE_TTL_SECONDS = 7 * 86_400;
+
+/**
+ * The deployment's Workers AI binding, `null` without one. With `KIWI_AI_GATEWAY` (an AI
+ * Gateway's id on the same account), every call goes through that gateway, whose cache
+ * answers an input it has seen without running the model again.
+ */
+export function workersAiOf(env: KiwiEnv): WorkersAi | null {
+  const ai = env.KIWI_AI as unknown as WorkersAi | undefined;
+  if (ai === undefined) {
+    return null;
+  }
+  const id = (env as unknown as Readonly<Record<string, unknown>>).KIWI_AI_GATEWAY;
+  if (id === undefined || id === "") {
+    return ai;
+  }
+  if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+    throw new Error(`KIWI_AI_GATEWAY is ${JSON.stringify(id)}, not an AI Gateway id`);
+  }
+  const gateway: AiGatewayOptions = {
+    id,
+    skipCache: false,
+    cacheTtl: AI_GATEWAY_CACHE_TTL_SECONDS,
+  };
+  return { run: (model, inputs) => ai.run(model, inputs, { gateway }) };
 }
 
 /** EmbeddingGemma 2: text in, Matryoshka dimensions 128, 256, 512 or 768. */

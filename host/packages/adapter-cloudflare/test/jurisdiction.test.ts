@@ -1,11 +1,13 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
+  AI_GATEWAY_CACHE_TTL_SECONDS,
   JurisdictionError,
   jurisdictionOf,
   locationHintOf,
   residentEnv,
   workerServer,
+  workersAiOf,
   type KiwiEnv,
 } from "../src/index.js";
 import { buildComponents, components } from "./worker.js";
@@ -145,5 +147,42 @@ describe("the deployment's location hint", () => {
     expect(() => locationHintOf(hinted({ KIWI_LOCATION_HINT: "moon" }, []))).toThrow(
       JurisdictionError,
     );
+  });
+});
+
+describe("the deployment's AI Gateway", () => {
+  function ai(calls: unknown[]): Ai {
+    return {
+      run: async (_model: string, _inputs: unknown, options?: unknown) => {
+        calls.push(options ?? null);
+        return {};
+      },
+    } as unknown as Ai;
+  }
+
+  it("sends every Workers AI call through the gateway it names, cached", async () => {
+    const calls: unknown[] = [];
+    const binding = workersAiOf({
+      ...(env as KiwiEnv),
+      KIWI_AI: ai(calls),
+      KIWI_AI_GATEWAY: "kiwi",
+    } as KiwiEnv);
+    await binding?.run("@cf/model", { input: ["a"] });
+    expect(calls).toEqual([
+      { gateway: { id: "kiwi", skipCache: false, cacheTtl: AI_GATEWAY_CACHE_TTL_SECONDS } },
+    ]);
+  });
+
+  it("calls Workers AI directly without one, and refuses an id that is not one", async () => {
+    const calls: unknown[] = [];
+    await workersAiOf({ ...(env as KiwiEnv), KIWI_AI: ai(calls) } as KiwiEnv)?.run("@cf/m", {});
+    expect(calls).toEqual([null]);
+    expect(() =>
+      workersAiOf({
+        ...(env as KiwiEnv),
+        KIWI_AI: ai([]),
+        KIWI_AI_GATEWAY: "not a gateway!",
+      } as KiwiEnv),
+    ).toThrow(/KIWI_AI_GATEWAY/);
   });
 });

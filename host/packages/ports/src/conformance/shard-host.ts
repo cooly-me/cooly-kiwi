@@ -192,6 +192,23 @@ export function describeShardHost(
       ]);
     });
 
+    it("runs a read on the shard only for the active manifest, and only when it can", async () => {
+      const { harness, shard } = await setup();
+      const a = await segment(harness.blobs, 20, 1);
+      await expect(shard.run("manifests/none", {}, null)).rejects.toSatisfy((e) =>
+        isPortError(e, "stale_manifest"),
+      );
+      await shard.hydrate([a.key]);
+      await shard.activate("manifests/one", 7, [a.key]);
+      // The suite's engine answers operations, not whole runs: the caller asks round by round.
+      await expect(shard.run("manifests/one", {}, ["a query"])).rejects.toSatisfy((e) =>
+        isPortError(e, "unsupported"),
+      );
+      expect(fromUtf8(await shard.query("manifests/one", "manifest", new Uint8Array()))).toBe(
+        "manifests/one",
+      );
+    });
+
     it("refuses an older activation and changes nothing", async () => {
       const { harness, shard } = await setup();
       const a = await segment(harness.blobs, 30, 1);

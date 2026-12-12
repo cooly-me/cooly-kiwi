@@ -31,7 +31,8 @@ export { AiGateDO, CorpusDO, JobIndexDO };
 
 export class ShardDO extends KiwiShardDO {
   constructor(ctx: DurableObjectState, env: KiwiEnv) {
-    super(ctx, env, components(env).shardEngines);
+    const built = components(env);
+    super(ctx, env, built.shardEngines, built.shardPlugins);
   }
 }
 

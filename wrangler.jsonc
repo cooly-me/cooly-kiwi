@@ -24,6 +24,7 @@
 //                         request comes from. Set it before the first deploy, with the
 //                         KIWI_BLOBS bucket created in the same location (docs/deploy.md,
 //                         "Choose where data lives"); objects never move afterwards.
+//   KIWI_AI_GATEWAY       an AI Gateway's id: Workers AI calls go through it, cached
 //   KIWI_JURISDICTION     "eu", "us" or "fedramp": every Durable Object runs and stores there,
 //                         and Workers AI is off unless KIWI_WORKERS_AI is "on". Set it before
 //                         the first deploy, with the same "jurisdiction" on the KIWI_BLOBS
