@@ -493,7 +493,10 @@ clients:
     admin: true   # only if admins act through it
 ```
 
-List claude.ai or any other client by its own CIMD URL. A client without one gets an id an
+Claude on the web, desktop and mobile signs in through custom connectors as
+`https://claude.ai/oauth/mcp-oauth-client-metadata` (redirect
+`https://claude.ai/api/mcp/auth_callback`); list it beside Claude Code to let people use it.
+List any other client by its own CIMD URL. A client without one gets an id an
 admin creates with `kiwi_admin` (`action: "register_client"`, with `client_name` and
 `redirect_uris`), which answers the id to list. A client listed with `admin: true` carries
 `kiwi:admin` only through a loopback redirect, as native clients such as Claude Code use; the

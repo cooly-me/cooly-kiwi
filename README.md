@@ -166,11 +166,13 @@ provider the deployment names) and the agent holds short-lived tokens.
 - **claude.ai:** add a custom connector with the same URL.
 
 Only clients listed in `.kiwi/principals.yaml` may sign anyone in, and only people listed
-there with `sso: true`. Claude Code is listed by the URL of its client metadata document:
+there with `sso: true`. Claude Code and Claude on the web, desktop and mobile are listed by the
+URLs of their client metadata documents:
 
 ```yaml
 clients:
-  - id: https://claude.ai/oauth/claude-code-client-metadata
+  - id: https://claude.ai/oauth/claude-code-client-metadata   # Claude Code
+  - id: https://claude.ai/oauth/mcp-oauth-client-metadata     # Claude's custom connectors
 ```
 
 Autonomous agents (a bot, CI, a scheduled job) use Kiwi tokens an admin issues, and a person
