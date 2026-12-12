@@ -5,7 +5,7 @@
 <h1 align="center">Kiwi</h1>
 
 <p align="center">
-  <b>Kiwi by Cooly: governed knowledge for AI agents.</b><br>
+  <b>Governed knowledge for AI agents.</b><br>
   Markdown in Git, served over MCP with permissions down to a single section.
 </p>
 
@@ -15,45 +15,41 @@
 </p>
 
 <p align="center">
-  <a href="#start-on-cloudflare">Start on Cloudflare</a> · <a href="#self-host-with-node">Self-host</a> ·
+  <a href="#try-it">Try it</a> · <a href="#deploy">Deploy</a> ·
   <a href="#connect-an-agent">Connect an agent</a> · <a href="#the-tools">Tools</a> ·
-  <a href="#governance-as-code">Governance</a> · <a href="#telemetry">Telemetry</a> ·
-  <a href="docs/deploy.md">Deploy</a> · <a href="docs/configuration.md">Configuration</a>
+  <a href="#governance">Governance</a> · <a href="docs/design.md">Design</a> ·
+  <a href="docs/deploy.md">Deploy guide</a> · <a href="docs/configuration.md">Configuration</a>
 </p>
 
 ---
 
 Agents that work for people need the team's requirements, designs and decisions, with
 exactly the permissions those people have, and without spending thousands of tokens
-skimming whole documents. Kiwi turns a Markdown knowledge base in a GitHub repository
-into snapshots, one per commit, and answers agents from them over MCP. Every section is
-an atom an agent can read at three levels of detail, and content a person may not read
-never reaches their agent: not in results, not in snippets, not in scores or counts.
-
-Kiwi runs as one Cloudflare Worker, or as one Node process on a machine of your own.
+skimming whole documents. Kiwi builds a snapshot of a Markdown knowledge base in GitHub at
+every commit and answers agents from it over MCP, from one Cloudflare Worker or one Node
+process. Every section is an atom an agent reads
+at three levels of detail, and content a person may not read never reaches their agent: not
+in results, snippets, scores or counts.
 
 ## Why it is different
 
-- **Permissions before ranking.** `KIWIOWNERS`, frontmatter and heading attributes put
-  each section in a permission class. A [Cedar](https://www.cedarpolicy.com/) policy
-  decides which classes the person, the agent's grant and the token's scopes may all read,
-  and search runs inside that view: BM25 computes its statistics from the view alone, so
-  hidden content changes nothing a caller receives.
-- **Zoom levels and budgets.** Each heading-bounded section is an atom with an L0 (title
-  and breadcrumb), an L1 (an abstract) and an L2 (the full text). Agents map, search, then
-  read; every answer is cut to a token budget the agent may raise, and an answer the
-  budget cut says what it left out and how to read on.
-- **Every answer pinned to a snapshot.** A snapshot is built from one commit and every
-  answer names it. `kiwi://atom/{id}@{rev}` cites one atom at one commit.
-- **Writes are pull requests.** `kiwi_propose` opens a branch and a pull request; nothing
-  is written to the main branch. The policy decides who may propose a change to each
-  section, and a proposal is judged on the caller's view, so it cannot probe hidden
-  content.
-- **Incremental snapshots.** A commit recompiles only the documents it changed, and the
-  result is byte-identical to a fresh build of the same commit.
-- **Governance is code.** Who may read, propose and sign in, which agents are allowed,
-  and where telemetry goes are files in the knowledge repository, reviewed in pull
-  requests. There is no web console.
+- **Permissions before ranking.** `KIWIOWNERS`, frontmatter and heading attributes put each
+  section in a permission class. A [Cedar](https://www.cedarpolicy.com/) policy decides
+  which classes the person, the agent's client and the token's scopes may all read, and
+  search runs inside that view: BM25 computes its statistics from the view alone.
+- **Zoom levels and budgets.** Each section is an atom with an L0 (title and breadcrumb), an
+  L1 (an abstract) and an L2 (the full text). Agents map, search, then read; every answer is
+  cut to a token budget the agent may raise, and an answer the budget cut says what it left
+  out and how to read on.
+- **Every answer pinned to a commit.** A snapshot is built from one commit and every answer
+  names it; `kiwi://atom/{id}@{rev}` cites one section at one commit.
+- **Incremental and exact.** A commit compiles only the documents it changed, and the
+  snapshot it produces is the one a fresh build of that commit would produce.
+- **Writes are pull requests.** `kiwi_propose` opens a branch and a pull request, judged on
+  the caller's view of the corpus, so a proposal cannot probe hidden content.
+- **Governance is code.** Who may read, propose and sign in, which agents are allowed and
+  where telemetry goes are files in the knowledge repository, reviewed in pull requests.
+  There is no web console.
 
 | Approach                    | What it lacks for agents                                                              |
 | --------------------------- | ------------------------------------------------------------------------------------- |
@@ -62,112 +58,134 @@ Kiwi runs as one Cloudflare Worker, or as one Node process on a machine of your 
 | RAG on a vector database    | Chunks cut by size; permissions often applied after ranking; one more database to run |
 | MCP permission gateways     | Allow or deny whole tools; blind to what is inside a document                         |
 
-## Start on Cloudflare
+## Try it
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cooly-me/cooly-kiwi)
+The authoring CLI builds and queries a corpus locally, exactly as a deployment answers.
+Build it (Rust 1.95 or newer; each [release](https://github.com/cooly-me/cooly-kiwi/releases)
+also attaches it for Linux and macOS) and search the bundled example corpus, a fictional
+marketplace, as Alice, an engineer:
 
-1. **Deploy.** The button copies the repository into your GitHub account and deploys the
-   Worker its root [`wrangler.jsonc`](wrangler.jsonc) describes, with what it binds: an R2
-   bucket, a KV namespace, a queue, a Workflow, four Durable Object classes, Workers AI and
-   an Analytics Engine dataset. It needs the Workers Paid plan. Give the Worker a custom
-   domain; that origin is your deployment's address.
-2. **Install the GitHub App.** Install [Cooly Kiwi](https://github.com/apps/cooly-kiwi) on
-   the repository that holds your knowledge base, and protect its `main` branch.
-3. **Connect.** In a clone of your copy (`pnpm install`, signed in with `npx wrangler
-   login`), run the operator CLI that every release attaches:
+```sh
+git clone https://github.com/cooly-me/cooly-kiwi && cd cooly-kiwi
+cargo build --release -p kiwi-cli && export PATH="$PWD/target/release:$PATH"
+kiwi build fixtures/acme-kb
+kiwi query fixtures/acme-kb --principal alice --tool search \
+  --request '{"queries": ["double charge prevention", "idempotency key"], "limit": 3}'
+```
+
+```jsonc
+{
+  "snapshot": "44df1e8f10fa2c0eb104333c0726612ba429b742", // the commit it answers from
+  "results": [
+    { "id": "glossary#idempotency-key", "level": "L1", "title": "GLOSSARY · Glossary › Idempotency key",
+      "summary": "A unique value the client generates once per logical write operation and sends with every retry of it.",
+      "status": "approved", "score": 0.0836, "why": ["bm25", "exact"] },
+    // … 5 more: 3 for each query
+  ],
+  "omitted": 12, "budget": { "limit": 2000, "used": 373 }
+}
+```
+
+The checkout PRD's pricing section is confidential to finance. Alice cannot tell that it
+exists; Fiona, in finance, reads it:
+
+```sh
+kiwi query fixtures/acme-kb --principal alice --tool read --request '{"ids": ["product/checkout/prd#pricing"]}'
+# {"snapshot":"44df1e8…","atoms":[],"not_found":["product/checkout/prd#pricing"],"budget":{"limit":12000,"used":0}}
+kiwi query fixtures/acme-kb --principal fiona --tool read --request '{"ids": ["product/checkout/prd#pricing"]}'
+kiwi query fixtures/acme-kb --principal alice --tool trace --request '{"id": "PRD-001", "depth": 2}'  # PRD → ADRs → code
+```
+
+A read returns whole documents. When its budget cuts one short, the answer says what it
+left out and gives the arguments of the read that continues:
+
+```jsonc
+// kiwi_read {"ids": ["ADR-005"], "budget": 300}
+"more": { "sections": 3, "tokens": 503,
+  "left_out": ["adr/adr-005-idempotency-keys#decision", "adr/adr-005-idempotency-keys#consequences",
+               "adr/adr-005-idempotency-keys#alternatives"],
+  "next": { "ids": ["ADR-005"], "budget": 300, "after": "…" } }
+```
+
+## Deploy
+
+**On Cloudflare** (Workers Paid plan):
+
+1. [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cooly-me/cooly-kiwi)
+   copies this repository into your GitHub account and deploys the Worker
+   [`wrangler.jsonc`](wrangler.jsonc) describes, with its R2 bucket, KV namespace, queue,
+   Workflow, Durable Objects and Workers AI. Give it a custom domain.
+2. Install the [Cooly Kiwi](https://github.com/apps/cooly-kiwi) GitHub App on your knowledge
+   repository, and protect its `main` branch.
+3. In a clone of your copy, run the operator CLI each release attaches:
 
    ```sh
-   npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin https://<your deployment>
+   npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin https://<your domain>
    ```
 
-   `kiwi` below means that command (`pnpm kiwi` in the clone does the same). It proves, with
-   GitHub's device flow, that you administer the installation, gives the Worker its key,
-   waits until the deployment serves it, and registers your deployment's origin and
-   public key with [Kiwi Connect](apps/connect/README.md). Connect relays GitHub's signals
-   to your deployment, mints its short-lived installation tokens and signs people in with
-   GitHub. It never receives your content; [its privacy notice](https://kiwi.cooly.me/privacy)
-   says exactly what it handles.
-4. **Connect your agents** to `https://<your deployment>/mcp` ([below](#connect-an-agent)).
+   It proves with GitHub's device flow that you administer the installation, gives the
+   Worker its key, and registers your deployment with
+   [Kiwi Connect](apps/connect/README.md), which relays GitHub's signals, mints short-lived
+   installation tokens and signs people in. Connect never receives your content.
 
-[docs/deploy.md](docs/deploy.md) goes through each step: what the button provisions and
-what stays manual, a custom domain, data jurisdiction, upgrades (`kiwi
-upgrade`), and a GitHub App of your own instead of Connect.
-
-## Self-host with Node
-
-The same server runs as one Node process (Node 22.5 or newer), with its state in SQLite
-files under a data directory and its blobs on the filesystem or in an S3-compatible
-bucket. Build the container, or run it from the operator CLI:
+**On Node** (22.5 or newer), with state in SQLite and blobs on the filesystem or in an
+S3-compatible bucket:
 
 ```sh
 docker build -t kiwi . && docker run -p 8787:8787 -v kiwi-data:/data --env-file kiwi.env kiwi
-npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz serve --env-file kiwi.env --port 8787
 ```
 
-It reads its configuration from the environment
-([`deploy/node/kiwi.env.example`](deploy/node/kiwi.env.example) lists it: the origin, the
-data directory or S3 bucket, the forge) and its secrets from files under the data directory
-(`kiwi secret set` writes them), serves HTTP behind your TLS proxy,
-or serves one person's session over stdio (`--stdio --principal <id>`). Embeddings and
-rerank go through OpenAI-compatible endpoints (`KIWI_EMBED_URL`, `KIWI_RERANK_URL`), so a
-self-hosted deployment needs no model of its own.
-[docs/deploy.md](docs/deploy.md#self-host-with-node) has the variables, a systemd unit
-and the bundle.
+[docs/deploy.md](docs/deploy.md) goes through both step by step: custom domains, data
+jurisdiction, secrets, systemd, upgrades, and a GitHub App of your own instead of Connect.
 
 ## Connect an agent
 
 People's agents sign in with OAuth 2.1: the person signs in once with GitHub (or the OIDC
-provider the deployment names), and the agent holds short-lived tokens. The deployment is
-both the authorization server and the MCP resource, `https://<your deployment>/mcp`.
+provider the deployment names) and the agent holds short-lived tokens.
 
-- **Claude Code:** `claude mcp add --transport http kiwi https://<your deployment>/mcp`
+- **Claude Code:** `claude mcp add --transport http kiwi https://<your domain>/mcp`
 - **claude.ai:** add a custom connector with the same URL.
 
-There is no consent page and no dynamic client registration: only a client listed under
-`clients` in `.kiwi/principals.yaml` may sign anyone in. List a client by the URL of its
-client metadata document (CIMD). Claude Code's is
-`https://claude.ai/oauth/claude-code-client-metadata`, so the first client needs nothing
-but this entry:
+Only clients listed in `.kiwi/principals.yaml` may sign anyone in, and only people listed
+there with `sso: true`. Claude Code is listed by the URL of its client metadata document:
 
 ```yaml
 clients:
   - id: https://claude.ai/oauth/claude-code-client-metadata
 ```
 
-For claude.ai or any other client, list its CIMD URL the same way; a client without one
-gets an id an admin registers with `kiwi_admin register_client`. The person must be
-listed too, with `sso: true`. Autonomous agents (a bot, CI, a scheduled job) use Kiwi tokens an admin
-issues (`kiwi_admin`, or `kiwi token create|list|revoke` from a terminal); a
-person can issue a token of their own for a client without OAuth.
+Autonomous agents (a bot, CI, a scheduled job) use Kiwi tokens an admin issues, and a person
+can issue a token of their own for a client without OAuth
+([docs/deploy.md](docs/deploy.md#connect-agents)).
 
 ## The tools
 
-| Tool            | Main input                                                                      | Returns                                                                                                         |
-| --------------- | ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `kiwi_map`      | `scope`, `depth`, `budget`                                                      | The L0/L1 tree of a scope (an atom id or a path prefix)                                                         |
-| `kiwi_search`   | `queries[]`, `filters`, `budget`, `limit`; or `literal`, `ignore_case`, `after` | Ranked atoms at L1 or L0 and why they matched; with `literal`, every line holding the exact string, by page     |
-| `kiwi_read`     | `ids[]`, `level`, `context`, `budget`, `after`                                  | Whole documents or sections, typed links, optional parent, siblings and children; `more` when the budget cut it |
-| `kiwi_trace`    | `id`, `relation`, `direction`, `depth`                                          | A walk of the typed graph, for example PRD → ADR → code                                                         |
-| `kiwi_propose`  | `changes[]`, `rationale`, `title`                                               | The branch and pull request, whether review is needed, lint findings                                            |
-| `kiwi_feedback` | `query`, `ids`, `verdict`, `note`                                               | Records an answer as useful, wrong or missing (a gap)                                                           |
-| `kiwi_token`    | `action` (`issue`, `list`, `revoke`), `scopes`, `expires_in_days`, `client`     | Your own Kiwi tokens: shown once, at most 90 days, never more than the credential that issued them              |
-| `kiwi_admin`    | `action`                                                                        | Admins only: status, agent tokens, deny and allow, telemetry, clients, Connect's audit, knowledge gaps          |
+| Tool            | Main input                                                                      | Returns                                                                                                    |
+| --------------- | ------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `kiwi_map`      | `scope`, `depth`, `budget`                                                      | The L0/L1 tree of a scope (an atom id or a path prefix)                                                    |
+| `kiwi_search`   | `queries[]`, `filters`, `budget`, `limit`; or `literal`, `ignore_case`, `after` | Ranked atoms at L1 or L0 and why they matched; with `literal`, every line holding the exact string         |
+| `kiwi_read`     | `ids[]`, `level`, `context`, `budget`, `after`                                  | Whole documents or sections, their links and citations; `more` when the budget cut it                      |
+| `kiwi_trace`    | `id`, `relation`, `direction`, `depth`                                          | A walk of the typed graph, for example PRD → ADR → code                                                    |
+| `kiwi_propose`  | `changes[]`, `rationale`, `title`                                               | The branch and pull request, whether review is needed, lint findings                                       |
+| `kiwi_feedback` | `query`, `ids`, `verdict`, `note`                                               | Records an answer as useful, wrong or missing                                                              |
+| `kiwi_token`    | `action`, `scopes`, `expires_in_days`, `client`, `id`                           | Your own Kiwi tokens                                                                                       |
+| `kiwi_admin`    | `action` and its arguments                                                      | For admins: status, agent tokens, deny and allow, telemetry, clients, Connect's audit, knowledge gaps      |
 
 When a request names no budget, a map gets 4,000 tokens, a search 1,000 tokens and 10
-results for each query, and a read 12,000 tokens of text. No answer exceeds 32,000 tokens.
-The MCP endpoint is stateless: every request is authenticated and answered on its own, so
-there is no session to expire however long an agent works between calls.
+results for each query, and a read 12,000 tokens; no answer exceeds 32,000. The MCP endpoint
+is stateless, so there is no session to expire however long an agent works between calls.
+[docs/configuration.md](docs/configuration.md#tools) lists every argument and limit.
 
-## Governance as code
+## Governance
 
-Everything about access lives in the knowledge repository and is reviewed like code:
+Access is declared in the knowledge repository and reviewed like code:
 
-| File                    | Holds                                                                |
-| ----------------------- | -------------------------------------------------------------------- |
-| `KIWIOWNERS`            | access and the default owner by path, CODEOWNERS style               |
-| `.kiwi/policy.cedar`    | the Cedar policy, with its unit tests in `.kiwi/policy.tests.yaml`   |
-| `.kiwi/principals.yaml` | people, agents and their owners, the clients that may sign in, admins |
-| `.kiwi/kiwi.toml`       | atom sizes, the sign-in provider, telemetry destinations             |
+| File                    | Holds                                                                  |
+| ----------------------- | ---------------------------------------------------------------------- |
+| `KIWIOWNERS`            | access and the default owner by path, CODEOWNERS style                 |
+| `.kiwi/policy.cedar`    | the Cedar policy, with its unit tests in `.kiwi/policy.tests.yaml`     |
+| `.kiwi/principals.yaml` | people, agents, the clients that may sign in, admins                   |
+| `.kiwi/kiwi.toml`       | atom sizes, retrieval defaults, sign-in, telemetry, record corpora     |
 
 ```text
 # KIWIOWNERS: the last matching line wins
@@ -178,40 +196,23 @@ finance/**   label=confidential groups=finance
 
 A document's frontmatter replaces its path rule
 (`access: { label: confidential, groups: [legal] }`), and a heading attribute narrows one
-section (`## Pricing {#pricing access=finance}`). Declarations fail closed: a malformed
-one stops the build, and a policy that names an attribute the Kiwi schema lacks is
-refused. A governance change takes effect with the snapshot of the commit that makes it,
-without a redeploy.
+section (`## Pricing {#pricing access=finance}`). Declarations fail closed, and a change
+takes effect with the snapshot of the commit that makes it. `kiwi check` runs in the
+repository's CI and fails a pull request that breaks the policy tests, the ids or the lint.
 
-The authoring CLI, a native `kiwi` binary, checks a knowledge base before it is pushed,
-locally or in CI. Each release attaches it for Linux (x86_64, aarch64) and macOS (arm64)
-with SHA-256 sums; `cargo install --path crates/kiwi-cli` builds it from a clone (Rust 1.95
-or newer):
+**The guarantee:** what a caller receives depends only on what the caller may read. The
+leak suites rebuild the example corpus, seeded with adversarial documents, without
+everything each principal may not see, and require every answer to stay byte-identical
+over random layouts of shards and segments. [SECURITY.md](SECURITY.md) states what Kiwi does
+and does not protect.
 
-```sh
-kiwi check .         # it compiles, ids are unique, no lint errors, the policy tests pass
-kiwi lint .          # the lint findings
-kiwi policy test .   # .kiwi/policy.tests.yaml
-kiwi build .         # build the snapshot into .kiwi/build
-kiwi query . --tool search --request '{"queries":["refund policy"]}' --principal alice
-```
+## Results
 
-## Telemetry
-
-Three streams, each in an open standard, each sent only where your deployment says:
-
-- **Logs and traces** with OpenTelemetry semantic conventions: on Cloudflare through
-  Workers logs and traces, which export over OTLP; on Node through the OpenTelemetry SDK.
-- **Metrics** pushed as OTLP to a collector; on Cloudflare also written to Analytics
-  Engine.
-- **Audit and product events** as CloudEvents 1.0, delivered to webhooks in batches signed
-  per Standard Webhooks, at least once and retried with backoff, and archived as NDJSON in
-  the deployment's own blob store. Every call is audited (who, which client and
-  credential, which tool, which snapshot, which atoms came back); audit is never sampled
-  and never holds the text it returned.
-
-Destinations are named in `.kiwi/kiwi.toml`, and their secrets set with
-`kiwi secret set KIWI_USER_<NAME>`. No telemetry ever goes to the Kiwi project.
+On the example corpus (146 atoms, 48 questions, 7 principals), BM25 scores 0.848 recall@5 and
+0.678 MRR at about 3,000 tokens a question for the search and three reads, and returns no
+hidden answer. On one shard of 100,000 atoms a lexical search takes 17.3 ms at p95, and a
+one-document change builds in 16.5 ms. [docs/design.md](docs/design.md#results) has every
+table and the machine.
 
 ## Skills for agents
 
@@ -223,17 +224,14 @@ governance. Install them with `cp -R skills/kiwi-* ~/.claude/skills/`.
 
 ## Documentation
 
-- [docs/deploy.md](docs/deploy.md): deploy on Cloudflare or Node, step by step.
-- [docs/configuration.md](docs/configuration.md): every file, key, variable and secret.
-- [docs/architecture.md](docs/architecture.md): how the engine, the server and the
-  adapters fit together.
-- [docs/design.md](docs/design.md): the principles and the retrieval design.
+- [docs/design.md](docs/design.md): how Kiwi works and why, with the measured results.
+- [docs/deploy.md](docs/deploy.md): deploy and operate on Cloudflare or Node.
+- [docs/configuration.md](docs/configuration.md): every file, key, variable, secret, tool and
+  command.
 - [apps/connect/README.md](apps/connect/README.md): Kiwi Connect's protocol, and
   [kiwi.cooly.me/privacy](https://kiwi.cooly.me/privacy): what it handles.
+- [CHANGELOG.md](CHANGELOG.md): what each release changed, and how to migrate.
+- [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md);
+  [SECURITY.md](SECURITY.md): a permission leak is a security bug, reported privately.
 
-## Contributing, security, license
-
-- Site: [kiwi.cooly.me](https://kiwi.cooly.me).
-- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md).
-- Security: a permission leak is a security bug; report it privately as [SECURITY.md](SECURITY.md) describes.
-- License: [Apache-2.0](LICENSE).
+Kiwi is licensed under [Apache-2.0](LICENSE).
