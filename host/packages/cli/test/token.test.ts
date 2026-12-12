@@ -191,6 +191,58 @@ describe("kiwi token", () => {
     expect(calls[0]?.credential).toBe("Bearer oauth-access");
   });
 
+  it("signs in for the scopes a new token holds as well as kiwi:admin", async () => {
+    const io = new FakeIo();
+    let authorize: URL | null = null;
+    io.onBrowser = (url) => {
+      authorize = url;
+      const back = new URL(url.searchParams.get("redirect_uri") ?? "");
+      back.searchParams.set("code", "the-code");
+      back.searchParams.set("state", url.searchParams.get("state") ?? "");
+      return [back];
+    };
+    const calls: Record<string, unknown>[] = [];
+    io.routes = [
+      on("GET", `${ORIGIN}/.well-known/oauth-authorization-server`, () =>
+        json({
+          issuer: ORIGIN,
+          authorization_endpoint: `${ORIGIN}/authorize`,
+          token_endpoint: `${ORIGIN}/oauth/token`,
+        }),
+      ),
+      on("POST", `${ORIGIN}/oauth/token`, () =>
+        json({ access_token: "oauth-access", token_type: "bearer" }),
+      ),
+      mcp(calls, () => ({
+        text: JSON.stringify({
+          id: "0123456789abcdef01234567",
+          token: "kiwi_0123_secret",
+          owner: "release-bot",
+          kind: "agent",
+          client: null,
+          scopes: ["kiwi:read", "kiwi:propose"],
+          expires_at: "2027-01-11T00:00:00.000Z",
+        }),
+      })),
+    ];
+    const code = await cli(io, [
+      "token",
+      "create",
+      "--origin",
+      ORIGIN,
+      "--agent",
+      "release-bot",
+      "--scopes",
+      "kiwi:read,kiwi:propose",
+      "--days",
+      "30",
+    ]);
+    expect(code).toBe(0);
+    const started = authorize as URL | null;
+    expect(started?.searchParams.get("scope")).toBe("kiwi:admin kiwi:read kiwi:propose");
+    expect(io.stdout).toEqual(["kiwi_0123_secret"]);
+  });
+
   it("refuses OAuth metadata that sends the browser to another origin", async () => {
     const io = new FakeIo();
     io.files.set("/work/wrangler.jsonc", `{ "vars": { "KIWI_ORIGIN": "${ORIGIN}" } }`);

@@ -125,6 +125,8 @@ export async function token(io: Io, args: readonly string[]): Promise<number> {
   });
   const [action, ...rest] = positionals;
   let request: Record<string, unknown>;
+  // The scopes a new token holds: an admin hands on only what its own sign-in holds.
+  let handOn: readonly string[] = [];
   switch (action) {
     case "create": {
       if (values.agent === undefined || values.days === undefined || rest.length > 0) {
@@ -132,10 +134,11 @@ export async function token(io: Io, args: readonly string[]): Promise<number> {
       }
       const days = positiveInteger(values.days, "--days", 0);
       if (days > 365) throw new UsageError("--days is at most 365");
+      handOn = scopesOf(values.scopes);
       request = {
         action: "issue_token",
         agent: values.agent,
-        scopes: scopesOf(values.scopes),
+        scopes: handOn,
         expires_in_days: days,
         ...(values.client === undefined ? {} : { client: values.client }),
       };
@@ -164,7 +167,12 @@ export async function token(io: Io, args: readonly string[]): Promise<number> {
   const origin = await originOf(io, values, hasStanding);
   const credential = hasStanding
     ? standing
-    : await signIn(io, origin, "kiwi:admin", values["client-id"] ?? CLI_CLIENT_ID);
+    : await signIn(
+        io,
+        origin,
+        [...new Set(["kiwi:admin", ...handOn])].join(" "),
+        values["client-id"] ?? CLI_CLIENT_ID,
+      );
   const answer = await callAdmin(io, origin, credential, request);
 
   if (action === "create") {
