@@ -37,8 +37,9 @@ Ranked search answers what a text is about and stops at `limit`. To list every p
 exact string appears (a name, a code, a phrase to quote or rename), pass `literal`
 instead of `queries`: `{"literal": "cap_reached", "ignore_case": true}`, with `filters`
 to narrow it. Each match is `{id, line, text}`, `line` counted in the section as
-`kiwi_read` gives it. When the answer has `next`, call `kiwi_search` with exactly that
-object, until no `next` comes back: then the list is complete.
+`kiwi_read` gives it. When the answer has `next`, call `kiwi_search` again with the same
+`literal`, `ignore_case` and `filters` and with `after` set to `next.after`, until no `next`
+comes back: then the list is complete.
 
 ## Deep research (long reports, posts, designs)
 
@@ -92,4 +93,4 @@ with `Kiwi could not answer (reference …)`, a network error or a timeout may b
 again once; if it fails again, report it (with the reference) and stop that line of work,
 never falling back to reading files. A refusal that names your arguments (an unknown id,
 a bad `after`, a missing scope) is yours to fix: copy ids exactly from answers, and
-`next` objects as given.
+cursors as given.
