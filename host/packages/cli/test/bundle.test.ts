@@ -8,6 +8,11 @@ import { bundleCli } from "../build.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "kiwi-cli-bundle-"));
 const entry = join(root, "dist", "kiwi.mjs");
+const packageVersion = (
+  JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+    version: string;
+  }
+).version;
 
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
@@ -17,7 +22,7 @@ describe("the published CLI", () => {
     expect(readFileSync(entry, "utf8").startsWith("#!/usr/bin/env node\n")).toBe(true);
     expect(existsSync(join(root, "wasm", "kiwi_build.wasm"))).toBe(true);
     const version = spawnSync(process.execPath, [entry, "--version"], { encoding: "utf8" });
-    expect(version.stdout.trim()).toBe("0.3.0");
+    expect(version.stdout.trim()).toBe(packageVersion);
     const unknown = spawnSync(process.execPath, [entry, "deploy"], { encoding: "utf8" });
     expect(unknown.status).toBe(2);
   }, 60_000);

@@ -3,7 +3,7 @@
 Each release's notes start with its section here. Versions follow semantic versioning;
 before 1.0, a minor version may break compatibility, and its section says how to migrate.
 
-## [Unreleased]
+## [0.3.1]
 
 ### Added
 
