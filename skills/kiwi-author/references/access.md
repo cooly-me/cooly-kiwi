@@ -57,8 +57,9 @@ namespace Kiwi {
 }
 ```
 
-- Kiwi asks once per access chain: may `Kiwi::User::"<id>"` do `read` (or `propose`,
-  `merge`) on a `Kiwi::Content` with that `label` and `groups`?
+- Kiwi asks for each declaration of a section's access chain: may `Kiwi::User::"<id>"` do
+  `read` (or `propose`, `merge`) on a `Kiwi::Content` with that `label` and `groups`? A
+  section is readable only when every declaration of its chain is.
 - The principal is a member of `Kiwi::Group::"<group>"` for each of its groups, and has
   `kind`: `person`, `agent`, or `unknown` for an id `principals.yaml` does not list.
 - `context.client` is the client's id (its CIMD URL or registered id); `context.channel`
@@ -107,7 +108,7 @@ tests:
       label: internal, expect: deny }
 ```
 
-Each case names `principal`, `label` and `expect` (`allow` or `deny`), and optionally
+Each case names `name`, `principal`, `label` and `expect` (`allow` or `deny`), and optionally
 `groups`, `client` (its grant in `principals.yaml` then applies too), `channel` (default
 `stdio`) and `action` (`read`, `propose` or `merge`; default `read`). A case whose principal
 is `plugin:embedder` or `plugin:reranker` asks what that model may be sent, on the channel

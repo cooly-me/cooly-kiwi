@@ -1,7 +1,7 @@
 /**
  * `kiwi/no-module-state`: no mutable state at module scope in the server, its adapters and
  * Kiwi Connect. A Worker isolate (and a Node process) serves many corpora and requests, so
- * state lives on instances only. The contract (docs/architecture.md, "Module-scope state"):
+ * state lives on instances only. The contract (CONTRIBUTING.md, "What every change keeps true"):
  *
  * - Module-scope bindings are `const`; `let` and `var` are refused.
  * - A module-scope initializer (also of `export default`) is an immutable expression:

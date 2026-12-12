@@ -6,7 +6,7 @@
 # The build needs no Rust toolchain: `pnpm build` downloads the engine's wasm modules a
 # release built from these sources (host/packages/engine-wasm/scripts/fetch.mjs), or keeps
 # the ones a local `pnpm --filter @kiwi/engine-wasm build` left in the build context.
-# docs/deploy.md lists the variables (deploy/node/kiwi.env.example has them all).
+# docs/configuration.md lists the variables; deploy/node/kiwi.env.example is a file to start from.
 
 FROM node:22-slim AS build
 WORKDIR /src

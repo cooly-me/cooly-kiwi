@@ -2,7 +2,7 @@
  * The deployment's module (`main` in the repository root's wrangler.jsonc): the Worker entry
  * and every class over the engine's wasm modules. Everything is built per invocation from the
  * bindings; the one value the isolate keeps across invocations is its cache of
- * content-addressed values (docs/architecture.md, "Module-scope state").
+ * content-addressed values (docs/design.md, "Queries over shards").
  */
 import buildModule from "@kiwi/engine-wasm/kiwi_build.wasm";
 import queryModule from "@kiwi/engine-wasm/kiwi_query.wasm";

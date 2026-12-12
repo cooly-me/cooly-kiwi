@@ -7,7 +7,7 @@
  * all the way down (bytes are copied out on every read), a load that fails is not kept, and
  * the cache is bounded by the bytes it holds, least recently used dropped first.
  *
- * docs/architecture.md, "Module-scope state", states why this is the single exception the
+ * docs/design.md, "Queries over shards", states why this is the single exception the
  * `kiwi/no-module-state` rule allows.
  */
 

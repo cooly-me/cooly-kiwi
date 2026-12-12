@@ -6,207 +6,153 @@
     <title>Privacy · Kiwi by Cooly</title>
     <meta
       name="description"
-      content="What Kiwi Connect, the service behind the Cooly Kiwi GitHub App, receives, stores and for how long, and what this site does with your visit."
+      content="What Kiwi Connect, the service behind the Cooly Kiwi GitHub App, receives and keeps, and what this site does with your visit."
     />
+    <script>
+      try {
+        const theme = localStorage.getItem("theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#090a0c" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#0a0b0d" media="(prefers-color-scheme: dark)" />
     <link rel="canonical" href="https://kiwi.cooly.me/privacy" />
+    <link rel="alternate" hreflang="en" href="https://kiwi.cooly.me/privacy" />
+    <link rel="alternate" hreflang="vi" href="https://kiwi.cooly.me/vi/privacy" />
+    <link rel="alternate" hreflang="x-default" href="https://kiwi.cooly.me/privacy" />
     <link rel="icon" href="/kiwi.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <link
-      rel="preload"
-      href="/fonts/bevietnampro-latin.woff2"
-      as="font"
-      type="font/woff2"
-      crossorigin
-    />
     <link rel="stylesheet" href="/site.css" />
+    <script src="/site.js" defer></script>
   </head>
   <body>
     <a class="skip" href="#main">Skip to content</a>
     <header class="wrap top">
       <a class="brand" href="/" aria-label="Kiwi by Cooly, home">
         <img src="/kiwi.svg" width="32" height="32" alt="" />
-        <b>Kiwi</b>
-        <span>by Cooly</span>
+        Kiwi
       </a>
-      <nav aria-label="Main">
-        <ul class="nav">
-          <li class="local"><a href="/#start">Quickstart</a></li>
-          <li>
-            <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/deploy.md">Docs</a>
-          </li>
-          <li><a href="https://github.com/cooly-me/cooly-kiwi">GitHub</a></li>
-        </ul>
-      </nav>
+      <div class="tools">
+        <a class="lang" href="/vi/privacy" hreflang="vi" lang="vi">Tiếng Việt</a>
+        <button
+          class="theme"
+          type="button"
+          aria-label="Theme"
+          data-system="Theme: system"
+          data-light="Theme: light"
+          data-dark="Theme: dark"
+        >
+          <svg class="is-system" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.6" />
+            <path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor" />
+          </svg>
+          <svg class="is-light" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.6" />
+            <path
+              d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+            />
+          </svg>
+          <svg class="is-dark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M19.5 14.6A8 8 0 0 1 9.4 4.5a8 8 0 1 0 10.1 10.1Z"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+      </div>
     </header>
 
     <main id="main" class="wrap">
       <article class="doc">
         <h1>Privacy</h1>
         <p class="lead">
-          Kiwi runs on your infrastructure: your knowledge, your people's identities and your
-          agents' queries stay in your deployment. The Kiwi project runs one small service, Kiwi
-          Connect, for deployments that use the Cooly Kiwi GitHub App. This page says exactly what
-          it handles, and what this site does with your visit.
+          Kiwi runs on your infrastructure. The Kiwi project runs one small service, Kiwi Connect,
+          for deployments that use the Cooly Kiwi GitHub App. This page says what it handles.
         </p>
         <p class="updated">Last updated 12 December 2026.</p>
 
-        <div class="summary">
-          <p><strong>In short</strong></p>
-          <ul>
-            <li>
-              Connect reads a GitHub webhook only to take out a few ids and names. It never stores
-              or forwards your repository's content, commit messages or authors.
-            </li>
-            <li>
-              It does not store the tokens it mints, nor the GitHub tokens it uses to sign people
-              in; it revokes those right after use.
-            </li>
-            <li>Neither Connect nor this site uses cookies, analytics or tracking of any kind.</li>
-          </ul>
-        </div>
-
-        <h2>Who we are</h2>
+        <h2>In short</h2>
+        <ul>
+          <li>
+            Connect never stores or forwards your repository's content, commit messages or authors.
+          </li>
+          <li>
+            It stores none of the tokens it mints, and revokes the GitHub tokens it uses as soon as
+            they have served.
+          </li>
+          <li>Neither Connect nor this site uses cookies, analytics or tracking.</li>
+          <li>A deployment with a GitHub App of its own never talks to Connect.</li>
+        </ul>
         <p>
-          Kiwi is an open-source project by Cooly. Kiwi Connect runs at
-          <code>connect.kiwi.cooly.me</code> on Cloudflare Workers, for the
-          <a href="https://github.com/apps/cooly-kiwi">Cooly Kiwi</a> GitHub App. Its source is
+          Connect runs at <code>connect.kiwi.cooly.me</code> on Cloudflare Workers. Its source is
           public in
           <a href="https://github.com/cooly-me/cooly-kiwi/tree/main/apps/connect"
             ><code>apps/connect</code></a
           >, so every statement here can be checked against the code that runs.
         </p>
-        <p>
-          A deployment that uses a GitHub App of its own does not use Connect at all, and nothing on
-          this page applies to it.
-        </p>
 
-        <h2>What Kiwi Connect does</h2>
-        <p>Connect does three things for the deployment registered on an App installation:</p>
+        <h2>What Connect does</h2>
         <ul>
+          <li>Relays a minimal signal from each GitHub webhook to your deployment.</li>
           <li>
-            it relays a minimal signal from each GitHub webhook to that deployment, so it knows what
-            changed;
+            Mints one-hour installation tokens, so the App's private key never leaves Connect.
           </li>
           <li>
-            it mints one-hour installation tokens the deployment asks for, so the App's private key
-            never leaves Connect;
-          </li>
-          <li>
-            it signs people in with GitHub for that deployment, because the App's client secret
-            stays in Connect.
+            Signs people in with GitHub for your deployment, so the App's client secret stays in
+            Connect.
           </li>
         </ul>
-        <p>
-          Your content then flows directly between GitHub and your deployment, never through
-          Connect.
-        </p>
+        <p>Your content flows directly between GitHub and your deployment.</p>
 
-        <h2>What Connect receives, and what it keeps</h2>
-
-        <h3>GitHub webhooks</h3>
-        <p>
-          GitHub sends the App's webhooks to Connect. Connect reads the event's type first: for any
-          event other than a push, a pull request or an installation change, it reads nothing more
-          and keeps nothing. For those four, it reads the payload (at most 1 MiB), checks GitHub's
-          signature, and keeps only this signal for the registered deployment:
-        </p>
-        <ul>
-          <li>GitHub's delivery id and the event kind and action;</li>
-          <li>the installation id;</li>
-          <li>the repository's numeric id and its full name (owner and name);</li>
-          <li>
-            the branch, the commit sha and the previous sha, whether a push was forced, the pull
-            request's number, base branch and whether it was merged;
-          </li>
-          <li>
-            for an installation change, the ids and full names of repositories added or removed.
-          </li>
-        </ul>
-        <p>
-          The payload itself, with its file lists, commit messages and authors, is never stored or
-          forwarded. Connect stores the signal until the deployment acknowledges it or the delivery
-          is given up (twelve attempts with backoff), and removes delivered and failed signals once
-          they are seven days old, the next time it delivers to that installation. A webhook for an
-          installation no deployment registered is dropped without storing anything.
-        </p>
-
-        <h3>Registering a deployment</h3>
-        <p>
-          <code>kiwi connect</code>, the operator CLI, signs you in to GitHub with a device code and
-          sends Connect a GitHub user token, the installation id, your deployment's URL, its public
-          key and its sign-in redirect URLs. Connect checks the token belongs to the App, reads the
-          installation's account, checks that you are that account or an active owner of its
-          organisation, and asks your deployment to prove it holds the key. It then revokes the
-          GitHub token. It stores:
-        </p>
+        <h2>What it keeps</h2>
         <dl>
           <div>
-            <dt>The registration</dt>
+            <dt>Webhook signals</dt>
             <dd>
-              the installation id, your deployment's URL, public key, key id and redirect URLs, the
-              installation account's login and type (user or organisation), and the GitHub id and
-              login of the person who registered it, with the time.
+              Only for a push, a pull request or an installation change: the delivery id, the event
+              and action, the installation id, the repository's id and full name, the branch, the
+              commit and previous shas, whether a push was forced, the pull request's number, base
+              and merge state, and the repositories added or removed. The payload (read up to 1 MiB)
+              is never stored. A signal is kept until it is delivered or given up after twelve
+              attempts, then removed once seven days old. A webhook for an installation no
+              deployment registered is dropped.
             </dd>
           </div>
           <div>
-            <dt>The audit</dt>
+            <dt>Registration</dt>
             <dd>
-              one entry per registration or re-registration (who, when, the new URL and key, the
-              previous URL and key), readable only by the registered deployment.
-            </dd>
-          </div>
-        </dl>
-
-        <h3>Installation tokens</h3>
-        <p>
-          Your deployment asks for a token with a request signed by its registered key. Connect
-          verifies it, asks GitHub for a token limited to your installation, the repositories and
-          the permissions requested (never more than the App has), and returns it. The token is not
-          stored. The audit records one entry per mint: the deployment's URL and key id, the request
-          id, the repositories (ids and full names), the permissions and the expiry. Request ids are
-          kept to refuse a replay, until the next signed request after they expire (a request lives
-          at most a minute).
-        </p>
-
-        <h3>Signing in with GitHub</h3>
-        <p>
-          When someone signs in to your deployment, Connect sends them to GitHub and, on their
-          return, exchanges GitHub's code for a user token. With it, Connect reads the person's
-          GitHub numeric id and login and their email addresses, keeps only the verified primary
-          one, and revokes the token at once. It sends the person back to your deployment with a
-          signed statement of their GitHub id, login and verified primary email, valid for five
-          minutes and usable only by the browser session that began the sign-in.
-        </p>
-        <p>
-          Connect does not store who signed in. While a sign-in is under way it keeps your
-          deployment's state value, its PKCE challenge, the redirect URL and a verifier of its own
-          for at most ten minutes; the record is deleted when the person returns, and an expired one
-          is deleted when the next sign-in to that installation begins.
-        </p>
-
-        <h3>How long</h3>
-        <dl>
-          <div>
-            <dt>Registration and audit</dt>
-            <dd>
-              Kept while Connect runs; there is no automatic expiry. Removing the App stops every
-              signal, token and sign-in, but does not delete them. Ask us and we will.
+              The installation id; your deployment's URL, public key, key id and redirect URLs; the
+              installation account's login and type; and the GitHub id and login of the person who
+              registered it, with the time.
             </dd>
           </div>
           <div>
-            <dt>Signals</dt>
-            <dd>Until delivered or given up, then seven days.</dd>
+            <dt>Audit</dt>
+            <dd>
+              One entry per registration (who, when, the new and previous URL and key) and per token
+              minted (the deployment's URL and key id, the request id, the repositories, the
+              permissions and the expiry). Only the registered deployment can read it.
+            </dd>
           </div>
           <div>
-            <dt>Sign-ins in progress</dt>
-            <dd>At most ten minutes, or until the next sign-in begins.</dd>
+            <dt>Sign-ins</dt>
+            <dd>
+              Connect reads the person's GitHub id, login and verified primary email, and hands your
+              deployment a signed statement of them, valid for five minutes. It does not record who
+              signed in. While a sign-in is under way it keeps your deployment's state value, PKCE
+              challenge and redirect URL, and a verifier of its own, for at most ten minutes.
+            </dd>
           </div>
           <div>
             <dt>Request ids</dt>
             <dd>
-              Until the next signed request after they expire; a request lives at most a minute.
+              Kept to refuse a replay, until the next signed request after they expire; a request
+              lives at most a minute.
             </dd>
           </div>
           <div>
@@ -214,40 +160,47 @@
             <dd>Never stored; revoked as soon as they have served.</dd>
           </div>
         </dl>
+        <p>
+          Registration and audit are kept while Connect runs. Removing the App stops every signal,
+          token and sign-in but deletes nothing; ask us and we will.
+        </p>
 
         <h2>Logs and limits</h2>
-        <p>
-          Connect writes no logs of its own. Cloudflare, which runs it, keeps an invocation log of
-          each request (its method, URL, response status and the request metadata Cloudflare
-          records, which can include the caller's IP address and location) for up to seven days. The
-          only secret those URLs can carry is GitHub's single-use sign-in code, which is useless
-          without Connect's client secret and its own PKCE verifier.
-        </p>
-        <p>
-          To limit abuse, Connect counts requests per IP address, per verified GitHub user for
-          registrations, and per installation for tokens and audit reads, using Cloudflare's rate
-          limiting and counters held in memory. Connect does not store those counts.
-        </p>
+        <ul>
+          <li>Connect writes no logs of its own.</li>
+          <li>
+            Cloudflare keeps an invocation log of each request (its method, URL, status and request
+            metadata, which can include your IP address and location) for up to seven days. The only
+            secret a URL can carry is GitHub's single-use sign-in code, useless without Connect's
+            client secret and PKCE verifier.
+          </li>
+          <li>
+            Requests are counted per IP address, per GitHub user for registrations and per
+            installation for tokens and audit reads, by Cloudflare's rate limiting and in memory.
+            The counts are not stored.
+          </li>
+        </ul>
 
         <h2>This site</h2>
-        <p>
-          <code>kiwi.cooly.me</code> is a set of static pages served by Cloudflare. It sets no
-          cookies, loads nothing from any other site, and runs no analytics or tracking. The only
-          script copies a command to your clipboard when you ask it to.
-        </p>
+        <ul>
+          <li>
+            Static pages served by Cloudflare: no cookies, no analytics, nothing loaded from other
+            sites.
+          </li>
+          <li>Your theme choice is kept in your own browser's storage and never sent anywhere.</li>
+        </ul>
 
         <h2>Sharing</h2>
         <p>
           We do not sell or share anything Connect handles. It goes only to the deployment
-          registered for your installation, and to GitHub and Cloudflare as the services Connect
-          runs on.
+          registered for your installation, and to GitHub and Cloudflare, which Connect runs on.
         </p>
 
         <h2>Contact</h2>
         <p>
-          For questions, or to have an installation's registration and audit deleted,
+          For questions, or to have a registration and its audit deleted,
           <a href="https://github.com/cooly-me/cooly-kiwi/issues">open an issue</a>. For anything
-          you would rather not post in public, report it privately through the repository's
+          private, report it through the repository's
           <a href="https://github.com/cooly-me/cooly-kiwi/security">security page</a>, as
           <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/SECURITY.md">SECURITY.md</a>
           describes.

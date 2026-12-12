@@ -2,7 +2,7 @@
 
 `@kiwi/connect-client` gives a Kiwi deployment and the operator CLI (`cooly-kiwi`) their side of GitHub. It
 has two implementations of the `ForgeCredentials` port (see
-[docs/architecture.md](../../../docs/architecture.md)): installation tokens, verified forge
+[docs/design.md](../../../docs/design.md#ports-and-adapters)): installation tokens, verified forge
 signals and sign-in through GitHub. It runs on Workers and on Node 22, using WebCrypto only.
 
 ```ts
@@ -23,8 +23,8 @@ interface ForgeCredentials {
   It needs `appId`, `privateKeyPem` (PKCS#1 as GitHub issues it, or PKCS#8), `clientId`,
   `clientSecret`, `webhookSecret`, `installationId` and `replayGuard`.
 
-Both refuse a signal or an assertion they have seen before, through the `ReplayGuard` they are
-given. `MemoryReplayGuard` serves a single process. A deployment spread over many isolates backs
+Both refuse a signal they have seen before, and `ConnectForgeCredentials` an identity assertion
+too, through the `ReplayGuard` they are given. `MemoryReplayGuard` serves a single process. A deployment spread over many isolates backs
 the guard with its coordinator.
 
 **Signals and sign-in.**

@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kiwi by Cooly: kho tri thức có phân quyền cho AI agent</title>
+    <meta
+      name="description"
+      content="Kiwi phục vụ tài liệu Markdown trong Git của team cho AI agent qua MCP, áp quyền của từng người trước khi xếp hạng. Mã nguồn mở, chạy trên Cloudflare hoặc một process Node."
+    />
+    <script>
+      try {
+        const theme = localStorage.getItem("theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0a0b0d" media="(prefers-color-scheme: dark)" />
+    <link rel="canonical" href="https://kiwi.cooly.me/vi/" />
+    <link rel="alternate" hreflang="en" href="https://kiwi.cooly.me/" />
+    <link rel="alternate" hreflang="vi" href="https://kiwi.cooly.me/vi/" />
+    <link rel="alternate" hreflang="x-default" href="https://kiwi.cooly.me/" />
+    <link rel="icon" href="/kiwi.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="stylesheet" href="/site.css" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Kiwi by Cooly" />
+    <meta property="og:title" content="Kiwi: kho tri thức có phân quyền cho AI agent" />
+    <meta
+      property="og:description"
+      content="Tài liệu Markdown trong Git của team, phục vụ AI agent qua MCP, áp quyền của từng người trước khi xếp hạng."
+    />
+    <meta property="og:url" content="https://kiwi.cooly.me/vi/" />
+    <meta property="og:locale" content="vi_VN" />
+    <meta property="og:locale:alternate" content="en_US" />
+    <meta property="og:image" content="https://kiwi.cooly.me/kiwi-512.png" />
+    <meta property="og:image:alt" content="Logo Kiwi: đôi mắt ở lõi một lát kiwi" />
+    <meta name="twitter:card" content="summary" />
+    <script src="/site.js" defer></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Chuyển đến nội dung</a>
+    <header class="wrap top">
+      <a class="brand" href="/vi/" aria-label="Kiwi by Cooly, trang chủ">
+        <img src="/kiwi.svg" width="32" height="32" alt="" />
+        Kiwi
+      </a>
+      <div class="tools">
+        <a class="lang" href="/" hreflang="en" lang="en">English</a>
+        <button
+          class="theme"
+          type="button"
+          aria-label="Giao diện"
+          data-system="Giao diện: theo hệ thống"
+          data-light="Giao diện: sáng"
+          data-dark="Giao diện: tối"
+        >
+          <svg class="is-system" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.6" />
+            <path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor" />
+          </svg>
+          <svg class="is-light" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.6" />
+            <path
+              d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+            />
+          </svg>
+          <svg class="is-dark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M19.5 14.6A8 8 0 0 1 9.4 4.5a8 8 0 1 0 10.1 10.1Z"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="wrap hero" aria-labelledby="name">
+        <div>
+          <h1 class="name" id="name">Kiwi <small>by Cooly</small></h1>
+          <p class="what">Kho tri thức có phân quyền cho AI&nbsp;agent, qua&nbsp;MCP.</p>
+          <div class="actions">
+            <a
+              class="button primary"
+              href="https://deploy.workers.cloudflare.com/?url=https://github.com/cooly-me/cooly-kiwi"
+            >
+              Deploy lên Cloudflare
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path
+                  d="M4 10h11m-4.5-4.5L15 10l-4.5 4.5"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </a>
+            <a class="button secondary" href="https://github.com/cooly-me/cooly-kiwi">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
+                />
+              </svg>
+              GitHub
+            </a>
+          </div>
+        </div>
+
+        <figure class="term" aria-label="Thêm Kiwi vào Claude Code, rồi tìm một lần">
+          <div class="term-head">
+            <span>Claude Code</span>
+            <button
+              class="copy"
+              type="button"
+              data-copy="claude mcp add --transport http kiwi https://kiwi.example.com/mcp"
+              data-done="Đã sao chép"
+              data-select="Hãy bôi đen để sao chép"
+            >
+              Sao chép
+            </button>
+          </div>
+          <pre><span class="p">$ </span>claude mcp add --transport http kiwi https://kiwi.example.com/mcp</pre>
+          <div class="call">
+            <p>
+              <span class="k">kiwi_search</span>
+              <span class="m">{"queries": ["retry duplicate charge"], "limit": 2}</span>
+            </p>
+            <ul class="hits">
+              <li>
+                <span class="ok">L1</span>
+                <p>
+                  ADR-005 · Idempotency keys on every write API › Consequences
+                  <span class="m"
+                    >Retries are now safe everywhere, and clients can retry automatically without
+                    asking the user.</span
+                  >
+                </p>
+              </li>
+              <li>
+                <span class="ok">L1</span>
+                <p>
+                  RFC-010 · Checkout as a saga over Kafka › Idempotency
+                  <span class="m">Kafka delivers messages at least once, and buyers retry.</span>
+                </p>
+              </li>
+            </ul>
+            <p class="m">snapshot cd705a8 · 119 of 1,000 tokens</p>
+          </div>
+        </figure>
+      </section>
+
+      <section class="wrap" aria-labelledby="permissions">
+        <div class="section">
+          <h2 id="permissions">Phân quyền trước khi xếp&nbsp;hạng.</h2>
+          <p>
+            Kiwi áp quyền truy cập của từng người, do policy Cedar trong repo của bạn quy định,
+            trước khi xếp hạng, nên phần bị ẩn không bao giờ ảnh hưởng đến câu trả lời.
+          </p>
+        </div>
+      </section>
+
+      <section class="wrap" aria-labelledby="start">
+        <div class="section">
+          <h2 id="start">Bắt đầu.</h2>
+          <ul class="steps">
+            <li>
+              <span>Deploy Worker lên tài khoản Cloudflare của bạn.</span>
+              <a
+                href="https://deploy.workers.cloudflare.com/?url=https://github.com/cooly-me/cooly-kiwi"
+                >Deploy lên Cloudflare</a
+              >
+            </li>
+            <li>
+              <span>Cài GitHub App vào repo tri thức của team.</span>
+              <a href="https://github.com/apps/cooly-kiwi">Cooly Kiwi App</a>
+            </li>
+            <li>
+              <span>Chạy lệnh này trong bản repo Kiwi của bạn để đăng ký deployment.</span>
+              <div class="term">
+                <div class="term-head">
+                  <span>Terminal</span>
+                  <button
+                    class="copy"
+                    type="button"
+                    data-copy="npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin https://kiwi.example.com"
+                    data-done="Đã sao chép"
+                    data-select="Hãy bôi đen để sao chép"
+                  >
+                    Sao chép
+                  </button>
+                </div>
+                <pre><span class="p">$ </span>npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin https://kiwi.example.com</pre>
+              </div>
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="wrap" aria-labelledby="self-host">
+        <div class="section">
+          <h2 id="self-host">Tự host.</h2>
+          <div>
+            <p>
+              Server này cũng chạy được bằng một process Node hoặc một container, lưu dữ liệu trong
+              một thư mục hoặc bucket S3.
+            </p>
+            <a
+              class="go"
+              href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/deploy.md#self-host-with-node"
+              >Hướng dẫn tự host</a
+            >
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <div class="wrap">
+        <p>Kiwi by <a href="https://cooly.me">Cooly</a></p>
+        <ul>
+          <li><a href="https://github.com/cooly-me/cooly-kiwi">GitHub</a></li>
+          <li>
+            <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/deploy.md">Tài liệu</a>
+          </li>
+          <li><a href="/vi/privacy">Quyền riêng tư</a></li>
+          <li>
+            <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/SECURITY.md">Bảo mật</a>
+          </li>
+        </ul>
+      </div>
+    </footer>
+  </body>
+</html>
