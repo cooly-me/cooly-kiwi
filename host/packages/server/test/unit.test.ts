@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parse as parseToml } from "smol-toml";
 import { describe, expect, it } from "vitest";
+import { SERVER_VERSION } from "../src/mcp/server.js";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { NoopTelemetry } from "@kiwi/ports";
 import { ManualClock } from "@kiwi/ports/testing";
@@ -427,5 +428,14 @@ describe("server timing", () => {
       'kiwi.session;dur=120, kiwi.call.shard.query;dur=25;desc="x2", ' +
         'kiwi.tool-kiwi_search;dur=25;desc="x2", kiwi.cache;desc="hits 1 misses 2"',
     );
+  });
+});
+
+describe("the MCP server's version", () => {
+  it("is the package's version", () => {
+    const pkg = JSON.parse(
+      readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8"),
+    ) as { version: string };
+    expect(SERVER_VERSION).toBe(pkg.version);
   });
 });
