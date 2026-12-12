@@ -9,10 +9,11 @@
 //! max_tokens = 800          # longer sections split at paragraph boundaries
 //! ```
 //!
-//! The file's other tables (`retrieval`, `signin`, `telemetry`, `records`) belong to
-//! the server, which validates them; the engine accepts them as they are and refuses
-//! any other key, so a misspelt table is never ignored. A change to `[atoms]` (or to
-//! the compile revision) changes every compile key, so it rebuilds every document; a
+//! The file's other tables (`retrieval`, `signin`, `telemetry`, `tokens`, `records`)
+//! belong to the server; the engine checks them with the server's rules
+//! ([`crate::server_tables`]), so a check or a build refuses what the server would, and
+//! refuses any other key, so a misspelt table is never ignored. A change to `[atoms]` (or
+//! to the compile revision) changes every compile key, so it rebuilds every document; a
 //! change to any other table compiles nothing.
 
 use kiwi_core::codec::Writer;
@@ -86,6 +87,8 @@ struct File {
     _signin: Option<toml::Table>,
     #[serde(default, rename = "telemetry")]
     _telemetry: Option<toml::Table>,
+    #[serde(default, rename = "tokens")]
+    _tokens: Option<toml::Table>,
     #[serde(default, rename = "records")]
     _records: Option<toml::Value>,
 }
@@ -95,6 +98,9 @@ impl KiwiToml {
     pub fn parse(source: &str) -> Result<Self> {
         let file: File =
             toml::from_str(source).map_err(|e| CompileError::Config(format!("{CONFIG_PATH}: {e}")))?;
+        let tables: toml::Table =
+            toml::from_str(source).map_err(|e| CompileError::Config(format!("{CONFIG_PATH}: {e}")))?;
+        crate::server_tables::check(&tables)?;
         let config = Self {
             corpus: file.corpus,
             atoms: file.atoms,
@@ -199,7 +205,7 @@ mod tests {
     #[test]
     fn defaults_overrides_and_server_tables() {
         let config = KiwiToml::parse(
-            "[corpus]\nnamespace = \"acme\"\n[atoms]\nmax_tokens = 600\n[retrieval]\nhidden = \"stub\"\n[[records]]\nname = \"tickets\"\n",
+            "[corpus]\nnamespace = \"acme\"\n[atoms]\nmax_tokens = 600\n[retrieval]\nhidden = \"stub\"\n[records.tickets]\nprefixes = [\"tickets/\"]\n",
         )
         .unwrap();
         assert_eq!(config.corpus.namespace, "acme");
@@ -221,7 +227,7 @@ mod tests {
 
     #[test]
     fn only_compile_settings_change_the_hash() {
-        let a = KiwiToml::parse("[retrieval]\nx = 1\n")
+        let a = KiwiToml::parse("[retrieval]\nrrf_k = 1\n")
             .unwrap()
             .compile_config("r1");
         let b = KiwiToml::parse("").unwrap().compile_config("r1");

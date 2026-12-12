@@ -1,0 +1,349 @@
+# The server's tables of `.kiwi/kiwi.toml`, valid and not. The engine's check
+# (crates/kiwi-compile/tests/server_tables.rs) and the server's reading of the file
+# (host/packages/server/test/unit.test.ts) both run every case, so `kiwi check`, a pull
+# request's check and a served snapshot agree on what is valid.
+
+[[case]]
+name = "empty"
+valid = true
+toml = ""
+
+[[case]]
+name = "every table, written out"
+valid = true
+toml = '''
+[retrieval]
+map_budget = 4000
+search_budget = 1000
+search_limit = 50
+read_budget = 32000
+rrf_k = 60
+approved_boost = 1.02
+hidden = "stub"
+lexical_weight = 0.5
+rerank_top_k = 200
+rerank_margin = 1.5
+exact_weight = 0.25
+bigram_weight = 0
+
+[signin]
+provider = "oidc"
+grant_days = 365
+
+[signin.oidc]
+issuer = "https://accounts.example.dev"
+client_id = "1234.apps"
+client_secret = "KIWI_USER_OIDC_SECRET"
+scopes = ["openid", "email"]
+
+[telemetry]
+record_requests = true
+archive = false
+
+[telemetry.otlp]
+endpoint = "https://otlp.example.dev/v1"
+headers_secret = "KIWI_USER_OTLP_HEADERS"
+
+[telemetry.webhooks.siem-1]
+url = "https://siem.example.dev/kiwi?x=1"
+secret = "KIWI_USER_SIEM"
+events = ["kiwi", "kiwi.*", "kiwi.audit", "kiwi.build.*", "kiwi.cursor_key.rotated"]
+batch = 100
+
+[tokens]
+agent_max_days = 1
+
+[records.tickets]
+prefixes = ["tickets/", "support/archive/"]
+max_rows = 10000000
+
+[records."Support_2.x"]
+prefixes = ["./"]
+'''
+
+[[case]]
+name = "a whole float where a whole number goes"
+valid = true
+toml = '''
+[retrieval]
+search_limit = 10.0
+'''
+
+[[case]]
+name = "the longest secret name"
+valid = true
+toml = '''
+[telemetry.otlp]
+endpoint = "https://otlp.example.dev"
+headers_secret = "KIWI_USER_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQR"
+'''
+
+[[case]]
+name = "a secret name one character too long"
+valid = false
+toml = '''
+[telemetry.otlp]
+endpoint = "https://otlp.example.dev"
+headers_secret = "KIWI_USER_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRS"
+'''
+
+[[case]]
+name = "a deployment secret named by governance"
+valid = false
+toml = '''
+[telemetry.webhooks.x]
+url = "https://x.example.dev"
+secret = "KIWI_CONNECT_KEY"
+'''
+
+[[case]]
+name = "an unknown retrieval key"
+valid = false
+toml = '''
+[retrieval]
+x = 1
+'''
+
+[[case]]
+name = "a budget below 50"
+valid = false
+toml = '''
+[retrieval]
+map_budget = 49
+'''
+
+[[case]]
+name = "a fractional limit"
+valid = false
+toml = '''
+[retrieval]
+search_limit = 2.5
+'''
+
+[[case]]
+name = "a lexical weight above 1"
+valid = false
+toml = '''
+[retrieval]
+lexical_weight = 1.5
+'''
+
+[[case]]
+name = "an unknown hidden mode"
+valid = false
+toml = '''
+[retrieval]
+hidden = "redact"
+'''
+
+[[case]]
+name = "oidc without its table"
+valid = false
+toml = '''
+[signin]
+provider = "oidc"
+'''
+
+[[case]]
+name = "an unknown provider"
+valid = false
+toml = '''
+[signin]
+provider = "gitlab"
+'''
+
+[[case]]
+name = "a grant of zero days"
+valid = false
+toml = '''
+[signin]
+grant_days = 0
+'''
+
+[[case]]
+name = "a grant over a year"
+valid = false
+toml = '''
+[signin]
+grant_days = 366
+'''
+
+[[case]]
+name = "an http issuer"
+valid = false
+toml = '''
+[signin.oidc]
+issuer = "http://accounts.example.dev"
+client_id = "x"
+'''
+
+[[case]]
+name = "an oidc table without its client"
+valid = false
+toml = '''
+[signin.oidc]
+issuer = "https://accounts.example.dev"
+'''
+
+[[case]]
+name = "seventeen scopes"
+valid = false
+toml = '''
+[signin.oidc]
+issuer = "https://accounts.example.dev"
+client_id = "x"
+scopes = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q"]
+'''
+
+[[case]]
+name = "an unknown telemetry key"
+valid = false
+toml = '''
+[telemetry]
+phone_home = true
+'''
+
+[[case]]
+name = "a webhook name in capitals"
+valid = false
+toml = '''
+[telemetry.webhooks.SIEM]
+url = "https://x.example.dev"
+secret = "KIWI_USER_SIEM"
+'''
+
+[[case]]
+name = "an event outside kiwi"
+valid = false
+toml = '''
+[telemetry.webhooks.siem]
+url = "https://x.example.dev"
+secret = "KIWI_USER_SIEM"
+events = ["build.*"]
+'''
+
+[[case]]
+name = "no events"
+valid = false
+toml = '''
+[telemetry.webhooks.siem]
+url = "https://x.example.dev"
+secret = "KIWI_USER_SIEM"
+events = []
+'''
+
+[[case]]
+name = "a batch over 100"
+valid = false
+toml = '''
+[telemetry.webhooks.siem]
+url = "https://x.example.dev"
+secret = "KIWI_USER_SIEM"
+batch = 101
+'''
+
+[[case]]
+name = "an archive that is not a boolean"
+valid = false
+toml = '''
+[telemetry]
+archive = "yes"
+'''
+
+[[case]]
+name = "an agent token of zero days"
+valid = false
+toml = '''
+[tokens]
+agent_max_days = 0
+'''
+
+[[case]]
+name = "an unknown tokens key"
+valid = false
+toml = '''
+[tokens]
+personal_max_days = 30
+'''
+
+[[case]]
+name = "records as an array"
+valid = false
+toml = '''
+[[records]]
+name = "tickets"
+'''
+
+[[case]]
+name = "a record corpus without prefixes"
+valid = false
+toml = '''
+[records.tickets]
+max_rows = 10
+'''
+
+[[case]]
+name = "a record corpus with no prefix"
+valid = false
+toml = '''
+[records.tickets]
+prefixes = []
+'''
+
+[[case]]
+name = "a prefix without its slash"
+valid = false
+toml = '''
+[records.tickets]
+prefixes = ["tickets"]
+'''
+
+[[case]]
+name = "an absolute prefix"
+valid = false
+toml = '''
+[records.tickets]
+prefixes = ["/tickets/"]
+'''
+
+[[case]]
+name = "a record corpus name that is no corpus name"
+valid = false
+toml = '''
+[records."bad name!"]
+prefixes = ["y/"]
+'''
+
+[[case]]
+name = "a record corpus name starting with a dot"
+valid = false
+toml = '''
+[records.".hidden"]
+prefixes = ["y/"]
+'''
+
+[[case]]
+name = "an unknown record corpus key"
+valid = false
+toml = '''
+[records.tickets]
+prefixes = ["tickets/"]
+max_row = 10
+'''
+
+[[case]]
+name = "too many rows"
+valid = false
+toml = '''
+[records.tickets]
+prefixes = ["tickets/"]
+max_rows = 10000001
+'''
+
+[[case]]
+name = "an unknown table"
+valid = false
+toml = '''
+[server]
+port = 1
+'''
