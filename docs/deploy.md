@@ -62,10 +62,10 @@ Kiwi has two command lines, both called `kiwi`, whose commands never overlap:
   `SHA256SUMS`:
 
   ```sh
-  curl -fsSLO https://github.com/cooly-me/cooly-kiwi/releases/download/v0.3.1/kiwi-0.3.1-x86_64-unknown-linux-gnu.tar.gz
-  curl -fsSLO https://github.com/cooly-me/cooly-kiwi/releases/download/v0.3.1/SHA256SUMS
+  curl -fsSLO https://github.com/cooly-me/cooly-kiwi/releases/download/v0.3.2/kiwi-0.3.2-x86_64-unknown-linux-gnu.tar.gz
+  curl -fsSLO https://github.com/cooly-me/cooly-kiwi/releases/download/v0.3.2/SHA256SUMS
   sha256sum --check --ignore-missing SHA256SUMS
-  tar -xzf kiwi-0.3.1-x86_64-unknown-linux-gnu.tar.gz   # kiwi-0.3.1-x86_64-unknown-linux-gnu/kiwi
+  tar -xzf kiwi-0.3.2-x86_64-unknown-linux-gnu.tar.gz   # kiwi-0.3.2-x86_64-unknown-linux-gnu/kiwi
   ```
 
   From a clone, `cargo install --path crates/kiwi-cli` builds it (Rust 1.95 or newer).
