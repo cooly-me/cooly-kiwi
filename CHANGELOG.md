@@ -11,9 +11,11 @@ before 1.0, a minor version may break compatibility, and its section says how to
   `kiwi_token` `action: "rotate"` (`kiwi token rotate`, the token on standard input or in
   `KIWI_TOKEN`) answers a new token for the same agent, client, scopes and issuer, living
   `[tokens] agent_max_days` from then. The old token keeps working for a day and never
-  rotates again: presented again once its successor is in use, or for any call after its
-  day, it revokes its whole family as a suspected theft (`kiwi.token.reused`). A rotation
-  whose answer was lost can be repeated while the new token is unused. A token a rotation
+  rotates again. After its day it is refused like an expired token (401, reason
+  `token_retired`) and noted once a day (`kiwi.token.retired_presented`), revoking nothing;
+  presented to rotate again once its successor is in use, it revokes its whole family as a
+  suspected theft (`kiwi.token.reused`). A rotation whose answer was lost can be repeated
+  while the new token is unused. A token a rotation
   made rotates again a day later at the earliest; `kiwi.token.rotated` audits each one.
 - **Several agents' tokens in one sign-in.** `kiwi token create --agent a,b,c` (or `--agent`
   repeated) issues one token per agent and prints one `<agent> <token>` line each; one agent

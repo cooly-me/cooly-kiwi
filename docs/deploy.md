@@ -519,7 +519,8 @@ kiwi token rotate --origin https://kiwi.example.org < old-token > new-token
 ```
 
 The new token lives `[tokens] agent_max_days` from then; the old one keeps working for a
-day and must never be presented to rotate again (that revokes both, as a suspected theft).
+day, then is refused (`token_retired`); never present it to rotate again once the new one
+is in use (that revokes both, as a suspected theft).
 A sign-in is needed only for an agent's first token, or after a revocation.
 
 The commands sign the admin in through the browser with the CLI's own OAuth client, a

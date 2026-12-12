@@ -670,7 +670,7 @@ export function describeCorpusCoordinator(
           ).rejects.toSatisfy((e) => isPortError(e, "invalid_argument"));
         });
 
-        it("rotates a token into a successor that keeps it all, and stops the old one after the overlap", async () => {
+        it("rotates a token into a successor that keeps it all, and retires the old one after the overlap", async () => {
           const { harness, corpus } = await setup();
           const old = await agentToken(harness, corpus, 23);
           const { next, input } = rotation(old.id, 24, harness, { overlapMs: 300 });
@@ -694,19 +694,22 @@ export function describeCorpusCoordinator(
           expect(await corpus.verifyToken(old.id, old.secretHash)).not.toBeNull();
           expect(await corpus.verifyToken(next.id, next.secretHash)).not.toBeNull();
           await harness.advance(450);
-          // Presented after it stopped, the old token is a reuse: the family is revoked.
+          // Presented after it stopped, the old token is refused and said to be retired; a
+          // stale holder is no theft, so its successor keeps working.
           const session = await corpus.session({ id: old.id, secretHash: old.secretHash });
           expect(session.token).toBeNull();
-          expect(session.reused).toEqual({
+          expect(session.retired).toEqual({
             token: old.id,
             owner: "bot",
             family: old.id,
-            revoked: [next.id],
+            rotatedAt: rotated.replaced.rotatedAt,
+            successor: next.id,
           });
-          expect(await corpus.verifyToken(next.id, next.secretHash)).toBeNull();
-          expect(await corpus.denied([`token:${next.id}`])).toEqual([`token:${next.id}`]);
-          // Presented again, nothing is left to revoke and nothing is reported.
-          expect((await corpus.session({ id: old.id, secretHash: old.secretHash })).reused).toBe(
+          expect(await corpus.verifyToken(old.id, old.secretHash)).toBeNull();
+          expect(await corpus.verifyToken(next.id, next.secretHash)).not.toBeNull();
+          expect(await corpus.denied([`token:${next.id}`])).toEqual([]);
+          // A token merely expired, or never rotated, is no retired one.
+          expect((await corpus.session({ id: next.id, secretHash: "0".repeat(64) })).retired).toBe(
             null,
           );
         });
@@ -732,7 +735,7 @@ export function describeCorpusCoordinator(
           expect((await corpus.listTokens("bot")).every((t) => t.revokedAt !== null)).toBe(true);
         });
 
-        it("supersedes a successor never used (a lost answer), and takes it for a reuse later", async () => {
+        it("supersedes a successor never used (a lost answer), and refuses it as retired later", async () => {
           const { harness, corpus } = await setup();
           const old = await agentToken(harness, corpus, 28);
           const lost = rotation(old.id, 29, harness);
@@ -745,13 +748,15 @@ export function describeCorpusCoordinator(
             replaced: { id: old.id, successor: retried.next.id },
           });
           expect(await corpus.verifyToken(retried.next.id, retried.next.secretHash)).not.toBeNull();
-          // The superseded successor turning up means a copy of the answer exists elsewhere.
+          // The superseded successor turning up is refused as retired; the family stays.
           const session = await corpus.session({
             id: lost.next.id,
             secretHash: lost.next.secretHash,
           });
-          expect(session.reused?.revoked).toEqual([old.id, retried.next.id].sort());
-          expect(await corpus.verifyToken(retried.next.id, retried.next.secretHash)).toBeNull();
+          expect(session.token).toBeNull();
+          expect(session.retired).toMatchObject({ token: lost.next.id, family: old.id });
+          expect(await corpus.verifyToken(retried.next.id, retried.next.secretHash)).not.toBeNull();
+          expect(await corpus.verifyToken(old.id, old.secretHash)).not.toBeNull();
         });
 
         it("refuses a personal token, a token rotated too recently, and one without an issuer unless named", async () => {
@@ -827,7 +832,7 @@ export function describeCorpusCoordinator(
         expect(empty).toEqual({
           pointer: null,
           token: null,
-          reused: null,
+          retired: null,
           denied: [],
           published: null,
         });

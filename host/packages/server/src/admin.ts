@@ -153,8 +153,9 @@ async function revoke(
  * scopes, living `[tokens] agent_max_days` from now, with no person involved. The issuer the
  * presented token answers to stays the new one's; a token issued before issuers were
  * recorded takes its agent's owner, while that person is an admin. The presented token keeps
- * working for {@link ROTATION}'s overlap and never rotates again: presented again, it revokes
- * its whole family as a suspected theft.
+ * working for {@link ROTATION}'s overlap, is refused as retired after it, and never rotates
+ * again: rotated again once its successor is in use, it revokes its whole family as a
+ * suspected theft.
  */
 async function rotate(context: CallContext): Promise<CallOutcome> {
   const { caller, runtime } = context;

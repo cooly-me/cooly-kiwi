@@ -863,9 +863,10 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
         const fresh = String(retried.json?.token);
         const status = (token: string) =>
           rpc((r) => harness.fetch(r), harness.origin, token, "tools/list").then((a) => a.status);
+        // The superseded token is refused as retired, and revokes nothing.
         expect(await status(String(lost.json?.token))).toBe(401);
-        expect(await status(fresh)).toBe(401);
-        expect(await status(old)).toBe(401);
+        expect(await status(fresh)).toBe(200);
+        expect(await status(old)).toBe(200);
         // A new family, used: its old token rotated again is a second holder.
         const second = await tool(harness, admin.access_token, "kiwi_admin", {
           action: "issue_token",
@@ -887,10 +888,12 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
           .filter((event) => event.type.startsWith("kiwi.token."))
           .map((event) => event.type);
         expect(types.filter((type) => type === "kiwi.token.rotated")).toHaveLength(3);
-        expect(types.filter((type) => type === "kiwi.token.reused")).toHaveLength(2);
+        expect(types.filter((type) => type === "kiwi.token.reused")).toHaveLength(1);
+        // The superseded token, and the rotated one the reuse revoked, each noted once.
+        expect(types.filter((type) => type === "kiwi.token.retired_presented")).toHaveLength(2);
       });
 
-      it("stops a rotated token a day later, and takes its use after that for a theft", async () => {
+      it("retires a rotated token a day later: refused, noted, and its family kept", async () => {
         const harness = await ready();
         if (harness.advance === null) {
           return;
@@ -911,9 +914,28 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
         expect(await status(fresh)).toBe(200);
         await harness.advance(86_400_000 + 1_000);
         expect(await status(fresh)).toBe(200);
-        // A day on, the rotated token has stopped; turning up, it revokes the family.
+        // A day on, the rotated token is refused like an expired one, saying why; a stale
+        // holder is no theft, so the token that replaced it keeps working.
+        const refused = await harness.fetch(
+          new Request(`${harness.origin}/mcp`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+              authorization: `Bearer ${old}`,
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+          }),
+        );
+        expect(refused.status).toBe(401);
+        expect(await refused.json()).toEqual({ error: "invalid_token", reason: "token_retired" });
         expect(await status(old)).toBe(401);
-        expect(await status(fresh)).toBe(401);
+        expect(await status(fresh)).toBe(200);
+        await harness.deliver();
+        const notices = harness.webhooks.posts
+          .flatMap((post) => JSON.parse(post.body) as { type: string }[])
+          .filter((event) => event.type === "kiwi.token.retired_presented");
+        expect(notices).toHaveLength(1);
       });
 
       it("rotates only an agent's token", async () => {

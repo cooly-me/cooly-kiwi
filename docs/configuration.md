@@ -399,11 +399,13 @@ RPC through the `KiwiIngest` entrypoint, naming a principal of `principals.yaml`
   - An agent **rotates its own token** with no person: `kiwi_token` `action: "rotate"`
     (`kiwi token rotate`) answers a new token for the same agent, client, scopes and issuer,
     living `agent_max_days` from then. The token presented keeps working for a day, so what
-    holds it in flight finishes, and never rotates again: presented to rotate again once
-    its successor is in use, or for any call after its day, it revokes the whole chain of
-    tokens rotated from the same first one (its family) as a suspected theft
+    holds it in flight finishes, and never rotates again. After its day it is **retired**:
+    refused like an expired token (401, reason `token_retired`) and noted once a day
+    (`kiwi.token.retired_presented`), a stale holder rather than a theft, so its successor
+    keeps working. Presented to rotate again once its successor is in use, it revokes the
+    whole chain of tokens rotated from the same first one (its family) as a suspected theft
     (`kiwi.token.reused`). A rotation whose answer was lost is repeated with the same token
-    while the new one is unused; that one is then superseded. A token a rotation made
+    while the new one is unused; that one is then superseded (and retired). A token a rotation made
     rotates again a day later at the earliest, and revoking any token of a family revokes
     all of it.
   - An agent token issued before Kiwi recorded issuers keeps the rule it was issued under
