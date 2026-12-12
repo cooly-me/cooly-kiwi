@@ -21,6 +21,7 @@ import { shardLayout } from "../layout.js";
 import { BLOB_LAYOUT } from "../snapshots.js";
 import { AuditLog, type EventRecord } from "../telemetry/audit.js";
 import { ForgeClient, parseRepository } from "./forge.js";
+import type { RepositorySource } from "./source.js";
 
 /** The job kinds the build orchestration runs. */
 export const JOB_KINDS = Object.freeze({
@@ -58,6 +59,11 @@ export interface BuildDeps {
   forge(): Promise<ForgeCredentials | null>;
   readonly fetch: typeof globalThis.fetch;
   readonly embedder: BuildEmbedder | null;
+  /**
+   * The local repository builds read when the deployment serves one (`KIWI_SOURCE`); the
+   * adapter that can read a local repository provides it.
+   */
+  readonly source?: RepositorySource;
   /** GitHub's REST base (tests point it at a fake). */
   readonly githubApi?: string;
   /** How long a writer holds the corpus lease without renewing it (default 15 minutes). */
@@ -169,6 +175,28 @@ export class BuildContext {
     return this.#forge;
   }
 
+  /**
+   * Where builds read the knowledge repository: the local repository the deployment serves,
+   * or GitHub through the forge. Fails the job when there is neither.
+   */
+  async source(): Promise<RepositorySource> {
+    if (this.deps.config.source === null) {
+      return this.forge();
+    }
+    if (this.deps.source === undefined) {
+      throw new NonRetryableError(
+        "KIWI_SOURCE names a local repository, which only the Node server reads",
+      );
+    }
+    return this.deps.source;
+  }
+
+  /** Whether the deployment has a repository to build: a local one, or one on its forge. */
+  get buildable(): boolean {
+    const { config } = this.deps;
+    return config.source !== null || (config.forge.kind !== "none" && config.repository !== null);
+  }
+
   /** Takes (or takes again) the corpus lease for `holder`; throws while another holds it. */
   get leaseTtl(): number {
     return this.deps.leaseTtlMs ?? LEASE_TTL_MS;
@@ -233,6 +261,32 @@ export class BuildContext {
           dims: embedder.port.dimensions,
           network: embedder.network,
         };
+  }
+
+  /**
+   * Whether a snapshot whose vectors came from `built` (`null`: it holds none) is a snapshot
+   * of the deployment's embedder now: the same plugin, model, dimensions and channel, as the
+   * engine compares them. A served snapshot that is not is backfilled to it.
+   */
+  embedderMatches(built: EmbedderSpec | null): boolean {
+    const now = this.embedderSpec();
+    if (built === null || now === null) {
+      return built === now;
+    }
+    return (
+      built.name === now.name &&
+      built.model === now.model &&
+      built.dims === now.dims &&
+      built.network === now.network
+    );
+  }
+
+  /** A short key of the deployment's embedder (`none` without one), for job ids. */
+  embedderKey(): string {
+    const spec = this.embedderSpec();
+    return spec === null
+      ? "none"
+      : sha256Hex(JSON.stringify([spec.name, spec.model, spec.dims, spec.network])).slice(0, 16);
   }
 
   /** Today as `YYYY-MM-DD` (UTC): the snapshot date review deadlines are checked against. */

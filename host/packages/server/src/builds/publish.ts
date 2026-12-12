@@ -189,8 +189,8 @@ export async function publishCommit(
   if (options.from === null || options.from === options.commit) {
     return finish(await coordinator.publish({ ...request, lineage: [] }), false);
   }
-  const forge = await context.forge();
-  const comparison = await forge.compare(options.from, options.commit);
+  const source = await context.source();
+  const comparison = await source.compare(options.from, options.commit);
   if (comparison.status === "ahead") {
     const lineage = [
       ...comparison.commits.filter((sha) => sha !== options.commit).reverse(),
@@ -203,7 +203,7 @@ export async function publishCommit(
   }
   // Behind or diverged (or with no common ancestor): only a branch force-pushed to this very
   // commit moves back to it.
-  if ((await forge.branch(context.branch)) !== options.commit) {
+  if ((await source.branch(context.branch)) !== options.commit) {
     return { outcome: "superseded", head };
   }
   return finish(

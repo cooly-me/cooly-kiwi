@@ -6,6 +6,7 @@ import { ManualClock, uniqueName } from "@kiwi/ports/testing";
 import { KiwiServer } from "@kiwi/server";
 import {
   FakeConnect,
+  connectSession,
   describeKiwiServer,
   fakeComponents,
   harnessSecrets,
@@ -137,6 +138,9 @@ describeKiwiServer("Node", async (): Promise<ServerHarness> => {
       await node.idle();
       await node.server.runtime.audit.flush(corpus, true);
       await node.host.events.deliverDue();
+    },
+    async session(principal, client = "cli") {
+      return connectSession(await node.server.stdio(principal, client, () => undefined));
     },
     async tick(task) {
       const found = node.server.tasks().find((candidate) => candidate.name === task);

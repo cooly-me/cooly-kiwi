@@ -25,10 +25,11 @@ import {
  * - **merge**: the base and its deltas become one new base (too many deltas, too many dead
  *   atoms). Merges always start from the newest manifest under the lease.
  * - **backfill**: kept documents whose vectors are missing (the embedder was unavailable),
- *   whose classes the embedder's policy now allows or denies, or whose embedder changed are
- *   re-indexed from their segments with new vectors, never compiled. While the embedder
- *   stays unavailable the job retries, and the reconcile tick starts it again once the AI
- *   gate lets backfills through.
+ *   whose classes the embedder's policy now allows or denies, or whose embedder changed
+ *   (turned on, off or to another model) are re-indexed from their segments with the
+ *   deployment's embedder's vectors, never compiled. While the embedder stays unavailable
+ *   the job retries, and the reconcile tick starts it again once the AI gate lets
+ *   backfills through.
  */
 
 const corpusInput = z.object({ corpus: z.string().min(1) });
@@ -172,7 +173,13 @@ async function runBackfill(
           governance: info.governanceFiles,
           embedder: spec,
         });
-        if (plan.refresh.length === 0 && info.vectorsMissing === 0) {
+        // A snapshot of another embedder is rewritten even when no document's vectors
+        // change, so it records the deployment's embedder (and the reconcile tick stops).
+        if (
+          plan.refresh.length === 0 &&
+          info.vectorsMissing === 0 &&
+          context.embedderMatches(info.embedder)
+        ) {
           return "nothing";
         }
         const state: BackfillState = {

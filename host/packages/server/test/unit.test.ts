@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parse as parseToml } from "smol-toml";
 import { describe, expect, it } from "vitest";
+import { SERVER_VERSION } from "../src/mcp/server.js";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { NoopTelemetry } from "@kiwi/ports";
 import { ManualClock } from "@kiwi/ports/testing";
@@ -43,6 +44,31 @@ const governance = new FakeEngine().governance({
 });
 
 describe("configuration", () => {
+  it("serves a local repository by its absolute path, with no forge", () => {
+    const local = readConfig({ KIWI_ORIGIN: "http://localhost:8787", KIWI_SOURCE: "/srv/kb" });
+    expect(local.source).toBe("/srv/kb");
+    expect(local.forge).toEqual({ kind: "none" });
+    expect(
+      readConfig({
+        KIWI_ORIGIN: "http://localhost:8787",
+        KIWI_SOURCE: "/srv/kb",
+        KIWI_FORGE: "none",
+      }).forge,
+    ).toEqual({ kind: "none" });
+    expect(() => readConfig({ KIWI_ORIGIN: "http://localhost:8787", KIWI_SOURCE: "kb" })).toThrow(
+      /absolute path/,
+    );
+    expect(() =>
+      readConfig({
+        KIWI_ORIGIN: "http://localhost:8787",
+        KIWI_SOURCE: "/srv/kb",
+        KIWI_FORGE: "connect",
+        KIWI_CONNECT_URL: "https://connect.example",
+        KIWI_INSTALLATION_ID: "7",
+      }),
+    ).toThrow(/KIWI_FORGE must be none/);
+  });
+
   it("reads a deployment behind Kiwi Connect, and refuses what is incomplete", () => {
     expect(
       readConfig({
@@ -58,6 +84,7 @@ describe("configuration", () => {
       branch: "main",
       shards: 1,
       serverTiming: false,
+      source: null,
     });
     expect(
       readConfig({
@@ -401,5 +428,14 @@ describe("server timing", () => {
       'kiwi.session;dur=120, kiwi.call.shard.query;dur=25;desc="x2", ' +
         'kiwi.tool-kiwi_search;dur=25;desc="x2", kiwi.cache;desc="hits 1 misses 2"',
     );
+  });
+});
+
+describe("the MCP server's version", () => {
+  it("is the package's version", () => {
+    const pkg = JSON.parse(
+      readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8"),
+    ) as { version: string };
+    expect(SERVER_VERSION).toBe(pkg.version);
   });
 });

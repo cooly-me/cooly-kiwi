@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Kiwi by Cooly: governed knowledge for AI agents</title>
+    <title>Kiwi by Cooly: one governed knowledge base for every AI agent</title>
     <meta
       name="description"
-      content="Kiwi serves your team's Markdown in Git to AI agents over MCP, with each person's permissions applied before anything is ranked. Open source, on Cloudflare or one Node process."
+      content="Kiwi serves your team's Markdown in Git to every AI agent over MCP, with each person's permissions down to a single section, answers pinned to a commit and writes as pull requests. Open source, on Cloudflare or one Node process."
     />
     <script>
       try {
@@ -25,10 +25,10 @@
     <link rel="stylesheet" href="/site.css" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Kiwi by Cooly" />
-    <meta property="og:title" content="Kiwi: governed knowledge for AI agents" />
+    <meta property="og:title" content="Kiwi: one governed knowledge base for every AI agent" />
     <meta
       property="og:description"
-      content="Your team's Markdown in Git, served to AI agents over MCP with each person's permissions applied before ranking."
+      content="Your team's Markdown in Git, served over MCP to every agent with each person's permissions, answers pinned to a commit and writes as pull requests."
     />
     <meta property="og:url" content="https://kiwi.cooly.me/" />
     <meta property="og:locale" content="en_US" />
@@ -81,16 +81,17 @@
     </header>
 
     <main id="main">
-      <section class="wrap hero" aria-labelledby="name">
-        <div>
-          <h1 class="name" id="name">Kiwi <small>by Cooly</small></h1>
-          <p class="what">Governed knowledge for AI&nbsp;agents, over&nbsp;MCP.</p>
+      <section class="wrap hero" aria-labelledby="promise">
+        <img class="hero-mark" src="/kiwi.svg" width="288" height="288" alt="" />
+        <div class="hero-text">
+          <h1 id="promise">One knowledge base for every AI&nbsp;agent.</h1>
+          <p class="lead">
+            Kiwi serves your team's Markdown in Git to every agent over MCP, with each person's
+            permissions down to a single section.
+          </p>
           <div class="actions">
-            <a
-              class="button primary"
-              href="https://deploy.workers.cloudflare.com/?url=https://github.com/cooly-me/cooly-kiwi"
-            >
-              Deploy to Cloudflare
+            <a class="button primary" href="https://github.com/cooly-me/kiwi-template">
+              Start a knowledge base
               <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
                 <path
                   d="M4 10h11m-4.5-4.5L15 10l-4.5 4.5"
@@ -111,129 +112,548 @@
               GitHub
             </a>
           </div>
+          <p class="facts">Open source · Apache-2.0 · Cloudflare or Node</p>
+        </div>
+      </section>
+
+      <section class="wrap band" aria-labelledby="one-source">
+        <div class="intro">
+          <h2 id="one-source">Every agent reads the same source.</h2>
+          <p>
+            Each agent connects to Kiwi over MCP, and Kiwi answers all of them from one Git
+            repository, at one commit.
+          </p>
         </div>
 
-        <figure class="term" aria-label="Adding Kiwi to Claude Code, then one search">
-          <div class="term-head">
-            <span>Claude Code</span>
-            <button
-              class="copy"
-              type="button"
-              data-copy="claude mcp add --transport http kiwi https://kiwi.example.com/mcp"
-              data-done="Copied"
-              data-select="Select to copy"
-            >
-              Copy
-            </button>
-          </div>
-          <pre><span class="p">$ </span>claude mcp add --transport http kiwi https://kiwi.example.com/mcp</pre>
-          <div class="call">
-            <p>
-              <span class="k">kiwi_search</span>
-              <span class="m">{"queries": ["retry duplicate charge"], "limit": 2}</span>
-            </p>
-            <ul class="hits">
+        <figure class="net">
+          <div class="net-agents">
+            <p class="net-label" id="clients">Works with any MCP client</p>
+            <!-- Marks: SVG paths copied from Simple Icons 16.38.0 (CC0 data; each brand's own
+                 guidelines apply). A product Simple Icons lacks is named in text alone. -->
+            <ul class="agents" aria-labelledby="clients">
               <li>
-                <span class="ok">L1</span>
-                <p>
-                  ADR-005 · Idempotency keys on every write API › Consequences
-                  <span class="m"
-                    >Retries are now safe everywhere, and clients can retry automatically without
-                    asking the user.</span
-                  >
-                </p>
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"
+                  />
+                </svg>
+                Claude
               </li>
               <li>
-                <span class="ok">L1</span>
-                <p>
-                  RFC-010 · Checkout as a saga over Kafka › Idempotency
-                  <span class="m">Kafka delivers messages at least once, and buyers retry.</span>
-                </p>
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    d="M21 10.5h3v3h-3v3h-1.5v3H18v-3h-1.5v3H15v-3H9v3H7.5v-3H6v3H4.5v-3H3v-3H0v-3h3v-6h18Zm-15 0h1.5v-3H6Zm10.5 0H18v-3h-1.5z"
+                  />
+                </svg>
+                Claude Code
+              </li>
+              <li>ChatGPT</li>
+              <li>Codex</li>
+              <li>
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    d="M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81"
+                  />
+                </svg>
+                Gemini CLI
+              </li>
+              <li>Google Antigravity</li>
+              <li>Grok Build</li>
+              <li>
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    d="M23.922 16.997C23.061 18.492 18.063 22.02 12 22.02 5.937 22.02.939 18.492.078 16.997A.641.641 0 0 1 0 16.741v-2.869a.883.883 0 0 1 .053-.22c.372-.935 1.347-2.292 2.605-2.656.167-.429.414-1.055.644-1.517a10.098 10.098 0 0 1-.052-1.086c0-1.331.282-2.499 1.132-3.368.397-.406.89-.717 1.474-.952C7.255 2.937 9.248 1.98 11.978 1.98c2.731 0 4.767.957 6.166 2.093.584.235 1.077.546 1.474.952.85.869 1.132 2.037 1.132 3.368 0 .368-.014.733-.052 1.086.23.462.477 1.088.644 1.517 1.258.364 2.233 1.721 2.605 2.656a.841.841 0 0 1 .053.22v2.869a.641.641 0 0 1-.078.256Zm-11.75-5.992h-.344a4.359 4.359 0 0 1-.355.508c-.77.947-1.918 1.492-3.508 1.492-1.725 0-2.989-.359-3.782-1.259a2.137 2.137 0 0 1-.085-.104L4 11.746v6.585c1.435.779 4.514 2.179 8 2.179 3.486 0 6.565-1.4 8-2.179v-6.585l-.098-.104s-.033.045-.085.104c-.793.9-2.057 1.259-3.782 1.259-1.59 0-2.738-.545-3.508-1.492a4.359 4.359 0 0 1-.355-.508Zm2.328 3.25c.549 0 1 .451 1 1v2c0 .549-.451 1-1 1-.549 0-1-.451-1-1v-2c0-.549.451-1 1-1Zm-5 0c.549 0 1 .451 1 1v2c0 .549-.451 1-1 1-.549 0-1-.451-1-1v-2c0-.549.451-1 1-1Zm3.313-6.185c.136 1.057.403 1.913.878 2.497.442.544 1.134.938 2.344.938 1.573 0 2.292-.337 2.657-.751.384-.435.558-1.15.558-2.361 0-1.14-.243-1.847-.705-2.319-.477-.488-1.319-.862-2.824-1.025-1.487-.161-2.192.138-2.533.529-.269.307-.437.808-.438 1.578v.021c0 .265.021.562.063.893Zm-1.626 0c.042-.331.063-.628.063-.894v-.02c-.001-.77-.169-1.271-.438-1.578-.341-.391-1.046-.69-2.533-.529-1.505.163-2.347.537-2.824 1.025-.462.472-.705 1.179-.705 2.319 0 1.211.175 1.926.558 2.361.365.414 1.084.751 2.657.751 1.21 0 1.902-.394 2.344-.938.475-.584.742-1.44.878-2.497Z"
+                  />
+                </svg>
+                GitHub Copilot
+              </li>
+              <li>
+                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <rect class="glyph" x="2.5" y="4.5" width="19" height="15" rx="3" />
+                  <path class="glyph" d="m7 10 2.5 2L7 14m5 0h5" />
+                </svg>
+                Your own agents
               </li>
             </ul>
-            <p class="m">snapshot cd705a8 · 119 of 1,000 tokens</p>
           </div>
+
+          <svg class="fan" viewBox="0 0 120 460" aria-hidden="true">
+            <g class="wires">
+              <path d="M0 22C64 22 56 230 120 230" />
+              <path d="M0 74C64 74 56 230 120 230" />
+              <path d="M0 126C64 126 56 230 120 230" />
+              <path d="M0 178C64 178 56 230 120 230" />
+              <path d="M0 230H120" />
+              <path d="M0 282C64 282 56 230 120 230" />
+              <path d="M0 334C64 334 56 230 120 230" />
+              <path d="M0 386C64 386 56 230 120 230" />
+              <path d="M0 438C64 438 56 230 120 230" />
+            </g>
+            <g class="pulses">
+              <path pathLength="100" d="M0 22C64 22 56 230 120 230" />
+              <path pathLength="100" d="M0 74C64 74 56 230 120 230" />
+              <path pathLength="100" d="M0 126C64 126 56 230 120 230" />
+              <path pathLength="100" d="M0 178C64 178 56 230 120 230" />
+              <path pathLength="100" d="M0 230H120" />
+              <path pathLength="100" d="M0 282C64 282 56 230 120 230" />
+              <path pathLength="100" d="M0 334C64 334 56 230 120 230" />
+              <path pathLength="100" d="M0 386C64 386 56 230 120 230" />
+              <path pathLength="100" d="M0 438C64 438 56 230 120 230" />
+            </g>
+          </svg>
+          <svg class="stem" viewBox="0 0 4 48" aria-hidden="true">
+            <path class="wire" d="M2 0V48" />
+            <path class="pulse" pathLength="100" d="M2 0V48" />
+          </svg>
+
+          <div class="hub">
+            <img src="/kiwi.svg" width="72" height="72" alt="" />
+            <p class="hub-name">Kiwi</p>
+            <ul class="hub-facts">
+              <li>Permissions per section</li>
+              <li>Answers pinned to a commit</li>
+              <li>Token budgets</li>
+              <li>Writes as pull requests</li>
+            </ul>
+          </div>
+
+          <svg class="link" viewBox="0 0 80 4" aria-hidden="true">
+            <path class="wire" d="M0 2H80" />
+            <path class="pulse" pathLength="100" d="M0 2H80" />
+          </svg>
+          <svg class="stem" viewBox="0 0 4 48" aria-hidden="true">
+            <path class="wire" d="M2 0V48" />
+            <path class="pulse" pathLength="100" d="M2 0V48" />
+          </svg>
+
+          <div class="repo">
+            <p class="net-label">Your Git repository</p>
+            <div class="repo-card">
+              <p class="repo-head">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    d="M13.09 23.549a1.54 1.54 0 0 1-2.18 0L.451 13.089a1.54 1.54 0 0 1 0-2.179l7.191-7.19 2.733 2.733a1.85 1.85 0 0 0 .964 2.326v6.66a1.849 1.849 0 1 0 1.54 0V8.957l2.508 2.508a1.85 1.85 0 1 0 1.09-1.09l-2.634-2.634a1.85 1.85 0 0 0-2.378-2.377L8.73 2.63 10.91.451a1.54 1.54 0 0 1 2.179 0l10.459 10.46a1.54 1.54 0 0 1 0 2.179z"
+                  />
+                </svg>
+                <span>acme/kb</span>
+                <span class="branch">main · 4e1c9a2</span>
+              </p>
+              <ul class="tree">
+                <li>vision.md</li>
+                <li>glossary.md</li>
+                <li>adr/0001-retries.md</li>
+                <li>product/rollout/prd.md</li>
+                <li class="gov">KIWIOWNERS</li>
+                <li class="gov">.kiwi/policy.cedar</li>
+                <li class="gov">.kiwi/principals.yaml</li>
+              </ul>
+            </div>
+          </div>
+
+          <figcaption>
+            <span
+              >Clients that sign people in with OAuth are listed in
+              <code>.kiwi/principals.yaml</code>; any other client sends a Kiwi token in a
+              header.</span
+            >
+            <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/deploy.md#connect-agents"
+              >How agents connect</a
+            >
+          </figcaption>
         </figure>
       </section>
 
-      <section class="wrap" aria-labelledby="permissions">
-        <div class="section">
-          <h2 id="permissions">Permissions before ranking.</h2>
-          <p>
-            Kiwi applies each person's access, set by a Cedar policy in your repository, before it
-            ranks anything, so hidden sections never shape an answer.
-          </p>
+      <section class="wrap band" aria-labelledby="truth">
+        <div class="intro">
+          <h2 id="truth">Five agents, five versions of the truth.</h2>
+          <p>Without one shared knowledge base, every agent your team adds knows something else.</p>
+        </div>
+
+        <div class="compare">
+          <div class="side before">
+            <svg class="scene" viewBox="0 0 320 132" aria-hidden="true">
+              <g class="bots">
+                <rect x="8" y="8" width="44" height="32" rx="10" />
+                <rect x="72" y="8" width="44" height="32" rx="10" />
+                <rect x="136" y="8" width="44" height="32" rx="10" />
+                <rect x="200" y="8" width="44" height="32" rx="10" />
+                <rect x="264" y="8" width="44" height="32" rx="10" />
+              </g>
+              <g class="eyes">
+                <circle cx="24" cy="24" r="3" />
+                <circle cx="36" cy="24" r="3" />
+                <circle cx="88" cy="24" r="3" />
+                <circle cx="100" cy="24" r="3" />
+                <circle cx="152" cy="24" r="3" />
+                <circle cx="164" cy="24" r="3" />
+                <circle cx="216" cy="24" r="3" />
+                <circle cx="228" cy="24" r="3" />
+                <circle cx="280" cy="24" r="3" />
+                <circle cx="292" cy="24" r="3" />
+              </g>
+              <g class="loose">
+                <path d="M30 40V72" />
+                <path d="M94 40V64" />
+                <path d="M158 40V76" />
+                <path d="M222 40V66" />
+                <path d="M286 40V70" />
+              </g>
+              <g class="docs">
+                <rect x="12" y="72" width="36" height="46" rx="5" transform="rotate(-8 30 95)" />
+                <rect x="76" y="64" width="36" height="46" rx="5" transform="rotate(6 94 87)" />
+                <rect x="140" y="76" width="36" height="46" rx="5" transform="rotate(-4 158 99)" />
+                <rect x="204" y="66" width="36" height="46" rx="5" transform="rotate(10 222 89)" />
+                <rect x="268" y="70" width="36" height="46" rx="5" transform="rotate(-6 286 93)" />
+              </g>
+              <g class="ne">
+                <path d="M56 90h12M56 97h12M64 84l-4 19" />
+                <path d="M120 90h12M120 97h12M128 84l-4 19" />
+                <path d="M184 90h12M184 97h12M192 84l-4 19" />
+                <path d="M248 90h12M248 97h12M256 84l-4 19" />
+              </g>
+            </svg>
+            <p class="side-name">Without a shared knowledge base</p>
+            <ul class="rows">
+              <li>
+                <svg class="mark no" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="m6 6 8 8m0-8-8 8" />
+                </svg>
+                Each agent works from its own pasted context or memory.
+              </li>
+              <li>
+                <svg class="mark no" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="m6 6 8 8m0-8-8 8" />
+                </svg>
+                They disagree, and drift as the documents change.
+              </li>
+              <li>
+                <svg class="mark no" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="m6 6 8 8m0-8-8 8" />
+                </svg>
+                Nobody controls which agent sees what.
+              </li>
+              <li>
+                <svg class="mark no" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="m6 6 8 8m0-8-8 8" />
+                </svg>
+                A new agent starts from zero, so the team stays on one tool.
+              </li>
+            </ul>
+          </div>
+
+          <div class="side after">
+            <svg class="scene" viewBox="0 0 320 132" aria-hidden="true">
+              <g class="bots">
+                <rect x="8" y="8" width="44" height="32" rx="10" />
+                <rect x="72" y="8" width="44" height="32" rx="10" />
+                <rect x="136" y="8" width="44" height="32" rx="10" />
+                <rect x="200" y="8" width="44" height="32" rx="10" />
+                <rect x="264" y="8" width="44" height="32" rx="10" />
+              </g>
+              <g class="eyes">
+                <circle cx="24" cy="24" r="3" />
+                <circle cx="36" cy="24" r="3" />
+                <circle cx="88" cy="24" r="3" />
+                <circle cx="100" cy="24" r="3" />
+                <circle cx="152" cy="24" r="3" />
+                <circle cx="164" cy="24" r="3" />
+                <circle cx="216" cy="24" r="3" />
+                <circle cx="228" cy="24" r="3" />
+                <circle cx="280" cy="24" r="3" />
+                <circle cx="292" cy="24" r="3" />
+              </g>
+              <g class="joined">
+                <path d="M30 40C30 62 140 58 140 80" />
+                <path d="M94 40C94 62 150 58 150 80" />
+                <path d="M158 40V80" />
+                <path d="M222 40C222 62 166 58 166 80" />
+                <path d="M286 40C286 62 176 58 176 80" />
+                <path d="M182 104H236" />
+              </g>
+              <image href="/kiwi.svg" x="134" y="80" width="48" height="48" />
+              <rect class="doc" x="240" y="81" width="36" height="46" rx="5" />
+              <path class="doc-lines" d="M248 94h20M248 102h20M248 110h12" />
+            </svg>
+            <p class="side-name">With Kiwi</p>
+            <ul class="rows">
+              <li>
+                <svg class="mark yes" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="m5 10.5 3.2 3L15 6.5" />
+                </svg>
+                Every agent reads the same Markdown in Git.
+              </li>
+              <li>
+                <svg class="mark yes" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="m5 10.5 3.2 3L15 6.5" />
+                </svg>
+                Every answer names the commit it came from.
+              </li>
+              <li>
+                <svg class="mark yes" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="m5 10.5 3.2 3L15 6.5" />
+                </svg>
+                Each person's permissions apply per section, before ranking.
+              </li>
+              <li>
+                <svg class="mark yes" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="m5 10.5 3.2 3L15 6.5" />
+                </svg>
+                Any MCP client connects: use many agents together, switch any time.
+              </li>
+            </ul>
+          </div>
         </div>
       </section>
 
-      <section class="wrap" aria-labelledby="start">
-        <div class="section">
-          <h2 id="start">Start.</h2>
-          <ul class="steps">
-            <li>
-              <span>Deploy the Worker to your Cloudflare account.</span>
+      <section class="wrap band" aria-labelledby="how">
+        <div class="intro">
+          <h2 id="how">How it works.</h2>
+        </div>
+
+        <div class="diagram">
+          <div class="diagram-text">
+            <h3>Map, search, read</h3>
+            <p>
+              Agents zoom from titles (L0) to abstracts (L1) to full text (L2). A search ranks only
+              what the caller may read, and stops at its token budget.
+            </p>
+          </div>
+          <div class="pan" tabindex="0" role="group" aria-label="Retrieval diagram">
+            <img
+              class="on-light"
+              src="/diagrams/retrieval-light.svg"
+              width="900"
+              height="624"
+              loading="lazy"
+              decoding="async"
+              alt="The retrieval cascade inside the caller's view, in rounds over the shards: exact keys, query embeddings, phase 1 statistics and dense candidates, phase 2 BM25F and int8 rescoring with the graph neighbours, fusion in two levels (each query's own tiers, then the queries), an adaptive rerank, the budget cut."
+            />
+            <img
+              class="on-dark"
+              src="/diagrams/retrieval-dark.svg"
+              width="900"
+              height="624"
+              loading="lazy"
+              decoding="async"
+              alt="The retrieval cascade inside the caller's view, in rounds over the shards: exact keys, query embeddings, phase 1 statistics and dense candidates, phase 2 BM25F and int8 rescoring with the graph neighbours, fusion in two levels (each query's own tiers, then the queries), an adaptive rerank, the budget cut."
+            />
+          </div>
+          <p class="pan-hint">Scroll sideways to see the whole diagram.</p>
+        </div>
+
+        <div class="diagram">
+          <div class="diagram-text">
+            <h3>Who reads what</h3>
+            <p>
+              Access is declared in Git, by path, document or heading. A Cedar policy turns it into
+              each caller's view before anything is ranked.
+            </p>
+          </div>
+          <div class="pan" tabindex="0" role="group" aria-label="Governance diagram">
+            <img
+              class="on-light"
+              src="/diagrams/governance-light.svg"
+              width="900"
+              height="440"
+              loading="lazy"
+              decoding="async"
+              alt="Access declared in KIWIOWNERS, frontmatter and heading attributes compiles into permission classes; at query time Cedar permits classes for the principal, the client's grant and the credential's labels, and their union is the caller's view, which every tier reads before ranking."
+            />
+            <img
+              class="on-dark"
+              src="/diagrams/governance-dark.svg"
+              width="900"
+              height="440"
+              loading="lazy"
+              decoding="async"
+              alt="Access declared in KIWIOWNERS, frontmatter and heading attributes compiles into permission classes; at query time Cedar permits classes for the principal, the client's grant and the credential's labels, and their union is the caller's view, which every tier reads before ranking."
+            />
+          </div>
+          <p class="pan-hint">Scroll sideways to see the whole diagram.</p>
+        </div>
+
+        <div class="diagram">
+          <div class="diagram-text">
+            <h3>Cloudflare or Node</h3>
+            <p>
+              Each new commit, on GitHub or in a local repository, builds a snapshot from the
+              documents it changed. One stateless MCP endpoint answers from it, on a Cloudflare
+              Worker or one Node process.
+            </p>
+          </div>
+          <div class="pan" tabindex="0" role="group" aria-label="Architecture diagram">
+            <img
+              class="on-light"
+              src="/diagrams/architecture-light.svg"
+              width="900"
+              height="640"
+              loading="lazy"
+              decoding="async"
+              alt="Build: a Git commit's changed documents, read from GitHub or, on Node, a local Git repository, are compiled by the engine into a delta segment and a manifest in the blob store. Query: an MCP call passes identity and the Cedar view, and the coordinator scatters rounds to shards that read the snapshot's segments by range, then fuses and cuts the answer. The server reaches its platform through ports, implemented by the Cloudflare and Node adapters."
+            />
+            <img
+              class="on-dark"
+              src="/diagrams/architecture-dark.svg"
+              width="900"
+              height="640"
+              loading="lazy"
+              decoding="async"
+              alt="Build: a Git commit's changed documents, read from GitHub or, on Node, a local Git repository, are compiled by the engine into a delta segment and a manifest in the blob store. Query: an MCP call passes identity and the Cedar view, and the coordinator scatters rounds to shards that read the snapshot's segments by range, then fuses and cuts the answer. The server reaches its platform through ports, implemented by the Cloudflare and Node adapters."
+            />
+          </div>
+          <p class="pan-hint">Scroll sideways to see the whole diagram.</p>
+        </div>
+      </section>
+
+      <section class="wrap band" aria-labelledby="start">
+        <div class="intro">
+          <h2 id="start">Start in five steps.</h2>
+          <p>
+            The <a href="https://github.com/cooly-me/kiwi-template#start">template's README</a>
+            covers each step in full.
+          </p>
+        </div>
+
+        <ol class="steps">
+          <li>
+            <p>Create your knowledge base from the template.</p>
+            <div class="term">
+              <div class="term-head">
+                <span>Terminal</span>
+                <button
+                  class="copy"
+                  type="button"
+                  data-copy="gh repo create my-kb --private --template cooly-me/kiwi-template --clone &amp;&amp; cd my-kb"
+                  data-done="Copied"
+                  data-select="Select to copy"
+                >
+                  Copy
+                </button>
+              </div>
+              <pre><span class="p">$ </span>gh repo create my-kb --private --template cooly-me/kiwi-template --clone &amp;&amp; cd my-kb</pre>
+            </div>
+          </li>
+          <li>
+            <p>
+              Put your GitHub login and id in <code>.kiwi/principals.yaml</code>, then commit and
+              push.
+            </p>
+            <div class="term">
+              <div class="term-head">
+                <span>Terminal</span>
+                <button
+                  class="copy"
+                  type="button"
+                  data-copy='perl -pi -e "s/YOUR_GITHUB_LOGIN/$(gh api user --jq .login)/g; s/YOUR_GITHUB_ID/$(gh api user --jq .id)/g" KIWIOWNERS .kiwi/principals.yaml .kiwi/policy.tests.yaml'
+                  data-done="Copied"
+                  data-select="Select to copy"
+                >
+                  Copy
+                </button>
+              </div>
+              <pre><span class="p">$ </span>perl -pi -e "s/YOUR_GITHUB_LOGIN/$(gh api user --jq .login)/g; s/YOUR_GITHUB_ID/$(gh api user --jq .id)/g" KIWIOWNERS .kiwi/principals.yaml .kiwi/policy.tests.yaml</pre>
+            </div>
+          </li>
+          <li>
+            <p>
+              Try it on your machine: Claude Code reads this repository through Kiwi, with no deploy
+              and no GitHub App.
+            </p>
+            <div class="term">
+              <div class="term-head">
+                <span>Claude Code</span>
+                <button
+                  class="copy"
+                  type="button"
+                  data-copy='claude mcp add kiwi-local -- npx -y https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz serve --stdio --corpus "$PWD" --principal "$(gh api user --jq .login)"'
+                  data-done="Copied"
+                  data-select="Select to copy"
+                >
+                  Copy
+                </button>
+              </div>
+              <pre><span class="p">$ </span>claude mcp add kiwi-local -- npx -y https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz serve --stdio --corpus "$PWD" --principal "$(gh api user --jq .login)"</pre>
+            </div>
+          </li>
+          <li>
+            <p>
+              Deploy Kiwi for your team, install the Cooly Kiwi app on your repository, then connect
+              the two from a clone of your deployment.
+            </p>
+            <div class="step-links">
               <a
                 href="https://deploy.workers.cloudflare.com/?url=https://github.com/cooly-me/cooly-kiwi"
                 >Deploy to Cloudflare</a
               >
-            </li>
-            <li>
-              <span>Install the GitHub App on your knowledge repository.</span>
-              <a href="https://github.com/apps/cooly-kiwi">Cooly Kiwi App</a>
-            </li>
-            <li>
-              <span>Run this in your copy of the Kiwi repository to register the deployment.</span>
-              <div class="term">
-                <div class="term-head">
-                  <span>Terminal</span>
-                  <button
-                    class="copy"
-                    type="button"
-                    data-copy="npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin https://kiwi.example.com"
-                    data-done="Copied"
-                    data-select="Select to copy"
-                  >
-                    Copy
-                  </button>
-                </div>
-                <pre><span class="p">$ </span>npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin https://kiwi.example.com</pre>
+              <a href="https://github.com/apps/cooly-kiwi">Cooly Kiwi app</a>
+              <a
+                href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/deploy.md#self-host-with-node"
+                >Run on Node</a
+              >
+            </div>
+            <div class="term">
+              <div class="term-head">
+                <span>Terminal</span>
+                <button
+                  class="copy"
+                  type="button"
+                  data-copy="npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin https://&lt;your-host&gt; --repository &lt;owner&gt;/my-kb"
+                  data-done="Copied"
+                  data-select="Select to copy"
+                >
+                  Copy
+                </button>
               </div>
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <section class="wrap" aria-labelledby="self-host">
-        <div class="section">
-          <h2 id="self-host">Self-host.</h2>
-          <div>
-            <p>
-              The same server runs as one Node process or a container, with its data in a directory
-              or an S3 bucket.
-            </p>
-            <a
-              class="go"
-              href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/deploy.md#self-host-with-node"
-              >Self-hosting guide</a
-            >
-          </div>
-        </div>
+              <pre><span class="p">$ </span>npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin https://&lt;your-host&gt; --repository &lt;owner&gt;/my-kb</pre>
+            </div>
+          </li>
+          <li>
+            <p>Connect your agent, then run <code>/mcp</code> and sign in with GitHub.</p>
+            <div class="term">
+              <div class="term-head">
+                <span>Claude Code</span>
+                <button
+                  class="copy"
+                  type="button"
+                  data-copy="claude mcp add --transport http kiwi https://&lt;your-host&gt;/mcp"
+                  data-done="Copied"
+                  data-select="Select to copy"
+                >
+                  Copy
+                </button>
+              </div>
+              <pre><span class="p">$ </span>claude mcp add --transport http kiwi https://&lt;your-host&gt;/mcp</pre>
+            </div>
+          </li>
+        </ol>
       </section>
     </main>
 
     <footer class="foot">
       <div class="wrap">
-        <p>Kiwi by <a href="https://cooly.me">Cooly</a></p>
+        <p>
+          Kiwi by <a href="https://cooly.me">Cooly</a> ·
+          <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/LICENSE">Apache-2.0</a>
+        </p>
         <ul>
           <li><a href="https://github.com/cooly-me/cooly-kiwi">GitHub</a></li>
           <li>
-            <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/deploy.md">Docs</a>
+            <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/design.md">Design</a>
+          </li>
+          <li>
+            <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/deploy.md">Deploy</a>
+          </li>
+          <li>
+            <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/configuration.md"
+              >Configuration</a
+            >
           </li>
           <li><a href="/privacy">Privacy</a></li>
           <li>
             <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/SECURITY.md">Security</a>
           </li>
         </ul>
+        <p class="owners">Product names and logos belong to their owners.</p>
       </div>
     </footer>
   </body>

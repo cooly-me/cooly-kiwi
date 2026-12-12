@@ -11,6 +11,13 @@ applied per section. How you write the Markdown decides how well agents find and
 This skill covers the layout, the document conventions, the governance files and how to
 check them.
 
+**A new knowledge base starts from the template**, not from an empty directory:
+`gh repo create <name> --private --template cooly-me/kiwi-template --clone`. It has the five
+governance files (a policy for `public`, `internal` and `restricted`, with its tests), starter
+documents of the common types, and a CI workflow running `kiwi check`; its README puts the
+person in `principals.yaml`. Adapt it with the sections below rather than writing the files
+from scratch.
+
 ## 1. Layout
 
 ```text

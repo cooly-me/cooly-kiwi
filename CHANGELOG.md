@@ -3,6 +3,74 @@
 Each release's notes start with its section here. Versions follow semantic versioning;
 before 1.0, a minor version may break compatibility, and its section says how to migrate.
 
+## [Unreleased]
+
+### Fixed
+
+- The MCP server tells clients its release's version; 0.3.1 answered `initialize` with
+  0.3.0.
+
+## [0.3.1]
+
+### Added
+
+- **A template to start a knowledge base from.**
+  [cooly-me/kiwi-template](https://github.com/cooly-me/kiwi-template) holds the five
+  governance files, with a policy for public, internal and restricted content and its tests,
+  four starter documents and a workflow running the pinned release's `kiwi check`; its README
+  goes from a new repository to an agent answering in seven steps. CI checks, builds and
+  queries the template with each commit's CLI, so the two cannot drift.
+- **A local repository served without GitHub.** `kiwi serve --corpus <dir>` (`KIWI_SOURCE`)
+  serves a local Git repository from the Node server with no App, Connect or environment
+  file: its checked-out commit is built on start and rebuilt whenever it changes, pinned to
+  the commit like a GitHub build. Builds read the repository through a new
+  `RepositorySource`, GitHub's REST API or `git`. Proposals, pull-request checks and GitHub
+  sign-in are off in this mode, and `kiwi_propose` says so. A Cloudflare Worker refuses
+  `KIWI_SOURCE` when it reads its configuration. One command gives Claude Code a
+  knowledge base on your machine:
+  `claude mcp add kiwi-local -- npx -y <cooly-kiwi.tgz> serve --stdio --corpus "$PWD" --principal <login>`.
+- **Typed refusals.** A refused tool call carries `structuredContent`
+  `{"error": <reason>, "message": <text>}` beside its text.
+
+### Changed
+
+- **Search ranking for several queries.** Fusion runs in two levels: each query ranks what
+  its own tiers found, then the queries' rankings are fused by reciprocal rank with a `k` of
+  5, so one query's clear first answer is no longer buried by atoms every query matches
+  weakly. Each list is credited to the same depth whatever the `limit`, so a larger limit
+  adds results after the same order. A query's glossary expansions count as one list at half
+  weight, so an alias that is an everyday word no longer fills the answer, and a query that
+  is only an alias is still searched; what a whole query names by id, path or document title
+  leads. `rrf_k` and `approved_boost` now apply within each query.
+- **BM25F.** A query term's counts in an atom's fields are summed before one saturation, with
+  one idf for the term, so a long section holding every word of a query outranks a short one
+  whose title holds one of them.
+
+### Fixed
+
+- **A stdio session before the first snapshot.** It answered every request, `initialize`
+  included, with an internal error. It now answers `initialize` and `tools/list`, refuses each
+  call with `no_snapshot` and a message saying where the first snapshot comes from, and reads
+  the snapshot once one is served. A session reads the snapshot served at each call, so it
+  follows new commits, and a principal the served governance does not list is refused per
+  call (`unknown_principal`) rather than failing the session. Its tool list lists
+  `kiwi_admin` while the principal administers, as over HTTP, and the client is sent
+  `notifications/tools/list_changed` when a snapshot changes that. Over HTTP, a request accepted
+  while no snapshot is served answers `503` with the same code, `no_snapshot` (it was
+  `not_built`).
+- **Changing the embedder of a running deployment takes effect without a commit.** The
+  reconcile tick compares the embedder the served snapshot was built with to the
+  deployment's (`KIWI_EMBEDDER` turned on, off or to another model) and backfills the
+  snapshot to it: vectors are written again from the segments, nothing compiles, and the same
+  commit is published again. Queries already used a snapshot's vectors only under the model
+  that made them, so turning the embedder off or changing its model answers lexically until
+  then, never mixing two models' vectors. The reranker keeps nothing in a snapshot and was not
+  affected. No step is needed to upgrade.
+- `kiwi bench --principals` is read: each principal must read its `must_see` ids and none of
+  its `must_not_see`, no ranked or literal search answers it with a canary word of a section
+  it may not read, and a literal search finds the canaries of sections it may read. A leak or
+  a denied read fails the run and is reported per principal.
+
 ## [0.3.0]
 
 A breaking release. Kiwi is one engine (Rust, compiled to WebAssembly) behind a

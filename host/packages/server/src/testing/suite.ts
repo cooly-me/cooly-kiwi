@@ -1,14 +1,17 @@
 import { generateDeploymentKey, pkceChallenge, randomToken } from "@kiwi/connect-client";
 import { fromUtf8, type BlobStore, type CorpusClient } from "@kiwi/ports";
 import { describe, expect, it } from "vitest";
+import { TOOL_NAMES } from "../mcp/server.js";
 import { signWebhook } from "../telemetry/webhooks.js";
 import { fakeCommit, type FakeConnect } from "./fakes.js";
+import type { McpTestSession } from "./session.js";
 
 /**
  * The server's behaviour on an adapter: OAuth end to end with a fake Kiwi Connect, CIMD
  * narrowing, Kiwi tokens (scopes, expiry, revocation), audience binding, the MCP tools and
- * their auth errors, audit, telemetry webhooks (signing, retries, dead letters, replay, the
- * kill switch) and the Connect endpoints. Each adapter runs it with its own harness.
+ * their auth errors, stdio sessions before and after the first snapshot, audit, telemetry
+ * webhooks (signing, retries, dead letters, replay, the kill switch) and the Connect
+ * endpoints. Each adapter runs it with its own harness.
  */
 export interface ServerHarness {
   readonly origin: string;
@@ -30,6 +33,8 @@ export interface ServerHarness {
   deliver(): Promise<void>;
   /** Moves audit batches out and makes one delivery attempt of what is due, no retries. */
   attempt(): Promise<void>;
+  /** A stdio session's MCP server for `principal` as `client` (default `cli`), connected. */
+  session(principal: string, client?: string): Promise<McpTestSession>;
   /** Runs one of the server's scheduled tasks now. */
   tick(task: string): Promise<void>;
   /** Moves the deployment's clock forward, where the adapter can (`null`: it cannot). */
@@ -337,6 +342,78 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
         expect(
           (await rpc((r) => harness.fetch(r), harness.origin, foreign, "tools/list")).status,
         ).toBe(401);
+      });
+    });
+
+    describe("stdio sessions", () => {
+      it("answers before the first snapshot, refuses its calls as no_snapshot, then follows it", async () => {
+        const harness = await make();
+        const session = await harness.session("alice");
+        try {
+          const init = await session.initialize();
+          expect((init.result?.serverInfo as { name?: string } | undefined)?.name).toBe("kiwi");
+          expect((await session.tools()).sort()).toEqual([...TOOL_NAMES].sort());
+          for (const [name, args] of [
+            ["kiwi_search", { queries: ["budget"] }],
+            ["kiwi_read", { ids: ["vision"] }],
+            ["kiwi_token", { action: "list" }],
+          ] as const) {
+            const refused = await session.tool(name, args);
+            expect(refused.isError, name).toBe(true);
+            expect(refused.structured?.error, name).toBe("no_snapshot");
+            expect(refused.text).toContain("has not been built yet");
+          }
+          await harness.publish(fakeCommit("c1"), SUITE_FILES);
+          const found = await session.tool("kiwi_search", { queries: ["budget"] });
+          expect(found.isError).toBe(false);
+          expect(found.json?.snapshot).toBe(fakeCommit("c1"));
+          expect(ids(found.json)).toContain("vision");
+        } finally {
+          await session.close();
+        }
+      });
+
+      it("lists kiwi_admin once the first snapshot makes its principal an admin, and says so", async () => {
+        const harness = await make();
+        // Alice is an admin, through a client listed with `admin: true`.
+        const session = await harness.session("alice", CIMD);
+        try {
+          await session.initialize();
+          expect(await session.tools()).not.toContain("kiwi_admin");
+          await harness.publish(fakeCommit("c1"), SUITE_FILES);
+          await session.refresh();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          expect(session.notifications).toContain("notifications/tools/list_changed");
+          expect(await session.tools()).toContain("kiwi_admin");
+          const status = await session.tool("kiwi_admin", { action: "status" });
+          expect(status.isError).toBe(false);
+          expect(status.json?.corpus).toMatchObject({ snapshot: { commit: fakeCommit("c1") } });
+          // A principal who is no admin never gets it listed, whatever is served.
+          const bob = await harness.session("bob", CIMD);
+          try {
+            await bob.initialize();
+            await bob.refresh();
+            expect(await bob.tools()).not.toContain("kiwi_admin");
+            expect(bob.notifications).not.toContain("notifications/tools/list_changed");
+          } finally {
+            await bob.close();
+          }
+        } finally {
+          await session.close();
+        }
+      });
+
+      it("refuses the calls of a principal the served governance does not list", async () => {
+        const harness = await ready();
+        const session = await harness.session("mallory");
+        try {
+          await session.initialize();
+          const refused = await session.tool("kiwi_search", { queries: ["budget"] });
+          expect(refused.isError).toBe(true);
+          expect(refused.structured?.error).toBe("unknown_principal");
+        } finally {
+          await session.close();
+        }
       });
     });
 

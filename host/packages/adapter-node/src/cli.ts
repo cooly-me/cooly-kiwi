@@ -16,8 +16,13 @@ import type { KiwiNodeOptions, NodeComponents } from "./serve.js";
 /**
  * A self-hosted deployment in one process, as `kiwi-node.mjs` and `kiwi serve` run it:
  *
- *     kiwi-node [--port 8787] [--host 127.0.0.1]
- *     kiwi-node --stdio --principal <id> [--client cli]
+ *     kiwi-node [--port 8787] [--host 127.0.0.1] [--corpus <dir>]
+ *     kiwi-node --stdio --principal <id> [--client cli] [--corpus <dir>]
+ *
+ * `--corpus <dir>` (or `KIWI_SOURCE`) serves a local Git repository instead of one on GitHub:
+ * its checked-out commit is built on start and again whenever it changes, with no forge, so
+ * no proposals, PR checks or GitHub sign-in. The data directory then defaults to
+ * `<dir>/.kiwi/build/serve` and the origin to `http://localhost:<port>`.
  *
  * Its configuration is the environment (docs/configuration.md lists every variable):
  *
@@ -251,6 +256,35 @@ export function parsePort(value: string): number {
   return Number(value);
 }
 
+/**
+ * The environment of a deployment serving a local repository (`--corpus`, or `KIWI_SOURCE`):
+ * the repository's absolute path, and the data directory and origin it defaults to; `null`
+ * when the deployment serves GitHub.
+ */
+export function localSource(
+  env: NodeEnv,
+  corpus: string | undefined,
+  port: number,
+): { readonly path: string; readonly env: NodeEnv } | null {
+  const named = corpus ?? optional(env, "KIWI_SOURCE");
+  if (named === undefined) {
+    return null;
+  }
+  if (corpus !== undefined && optional(env, "KIWI_SOURCE") !== undefined) {
+    throw new UsageError("--corpus and KIWI_SOURCE both name a local repository: keep one");
+  }
+  const path = resolve(named);
+  return {
+    path,
+    env: {
+      ...env,
+      KIWI_SOURCE: path,
+      KIWI_DATA_DIR: optional(env, "KIWI_DATA_DIR") ?? join(path, ".kiwi", "build", "serve"),
+      KIWI_ORIGIN: optional(env, "KIWI_ORIGIN") ?? `http://localhost:${port === 0 ? 8787 : port}`,
+    },
+  };
+}
+
 export interface RunningNode {
   /** Resolves when the process should exit (stdin closed, or a signal). */
   readonly done: Promise<void>;
@@ -261,13 +295,15 @@ export interface RunningNode {
  * stdio session) until SIGTERM, SIGINT or the end of stdin, then stops cleanly. Progress goes
  * to standard error.
  */
-export async function runKiwiNode(argv: readonly string[], baseEnv: NodeEnv): Promise<RunningNode> {
+export async function runKiwiNode(argv: readonly string[], env0: NodeEnv): Promise<RunningNode> {
+  let baseEnv = env0;
   let values: {
     port?: string;
     host?: string;
     stdio?: boolean;
     principal?: string;
     client?: string;
+    corpus?: string;
   };
   try {
     values = parseArgs({
@@ -278,6 +314,7 @@ export async function runKiwiNode(argv: readonly string[], baseEnv: NodeEnv): Pr
         stdio: { type: "boolean", default: false },
         principal: { type: "string" },
         client: { type: "string", default: "cli" },
+        corpus: { type: "string" },
       },
       strict: true,
     }).values;
@@ -285,6 +322,10 @@ export async function runKiwiNode(argv: readonly string[], baseEnv: NodeEnv): Pr
     throw new UsageError(error instanceof Error ? error.message : String(error));
   }
   const port = parsePort(values.port ?? "8787");
+  const local = localSource(baseEnv, values.corpus, port);
+  if (local !== null) {
+    baseEnv = local.env;
+  }
   const dataDir = required(baseEnv, "KIWI_DATA_DIR");
   const secretsDir = join(dataDir, "secrets");
   checkSecretFiles(secretsDir);
@@ -307,6 +348,12 @@ export async function runKiwiNode(argv: readonly string[], baseEnv: NodeEnv): Pr
     ...(reranker === undefined ? {} : { reranker }),
   };
   const node = await KiwiNode.create(options);
+  if (local !== null) {
+    process.stderr.write(
+      `kiwi serves the commit checked out in ${local.path}, rebuilt when it changes. ` +
+        "Without GitHub, proposals, PR checks and GitHub sign-in are off.\n",
+    );
+  }
   node.run();
   let finish: () => void = () => undefined;
   const done = new Promise<void>((resolveDone) => {

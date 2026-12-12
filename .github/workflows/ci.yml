@@ -32,6 +32,31 @@ jobs:
         env:
           # The equivalence and corruption property tests run longer than locally.
           PROPTEST_CASES: "1000"
+      # The template knowledge base, cooly-me/kiwi-template, at the commit pinned below and
+      # filled in as its README says, passes this CLI's check and policy tests, builds and
+      # answers a search. The pin keeps a change to the template from failing unrelated pull
+      # requests here. To move it, set KIWI_TEMPLATE_COMMIT to the template's new commit
+      # (`git ls-remote https://github.com/cooly-me/kiwi-template main`) in a pull request
+      # of its own, which this step then checks.
+      - name: Check the template knowledge base
+        env:
+          KIWI_TEMPLATE_COMMIT: 00daaa121e7ab73f028272ba5a8dc674ce355e48
+        run: |
+          cargo build --locked -p kiwi-cli
+          kiwi="$PWD/target/debug/kiwi"
+          template="$RUNNER_TEMP/template"
+          git init -q "$template"
+          git -C "$template" fetch -q --depth 1 https://github.com/cooly-me/kiwi-template \
+            "$KIWI_TEMPLATE_COMMIT"
+          git -C "$template" checkout -q FETCH_HEAD
+          cd "$template"
+          perl -pi -e 's/YOUR_GITHUB_LOGIN/octocat/g; s/YOUR_GITHUB_ID/583231/g' \
+            KIWIOWNERS .kiwi/principals.yaml .kiwi/policy.tests.yaml
+          "$kiwi" check --worktree
+          "$kiwi" policy test --worktree
+          "$kiwi" build --worktree
+          "$kiwi" query --principal octocat --tool search --request '{"queries": ["glossary"]}' \
+            | jq -e '.results | length > 0'
       # Every engine crate builds for wasm32 (no threads, file system, clock or
       # randomness), and both modules pass clippy there: the build module and the
       # query module without the compiler.

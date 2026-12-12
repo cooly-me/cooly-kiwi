@@ -23,6 +23,15 @@ const ID_WEIGHT: f64 = 1.5;
 const TERM_WEIGHT: f64 = 0.75;
 const GRAPH_WEIGHT: f64 = 0.5;
 const RETRIEVER_WEIGHT: f64 = 1.0;
+/// The weight of a query's glossary expansions, fused as one list (each atom's best
+/// credit among them): synonyms widen a query and never outvote its own words.
+const EXPANSION_WEIGHT: f64 = 0.5;
+/// The `k` of the reciprocal rank fusion across queries. Small, so one query's first
+/// atom (1/6) outranks an atom two queries both rank seventh or lower (2/12).
+const QUERY_RRF_K: f64 = 5.0;
+/// The ranks of each list fusion credits, whatever the limit, so a larger limit adds
+/// atoms after the same order; deeper atoms only follow every credited one.
+const FUSION_DEPTH: usize = 30;
 /// The tier a failed embedding is reported under.
 const VEC_TIER: &str = "vec";
 /// The tier a failed rerank is reported under.
@@ -30,49 +39,122 @@ const RERANK_TIER: &str = "rerank";
 /// The longest query text a reranker receives.
 const RERANK_QUERY_CHARS: usize = 1_000;
 
-/// One fused atom: its score, the tiers that found it, its score from each query's own
-/// lists.
+/// One atom's credits: the tiers that found it, its score in each query's own ranking,
+/// its best credit from each query's glossary expansions, and credits no query owns (a
+/// listing without queries).
+#[derive(Debug, Clone, Default)]
+struct Credits {
+    why: BTreeSet<String>,
+    own: [f64; MAX_QUERIES],
+    expanded: [f64; MAX_QUERIES],
+    unowned: f64,
+}
+
+/// One fused atom: its score, the tiers that found it, its score in each query's own
+/// ranking.
 type Fused = (f64, BTreeSet<String>, [f64; MAX_QUERIES]);
 
+/// The fusion of one corpus, in two levels: each query's own lists (its tiers, its
+/// expansions, the graph neighbours of its exact matches) by reciprocal rank with
+/// `k`, then the queries' rankings by reciprocal rank with [`QUERY_RRF_K`].
 struct Fusion {
     k: f64,
-    scores: BTreeMap<u32, Fused>,
+    credits: BTreeMap<u32, Credits>,
+    /// Atoms ranked only below [`FUSION_DEPTH`]: their best credit, tiers and queries.
+    tail: BTreeMap<u32, (f64, BTreeSet<String>)>,
 }
 
 impl Fusion {
-    fn credit(&mut self, label: &str, ord: u32, share: f64, queries: QueryMask) {
-        let entry = self
-            .scores
-            .entry(ord)
-            .or_insert((0.0, BTreeSet::new(), [0.0; MAX_QUERIES]));
-        entry.0 += share;
-        entry.1.insert(label.to_owned());
-        for (index, own) in entry.2.iter_mut().enumerate() {
-            if queries & query_bit(index) != 0 {
-                *own += share;
+    fn new(k: f64) -> Self {
+        Self {
+            k,
+            credits: BTreeMap::new(),
+            tail: BTreeMap::new(),
+        }
+    }
+
+    fn credit(&mut self, label: &str, ord: u32, share: f64, queries: QueryMask, expansion: bool) {
+        let entry = self.credits.entry(ord).or_default();
+        entry.why.insert(label.to_owned());
+        if queries == 0 {
+            entry.unowned += share;
+        }
+        for index in 0..MAX_QUERIES {
+            if queries & query_bit(index) == 0 {
+                continue;
             }
+            if expansion {
+                entry.expanded[index] = entry.expanded[index].max(share);
+            } else {
+                entry.own[index] += share;
+            }
+        }
+    }
+
+    /// Credits the atom at `rank` (from 1) of a list, or files it in the tail.
+    fn credit_rank(
+        &mut self,
+        label: &str,
+        ord: u32,
+        rank: usize,
+        weight: f64,
+        queries: QueryMask,
+        expansion: bool,
+    ) {
+        let share = weight / (self.k + rank as f64);
+        if rank <= FUSION_DEPTH {
+            self.credit(label, ord, share, queries, expansion);
+        } else {
+            let entry = self.tail.entry(ord).or_insert((0.0, BTreeSet::new()));
+            entry.0 = entry.0.max(share);
+            entry.1.insert(label.to_owned());
         }
     }
 
     /// Adds one ranked list by reciprocal rank.
     fn add(&mut self, label: &str, weight: f64, ranked: &[u32], queries: QueryMask) {
+        self.add_ranked(label, weight, ranked.iter().map(|&ord| (ord, queries)), false);
+    }
+
+    /// Adds one ranked list whose atoms each count for their own queries.
+    fn add_ranked(
+        &mut self,
+        label: &str,
+        weight: f64,
+        ranked: impl IntoIterator<Item = (u32, QueryMask)>,
+        expansion: bool,
+    ) {
         let mut seen = BTreeSet::new();
-        let mut rank = 0usize;
-        for &ord in ranked {
-            if !seen.insert(ord) {
-                continue;
+        for (ord, queries) in ranked {
+            if seen.insert(ord) {
+                self.credit_rank(label, ord, seen.len(), weight, queries, expansion);
             }
-            rank += 1;
-            self.credit(label, ord, weight / (self.k + rank as f64), queries);
         }
     }
 
     /// Adds a scored list: by rank, or, with a convex `share`, by its score over the
-    /// list's best (the best then counts as a first rank would at an even share).
-    fn add_scored(&mut self, label: &str, scored: &[Scored], share: Option<f64>, queries: QueryMask) {
+    /// list's best (the best then counts as a first rank would at an even share). An
+    /// expansion counts at [`EXPANSION_WEIGHT`].
+    fn add_scored(
+        &mut self,
+        label: &str,
+        scored: &[Scored],
+        share: Option<f64>,
+        queries: QueryMask,
+        expansion: bool,
+    ) {
+        let weight = if expansion {
+            EXPANSION_WEIGHT
+        } else {
+            RETRIEVER_WEIGHT
+        };
         let Some(share) = share else {
-            let ranked: Vec<u32> = scored.iter().map(|(ord, _)| *ord).collect();
-            self.add(label, RETRIEVER_WEIGHT, &ranked, queries);
+            self.add_ranked(
+                label,
+                weight,
+                scored.iter().map(|&(ord, _)| (ord, queries)),
+                expansion,
+            );
             return;
         };
         let Some(best) = scored.first().map(|(_, s)| *s).filter(|s| *s > 0.0) else {
@@ -80,11 +162,63 @@ impl Fusion {
         };
         let mut seen = BTreeSet::new();
         for &(ord, score) in scored {
-            if seen.insert(ord) && score > 0.0 {
-                let value = 2.0 * RETRIEVER_WEIGHT * share * (score / best) / (self.k + 1.0);
-                self.credit(label, ord, value, queries);
+            if score > 0.0 && seen.insert(ord) {
+                if seen.len() > FUSION_DEPTH {
+                    break;
+                }
+                let value = 2.0 * weight * share * (score / best) / (self.k + 1.0);
+                self.credit(label, ord, value, queries, expansion);
             }
         }
+    }
+
+    /// Every atom's fused score. Each query ranks the atoms it credits by their own
+    /// score (with the status prior); the rankings are fused by reciprocal rank, so a
+    /// query's clear first atom is not buried by atoms that every query ranks low.
+    /// Atoms only in the tail follow every credited atom, in the order of their best
+    /// credit.
+    fn fused(&self, status: &BTreeMap<u32, String>, approved_boost: f64) -> BTreeMap<u32, Fused> {
+        let prior = |ord: u32| {
+            if status.get(&ord).is_some_and(|s| s == "approved") {
+                approved_boost
+            } else {
+                1.0
+            }
+        };
+        let mut out: BTreeMap<u32, Fused> = BTreeMap::new();
+        let mut rankings: Vec<Vec<(u32, f64)>> = vec![Vec::new(); MAX_QUERIES];
+        for (&ord, credits) in &self.credits {
+            let mut own = [0.0; MAX_QUERIES];
+            for (index, slot) in own.iter_mut().enumerate() {
+                *slot = (credits.own[index] + credits.expanded[index]) * prior(ord);
+                if *slot > 0.0 {
+                    rankings[index].push((ord, *slot));
+                }
+            }
+            out.insert(ord, (credits.unowned * prior(ord), credits.why.clone(), own));
+        }
+        for ranking in &mut rankings {
+            ranking.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            for (rank, (ord, _)) in ranking.iter().enumerate() {
+                if let Some(fused) = out.get_mut(ord) {
+                    fused.0 += 1.0 / (QUERY_RRF_K + rank as f64 + 1.0);
+                }
+            }
+        }
+        let lowest = out
+            .values()
+            .map(|f| f.0)
+            .filter(|s| *s > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        let lowest = if lowest.is_finite() { lowest } else { 1.0 };
+        let deepest = self.tail.values().map(|(credit, _)| *credit).fold(0.0, f64::max);
+        for (&ord, (credit, why)) in &self.tail {
+            if !out.contains_key(&ord) && deepest > 0.0 {
+                let score = lowest * credit / (2.0 * deepest);
+                out.insert(ord, (score, why.clone(), [0.0; MAX_QUERIES]));
+            }
+        }
+        out
     }
 }
 
@@ -96,6 +230,8 @@ struct RankedAtom {
     why: BTreeSet<String>,
     replaces: BTreeSet<u32>,
     queries: QueryMask,
+    /// Named by a whole query's id or title: ranked above every other atom.
+    pinned: bool,
 }
 
 impl RankedAtom {
@@ -106,6 +242,7 @@ impl RankedAtom {
             why: BTreeSet::new(),
             replaces: BTreeSet::new(),
             queries: 0,
+            pinned: false,
         }
     }
 }
@@ -123,7 +260,10 @@ struct Rank {
     originals: usize,
     /// Per query: the rest of it within the documents (roots) it names.
     scoped: Vec<(Vec<u32>, String, QueryMask)>,
-    exact_all: Vec<u32>,
+    /// The atoms queries match exactly, each with the queries that match it.
+    exact_all: Vec<(u32, QueryMask)>,
+    /// The atoms a whole query names by id, path or document title.
+    pinned: BTreeSet<u32>,
     any_query: bool,
     retrievers: bool,
     status: BTreeMap<u32, String>,
@@ -230,6 +370,8 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
     let limit = settings.query_limit(req);
     let budget = settings.search_budget(req);
     let cut = settings.search_limit(req);
+    // Each list is read deep enough for the cut; fusion credits its first FUSION_DEPTH.
+    let depth = (limit * 3).max(FUSION_DEPTH);
     let corpora: Vec<usize> = (0..ctx.corpora.len())
         .filter(|&c| ctx.visible(c) && ctx.in_namespaces(c, &req.filters))
         .collect();
@@ -330,7 +472,7 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
                 lexical.push(LexicalQuery {
                     terms: query,
                     docs: None,
-                    limit: (limit * 3) as u32,
+                    limit: depth as u32,
                 });
             }
             for (docs, rest, _) in &rank.scoped {
@@ -339,7 +481,7 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
                 lexical.push(LexicalQuery {
                     terms: query,
                     docs: Some(docs.clone()),
-                    limit: limit as u32,
+                    limit: depth as u32,
                 });
             }
         }
@@ -371,7 +513,7 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
                 stats.push(batch.push(Target::Shard { corpus: c, shard }, op::STATS, &request)?);
             }
         }
-        let roots: BTreeSet<u32> = rank.exact_all.iter().map(|&o| ctx.root_of(c, o)).collect();
+        let roots: BTreeSet<u32> = rank.exact_all.iter().map(|&(o, _)| ctx.root_of(c, o)).collect();
         let seeds = if roots.is_empty() {
             None
         } else {
@@ -480,7 +622,7 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
         };
         let mut out_keys: BTreeSet<String> = BTreeSet::new();
         let mut in_keys = Vec::new();
-        let roots: BTreeSet<u32> = rank.exact_all.iter().map(|&o| ctx.root_of(c, o)).collect();
+        let roots: BTreeSet<u32> = rank.exact_all.iter().map(|&(o, _)| ctx.root_of(c, o)).collect();
         for root in roots {
             let Some(fields) = seeds.fields(root) else {
                 continue;
@@ -532,7 +674,7 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
         let c = rank.c;
         let config = ctx.corpus(c).config;
         // Graph prior: documents one typed hop from an exact match.
-        let mut graph = Vec::new();
+        let mut graph: Vec<(u32, QueryMask)> = Vec::new();
         if let (Some(out), Some(incoming)) = (&p2.out, &p2.incoming) {
             let (targets, _) = out.merge(&replies)?;
             let targets: BTreeMap<&str, &KeyHits> =
@@ -544,8 +686,9 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
                 into.insert(*root, edges_into(keys, &lists[at..at + keys.len()]));
                 at += keys.len();
             }
-            let mut seen: BTreeSet<u32> = rank.exact_all.iter().copied().collect();
-            for &seed in &rank.exact_all {
+            let exact: BTreeSet<u32> = rank.exact_all.iter().map(|&(o, _)| o).collect();
+            let mut at: BTreeMap<u32, usize> = BTreeMap::new();
+            for &(seed, queries) in &rank.exact_all {
                 let root = ctx.root_of(c, seed);
                 let mut neighbours: Vec<(u32, bool, String)> = Vec::new();
                 if let Some(fields) = p2.seeds.fields(root) {
@@ -566,15 +709,23 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
                         neighbours.push((edge.root, edge.root_cand, edge.root_status.clone()));
                     }
                 }
+                // A neighbour counts for every query whose exact match reaches it.
                 for (ord, cand, status) in neighbours {
-                    if cand && seen.insert(ord) {
-                        rank.status.insert(ord, status);
-                        graph.push(ord);
+                    if !cand || exact.contains(&ord) {
+                        continue;
+                    }
+                    match at.get(&ord) {
+                        Some(&index) => graph[index].1 |= queries,
+                        None => {
+                            at.insert(ord, graph.len());
+                            rank.status.insert(ord, status);
+                            graph.push((ord, queries));
+                        }
                     }
                 }
             }
         }
-        rank.fusion.add("graph", GRAPH_WEIGHT, &graph, 0);
+        rank.fusion.add_ranked("graph", GRAPH_WEIGHT, graph, false);
         if p2.search.is_empty() {
             continue;
         }
@@ -609,20 +760,20 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
         let dense_share = lexical_share.map(|w| 1.0 - w);
         for (i, list) in lexical.iter_mut().enumerate() {
             list.sort_by(order);
+            list.truncate(depth);
             if i < rank.lexical.len() {
-                list.truncate(limit * 3);
                 rank.fusion
-                    .add_scored("bm25", list, lexical_share, rank.origins[i]);
+                    .add_scored("bm25", list, lexical_share, rank.origins[i], i >= rank.originals);
             } else if let Some((_, _, mask)) = rank.scoped.get(i - rank.lexical.len()) {
-                list.truncate(limit);
-                rank.fusion.add_scored("scoped", list, lexical_share, *mask);
+                rank.fusion
+                    .add_scored("scoped", list, lexical_share, *mask, false);
             }
         }
         for (slot, list) in p2.dense.iter().zip(dense.iter_mut()) {
             list.sort_by(order);
-            list.truncate(limit * 3);
+            list.truncate(depth);
             rank.fusion
-                .add_scored(VEC_TIER, list, dense_share, rank.origins[*slot]);
+                .add_scored(VEC_TIER, list, dense_share, rank.origins[*slot], false);
         }
     }
 
@@ -635,8 +786,9 @@ pub(crate) fn search(ctx: &mut Ctx<'_, '_>, req: &SearchRequest) -> Flow<Answer>
         merged.extend(items.into_iter().map(|item| (rank.c, item)));
     }
     merged.sort_by(|a, b| {
-        b.1.score
-            .total_cmp(&a.1.score)
+        b.1.pinned
+            .cmp(&a.1.pinned)
+            .then(b.1.score.total_cmp(&a.1.score))
             .then(a.0.cmp(&b.0))
             .then(a.1.ord.cmp(&b.1.ord))
     });
@@ -788,10 +940,7 @@ fn exact_tier(
 ) -> Rank {
     let mut rank = Rank {
         c,
-        fusion: Fusion {
-            k: ctx.corpus(c).config.rrf_k,
-            scores: BTreeMap::new(),
-        },
+        fusion: Fusion::new(ctx.corpus(c).config.rrf_k),
         blocked: 0,
         degraded: BTreeSet::new(),
         lexical: Vec::new(),
@@ -799,6 +948,7 @@ fn exact_tier(
         originals: 0,
         scoped: Vec::new(),
         exact_all: Vec::new(),
+        pinned: BTreeSet::new(),
         any_query: false,
         retrievers: false,
         status: BTreeMap::new(),
@@ -828,12 +978,19 @@ fn exact_tier(
         let whole_hits = hits.get(&folded).unwrap_or(&empty);
         let kinds = visible_kinds(whole_hits);
         let mut whole = Vec::new();
+        // A query that only matches a glossary term or alias is still searched: the
+        // term may be an everyday word of the corpus.
+        let mut named = false;
         rank.blocked += whole_hits.hidden;
         for holder in &whole_hits.holders {
             if !holder.cand {
                 continue;
             }
             whole.push(holder.ord);
+            named |= holder.kinds & !key_kind::TERM != 0;
+            if holder.kinds & (key_kind::IDS | key_kind::TITLE) != 0 {
+                rank.pinned.insert(holder.ord);
+            }
             rank.status.insert(holder.ord, holder.status.clone());
             if kinds & key_kind::TERM != 0 {
                 *term_ords.entry(holder.ord).or_default() |= bit;
@@ -842,7 +999,7 @@ fn exact_tier(
                 glossary.insert(holder.ord, holder.terms.clone());
             }
         }
-        if whole.is_empty() {
+        if !named {
             all_resolved = false;
         }
         let mut ids = Vec::new();
@@ -882,7 +1039,7 @@ fn exact_tier(
         rank.fusion.add("exact", EXACT_WEIGHT, &whole, bit);
         rank.fusion.add("exact", ID_WEIGHT, &ids, bit);
         rank.fusion.add("term", TERM_WEIGHT, &terms, bit);
-        rank.exact_all.extend(whole.iter().chain(&ids).copied());
+        rank.exact_all.extend(whole.iter().chain(&ids).map(|&o| (o, bit)));
         if !scope_docs.is_empty() {
             let rest: Vec<&str> = words
                 .iter()
@@ -930,10 +1087,14 @@ fn successors(ctx: &mut Ctx<'_, '_>, ranks: &[Rank]) -> Flow<Vec<BTreeMap<u32, u
     let deprecated: Vec<Vec<u32>> = ranks
         .iter()
         .map(|rank| {
-            rank.fusion
-                .scores
+            let ords: BTreeSet<u32> = rank
+                .fusion
+                .credits
                 .keys()
+                .chain(rank.fusion.tail.keys())
                 .copied()
+                .collect();
+            ords.into_iter()
                 .filter(|ord| rank.status.get(ord).is_some_and(|s| s == "deprecated"))
                 .collect()
         })
@@ -1075,42 +1236,51 @@ fn apply_priors(
 ) -> Vec<RankedAtom> {
     let mut merged: BTreeMap<u32, RankedAtom> = BTreeMap::new();
     let mut own: BTreeMap<u32, [f64; MAX_QUERIES]> = BTreeMap::new();
-    for (&ord, (score, why, scores)) in &rank.fusion.scores {
-        let mut score = *score;
-        let mut why = why.clone();
+    for (ord, (score, mut why, scores)) in rank.fusion.fused(&rank.status, config.approved_boost) {
         let mut target = ord;
         let mut replaced = None;
-        match rank.status.get(&ord).map(String::as_str) {
-            Some("approved") => score *= config.approved_boost,
-            Some("deprecated") => {
-                if let Some(&successor) = successors.get(&ord) {
-                    if why.contains("exact") {
-                        let next = merged
-                            .entry(successor)
-                            .or_insert_with(|| RankedAtom::new(successor));
-                        next.score = next.score.max(score * 0.999);
-                        next.why.insert("successor".to_owned());
-                        next.replaces.insert(ord);
-                    } else {
-                        why.insert("redirect".to_owned());
-                        target = successor;
-                        replaced = Some(ord);
-                    }
-                }
+        if rank.status.get(&ord).is_some_and(|s| s == "deprecated")
+            && let Some(&successor) = successors.get(&ord)
+        {
+            if why.contains("exact") {
+                let next = merged
+                    .entry(successor)
+                    .or_insert_with(|| RankedAtom::new(successor));
+                next.score = next.score.max(score * 0.999);
+                next.why.insert("successor".to_owned());
+                next.replaces.insert(ord);
+            } else {
+                why.insert("redirect".to_owned());
+                target = successor;
+                replaced = Some(ord);
             }
-            _ => {}
         }
         let ranked = merged.entry(target).or_insert_with(|| RankedAtom::new(target));
         ranked.score = ranked.score.max(score);
+        ranked.pinned |= rank.pinned.contains(&ord);
         ranked.why.extend(why);
         ranked.replaces.extend(replaced);
         let best = own.entry(target).or_insert([0.0; MAX_QUERIES]);
         for (best, score) in best.iter_mut().zip(scores) {
-            *best = best.max(*score);
+            *best = best.max(score);
         }
     }
+    // A pinned atom leads, and its score is at least every other atom's.
+    let lead = merged
+        .values()
+        .filter(|item| !item.pinned)
+        .map(|item| item.score)
+        .fold(0.0, f64::max);
+    for item in merged.values_mut().filter(|item| item.pinned) {
+        item.score = item.score.max(lead);
+    }
     let mut ranked: Vec<RankedAtom> = merged.into_values().collect();
-    ranked.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.ord.cmp(&b.ord)));
+    ranked.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then(b.score.total_cmp(&a.score))
+            .then(a.ord.cmp(&b.ord))
+    });
     for query in 0..MAX_QUERIES {
         let score = |item: &RankedAtom| own.get(&item.ord).map_or(0.0, |scores| scores[query]);
         let mut best: Vec<usize> = (0..ranked.len()).filter(|&i| score(&ranked[i]) > 0.0).collect();
@@ -1217,4 +1387,45 @@ fn rerank(
         merged[slot] = item;
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order(fused: &BTreeMap<u32, Fused>) -> Vec<u32> {
+        let mut order: Vec<u32> = fused.keys().copied().collect();
+        order.sort_by(|a, b| fused[b].0.total_cmp(&fused[a].0).then(a.cmp(b)));
+        order
+    }
+
+    #[test]
+    fn expansions_count_once_and_ranks_below_the_depth_only_follow() {
+        let mut fusion = Fusion::new(60.0);
+        let list: Vec<u32> = (0..40).collect();
+        fusion.add("bm25", RETRIEVER_WEIGHT, &list, query_bit(0));
+        for _ in 0..4 {
+            fusion.add_scored("bm25", &[(100, 2.0), (5, 1.0)], None, query_bit(0), true);
+        }
+        let fused = fusion.fused(&BTreeMap::new(), 1.02);
+        // Four expansions that rank an atom first credit it once, at half weight.
+        assert!((fused[&100].2[0] - EXPANSION_WEIGHT / 61.0).abs() < 1e-12);
+        let order = order(&fused);
+        let credited = FUSION_DEPTH + 1;
+        assert!(order[..credited].iter().all(|&o| o < 30 || o == 100), "{order:?}");
+        assert_eq!(order[credited..], (30..40).collect::<Vec<u32>>()[..]);
+    }
+
+    #[test]
+    fn a_query_s_first_atom_leads_an_atom_two_queries_rank_seventh_or_lower() {
+        let mut fusion = Fusion::new(60.0);
+        let first: Vec<u32> = (0..8).collect();
+        let second: Vec<u32> = (10..16).chain([7]).collect();
+        fusion.add("bm25", RETRIEVER_WEIGHT, &first, query_bit(0));
+        fusion.add("bm25", RETRIEVER_WEIGHT, &second, query_bit(1));
+        let order = order(&fusion.fused(&BTreeMap::new(), 1.02));
+        let at = |ord: u32| order.iter().position(|&o| o == ord).unwrap();
+        assert!(at(0) < at(7), "{order:?}");
+        assert!(at(10) < at(7), "{order:?}");
+    }
 }

@@ -138,8 +138,8 @@ corpora's records again.
 | `search_limit` | `10` | 1 to 50 | `kiwi_search` results for each query when a call names none. |
 | `read_budget` | `12000` | 50 to 32,000 | `kiwi_read` tokens, and a literal page's, when a call names none. |
 | `hidden` | `invisible` | `invisible`, `stub` | How atoms the caller may not see are shown: not at all, or as stubs that name the owner, with `redacted` counts. |
-| `rrf_k` | `60` | 0 to 10,000 | The `k` of reciprocal rank fusion. |
-| `approved_boost` | `1.02` | 0 to 1,000 | Score multiplier for atoms of approved documents. |
+| `rrf_k` | `60` | 0 to 10,000 | The `k` of the reciprocal rank fusion of each query's own lists (its tiers); the queries' rankings are then fused with a `k` of 5. |
+| `approved_boost` | `1.02` | 0 to 1,000 | Score multiplier, within each query's ranking, for atoms of approved documents. |
 | `lexical_weight` | none | 0 to 1 | The lexical share of a convex fusion of the lexical and dense lists; none fuses them by rank. |
 | `rerank_top_k` | `0` | 0 to 200 | Results from the top a reranker reorders; 0 is off. |
 | `rerank_margin` | `1.5` | 0 to 1,000 | The rerank is skipped when the first fused score is this many times the second's. |
@@ -307,8 +307,8 @@ at start.
 | `KIWI_REPOSITORY` | | The knowledge repository, `owner/name`: builds, checks and proposals need it. |
 | `KIWI_BRANCH` | `main` | The branch whose head is served. |
 | `KIWI_SHARDS` | `1` | Shards each corpus spreads its segments over, 1 to 64. Answers do not depend on it. With one, a read runs on its shard in one round trip. |
-| `KIWI_EMBEDDER` | `off` | The query and build embedder: `off` (answers are lexical and no text reaches a model), `workers-ai` (Cloudflare) or `openai` (Node, the endpoint `KIWI_EMBED_URL` names). |
-| `KIWI_RERANKER` | `off` | The reranker: `off` (the fused order stands), `workers-ai` (Cloudflare) or `openai` (Node, `KIWI_RERANK_URL`). |
+| `KIWI_EMBEDDER` | `off` | An optional adapter, off by default, that adds a dense tier beside the lexical tiers: `off` (answers are lexical and no text reaches a model), `workers-ai` (Cloudflare) or `openai` (Node, the endpoint `KIWI_EMBED_URL` names). Kiwi is built for agents that send several keyword queries per call and answers them fully without it. Changing it on a running deployment (on, off or another model) needs no commit and no admin step: a query uses the served snapshot's vectors only when they are of the configured model and dimensions, so turning it off or changing the model makes answers lexical at once, never mixing two models' vectors; the next reconcile tick (every five minutes) starts a backfill of the served snapshot to the configured embedder (its vectors written again from its segments, nothing compiled), and dense answers follow once it is published. |
+| `KIWI_RERANKER` | `off` | An optional adapter, off by default: `off` (the fused order stands), `workers-ai` (Cloudflare) or `openai` (Node, `KIWI_RERANK_URL`). It is called per search and keeps nothing in a snapshot, so a change takes effect on the next call. |
 | `KIWI_SERVER_TIMING` | `off` | `on` adds a `Server-Timing` header to every response: each phase of the request (the coordinator's session, governance, the snapshots, the read on the shard or each round's calls, the audit append) with its milliseconds and count, and the isolate cache's hits and misses. It names phases only, never a principal or a query; MCP answers are then sent whole rather than streamed. |
 
 Cloudflare only:
@@ -324,7 +324,8 @@ Node only:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `KIWI_DATA_DIR` | (required) | Where the SQLite files, the secret files and, without S3, the blobs live. |
+| `KIWI_DATA_DIR` | (required; `<source>/.kiwi/build/serve` with `KIWI_SOURCE`) | Where the SQLite files, the secret files and, without S3, the blobs live. |
+| `KIWI_SOURCE` | none | The absolute path of a local Git repository's top directory to serve instead of one on GitHub (`kiwi serve --corpus <dir>`): its checked-out commit is built on start and whenever it changes. The forge is then `none` (any other `KIWI_FORGE` is refused): no proposals, pull-request checks or GitHub sign-in. `KIWI_ORIGIN` defaults to `http://localhost:<port>`. ([deploy.md](deploy.md#serve-a-local-repository)) |
 | `KIWI_S3_BUCKET`, `KIWI_S3_ENDPOINT`, `KIWI_S3_REGION`, `KIWI_S3_PREFIX` | region `auto` | An S3-compatible bucket for the blobs, addressed path-style. With a bucket, the endpoint and both keys are required. |
 | `KIWI_S3_ACCESS_KEY_ID` | | Its access key id (the secret key is a [secret](#secrets)). |
 | `KIWI_EMBED_URL`, `KIWI_EMBED_MODEL`, `KIWI_EMBED_DIMENSIONS` | none | An OpenAI-compatible embedding endpoint (`POST <url>/embeddings`), its model and vector length (1 to 8192), required together with `KIWI_EMBEDDER=openai`, and refused without it. |
@@ -416,6 +417,14 @@ literal answers carry `budget` (`limit`, `used`); map, ranked search, read and t
 carry `warnings` where they apply (`review_overdue`, `unapproved`, `deprecated`, `redirected`,
 `degraded` with its tier `bm25`, `vec` or `rerank`); map, ranked search and read answers carry
 `redacted` in stub mode.
+
+A refused call is a tool error whose text says why and what to do, with `structuredContent`
+`{"error": <reason>, "message": <text>}`: for example `no_snapshot` (nothing is built yet),
+`insufficient_scope`, `not_enabled` (no proposals without a forge), `unknown_principal` (a
+stdio session's principal is not in the served `principals.yaml`). Before the first snapshot,
+HTTP has no governance to resolve a credential against, so `/mcp` answers the usual `401`
+challenge; an accepted request while no snapshot is served gets `503` with
+`{"error": "no_snapshot", "message": …}`, the same code a stdio call is refused with.
 
 ### kiwi_map
 
@@ -592,7 +601,7 @@ version. Exit codes: 0 done, 1 failed, 2 a usage error.
 | `kiwi token create --agent <id> --scopes <a,b> --days <n> [--client <id>]` | Issues an agent's token (within your scopes, at most `[tokens] agent_max_days` days and never past your own sign-in, for `--client` or the client you sign in with); prints the token alone on standard output. |
 | `kiwi token list [--owner <id>] [--json]`, `kiwi token revoke <id>` | Lists or revokes tokens. |
 | `kiwi secret set <NAME> [--data-dir <dir>]` | Sets a secret from standard input, or a prompt without echo: `KIWI_USER_*` (at most 64 characters, every secret name's limit), your own App's three, and on Node `KIWI_S3_SECRET_ACCESS_KEY`, `KIWI_EMBED_API_KEY`, `KIWI_RERANK_API_KEY`. On Node it writes `<data dir>/secrets/<NAME>`, owned by the data directory's owner. |
-| `kiwi serve [--env-file <path>] [--port 8787] [--host 127.0.0.1]`, `kiwi serve --stdio --principal <id> [--client cli]` | Runs the Node server, over HTTP or as one person's MCP session over stdio; the file's variables fill in what the environment lacks. `--port` is 0 to 65535; anything else is a usage error. |
+| `kiwi serve [--env-file <path>] [--port 8787] [--host 127.0.0.1] [--corpus <dir>]`, `kiwi serve --stdio --principal <id> [--client cli] [--corpus <dir>]` | Runs the Node server, over HTTP or as one person's MCP session over stdio; the file's variables fill in what the environment lacks. `--corpus <dir>` serves a local Git repository with no other configuration (`KIWI_SOURCE`). `--port` is 0 to 65535; anything else is a usage error. |
 | `kiwi upgrade [--tag vX.Y.Z] [--repository <owner/name>] [--allow-unrelated-histories]` | In a clean copy of the repository: merges the release's tag (default the latest) into a new branch `kiwi-upgrade/<tag>` and prints the release's changes ([deploy.md](deploy.md#upgrades)). Never deploys. |
 
 The `token` commands call `kiwi_admin` at `<origin>/mcp` (`--origin`, else `KIWI_ORIGIN` from
@@ -614,7 +623,7 @@ says how to install it).
 | `kiwi check [corpus]` | Checks a snapshot as a pull-request check does, counting every lint error rather than only new ones: it compiles, its ids are unique, it has no lint errors and the policy passes its tests; exit code 1 otherwise. |
 | `kiwi policy test [corpus]` | Runs `.kiwi/policy.tests.yaml`; exit code 1 on a failed case. |
 | `kiwi query [corpus] --tool <map\|search\|read\|trace\|resource> --request <json> --principal <id> [--client cli] [--channel stdio] [--store <dir>] [--shards <n>]` | Answers a tool call on the store's snapshot as that principal gets it, through the same coordinator and shards a server runs. A resource request is `{"uri": "kiwi://atom/{id}@{rev}"}`. |
-| `kiwi bench [corpus] [--questions <file>] [--principals <file>] [--embedder hash] [--repeat <n>] [--shards <n>] [--synthetic <atoms>]… [--scale-calls <n>] [--json] [--baseline <file>]` | Kiwi-Bench: quality per mode on a corpus and its questions (default `fixtures/acme-kb` and `bench/*.yaml`), and latency, bytes read and shard memory per tool at synthetic scale points; exit code 1 on a regression beyond the baseline's tolerances. |
+| `kiwi bench [corpus] [--questions <file>] [--principals <file>] [--embedder hash] [--repeat <n>] [--shards <n>] [--synthetic <atoms>]… [--scale-calls <n>] [--json] [--baseline <file>]` | Kiwi-Bench: quality per mode on a corpus and its questions (default `fixtures/acme-kb` and `bench/*.yaml`), the leak checks of each principal of the principals file (what it must and must not read, and its canary words), and latency, bytes read and shard memory per tool at synthetic scale points; exit code 1 on a leak, a principal denied what it must read, or a regression beyond the baseline's tolerances. |
 
 `build`, `lint`, `check` and `policy test` take the corpus directory (default `.`) and:
 

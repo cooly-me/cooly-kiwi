@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="#try-it">Try it</a> · <a href="#deploy">Deploy</a> ·
+  <a href="#try-it">Try it</a> · <a href="#start-a-knowledge-base">Start</a> · <a href="#deploy">Deploy</a> ·
   <a href="#connect-an-agent">Connect an agent</a> · <a href="#the-tools">Tools</a> ·
   <a href="#governance">Governance</a> · <a href="docs/design.md">Design</a> ·
   <a href="docs/deploy.md">Deploy guide</a> · <a href="docs/configuration.md">Configuration</a>
@@ -104,6 +104,26 @@ left out and gives the arguments of the read that continues:
   "left_out": ["adr/adr-005-idempotency-keys#decision", "adr/adr-005-idempotency-keys#consequences",
                "adr/adr-005-idempotency-keys#alternatives"],
   "next": { "ids": ["ADR-005"], "budget": 300, "after": "…" } }
+```
+
+## Start a knowledge base
+
+[kiwi-template](https://github.com/cooly-me/kiwi-template) is a knowledge repository to start
+from: governance files that pass `kiwi check`, a policy for public, internal and restricted
+content, a few starter documents to copy, and a workflow that checks every pull request. Its
+README goes from an empty account to your agent answering in seven steps.
+
+```sh
+gh repo create my-kb --private --template cooly-me/kiwi-template --clone && cd my-kb
+```
+
+Before any deploy, Claude Code can read it on your machine: Kiwi serves the repository's
+checked-out commit over stdio and rebuilds it on every commit, without GitHub (so without
+proposals or sign-in).
+
+```sh
+claude mcp add kiwi-local -- npx -y https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz \
+  serve --stdio --corpus "$PWD" --principal "$(gh api user --jq .login)"
 ```
 
 ## Deploy
@@ -208,8 +228,8 @@ and does not protect.
 ## Results
 
 On the example corpus (146 atoms, 48 questions, 7 principal and client pairs), BM25 scores
-0.848 recall@5 and 0.678 MRR at about 3,000 tokens a question for the search and three reads,
-and returns no hidden answer. On one shard of 100,000 atoms a lexical search takes 17.3 ms at
+0.913 recall@5 and 0.894 MRR at about 3,000 tokens a question for the search and three reads,
+and returns no hidden answer. On one shard of 100,000 atoms a lexical search takes 19.5 ms at
 p95, and a one-document change builds in 16.5 ms. [docs/design.md](docs/design.md#results) has
 every table and the machine.
 

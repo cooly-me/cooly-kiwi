@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="900" height="624" viewBox="0 0 900 624" role="img" aria-labelledby="title desc">
 <title id="title">Kiwi retrieval cascade</title>
-<desc id="desc">A search runs inside the caller&#x27;s view, as rounds of calls from the coordinator to the corpus&#x27;s shards and to the Embedder and Reranker ports: exact key lookups with glossary expansion, one embedding call for every query, phase 1 (the view&#x27;s live statistics and dense candidates by Hamming distance), phase 2 (BM25F with the global statistics, int8 rescoring and the graph neighbours), fusion with status priors, an adaptive rerank, and the token-budget cut.</desc>
+<desc id="desc">A search runs inside the caller&#x27;s view, as rounds of calls from the coordinator to the corpus&#x27;s shards and to the Embedder and Reranker ports: exact key lookups, a whole query&#x27;s id, path or title match leading, with glossary expansion, one embedding call for every query, phase 1 (the view&#x27;s live statistics and dense candidates by Hamming distance), phase 2 (BM25F with the global statistics, int8 rescoring and the graph neighbours), fusion in two levels (each query&#x27;s own lists by reciprocal rank with k = 60, its glossary expansions as one list at half weight and a status prior; then the queries by reciprocal rank with k = 5 over each list&#x27;s first 30), an adaptive rerank, and the token-budget cut.</desc>
 <style>
 text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:#e6edf3}
 .mono{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace}
@@ -37,7 +37,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helveti
 <rect x="96" y="146" width="168" height="44" rx="10" class="node"/>
 <text x="112" y="173" class="t">1  Exact keys</text>
 <text x="284" y="165" class="b">key tables: ids, paths, titles, headings, glossary terms</text>
-<text x="284" y="182" class="s">a matched term adds its aliases · a named document scopes the rest</text>
+<text x="284" y="182" class="s">a whole-query id, path or title match leads · aliases widen that query</text>
 <text x="856" y="173" text-anchor="end" class="tag">SHARDS</text>
 <path d="M180 190 V200" class="edge" marker-end="url(#a)"/>
 <rect x="96" y="200" width="168" height="44" rx="10" class="plug"/>
@@ -54,14 +54,14 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helveti
 <path d="M180 298 V308" class="edge" marker-end="url(#a)"/>
 <rect x="96" y="308" width="168" height="44" rx="10" class="node"/>
 <text x="112" y="335" class="t">4  Phase 2</text>
-<text x="284" y="327" class="b">BM25F with the global statistics · title ×3, breadcrumb ×1.5</text>
+<text x="284" y="327" class="b">BM25F: field-weighted counts, saturated once per term · title ×3</text>
 <text x="284" y="344" class="s">int8 rescoring of the global nearest 200 · graph neighbours</text>
 <text x="856" y="335" text-anchor="end" class="tag">SHARDS</text>
 <path d="M180 352 V362" class="edge" marker-end="url(#a)"/>
 <rect x="96" y="362" width="168" height="44" rx="10" class="key"/>
 <text x="112" y="389" class="t">5  Fusion</text>
-<text x="284" y="381" class="b">reciprocal rank fusion (k = 60) across tiers, queries and corpora</text>
-<text x="284" y="398" class="s">approved ×1.02 · deprecated atoms redirect to their successor</text>
+<text x="284" y="381" class="b">each query: RRF (k = 60) of its tiers · aliases one list at ½ · approved ×1.02</text>
+<text x="284" y="398" class="s">then across queries: RRF (k = 5) over each query&#x27;s first 30, whatever the limit</text>
 <text x="856" y="389" text-anchor="end" class="tag">COORDINATOR</text>
 <path d="M180 406 V416" class="edge" marker-end="url(#a)"/>
 <rect x="96" y="416" width="168" height="44" rx="10" class="plug"/>
