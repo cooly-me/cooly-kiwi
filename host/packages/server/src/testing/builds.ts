@@ -7,6 +7,7 @@ import {
   utf8,
   type BlobStore,
   type CorpusCoordinator,
+  type EmbedOptions,
   type EmbedResult,
   type Embedder,
   type JobStatus,
@@ -31,13 +32,22 @@ import type { FakeGitHub } from "./github.js";
  * and garbage collection. Each adapter runs it with its own ports and job runner.
  */
 
-/** An embedder for tests: deterministic vectors, and down while `down` is set. */
+/**
+ * An embedder for tests: deterministic vectors of its model and the text (two models give
+ * two vectors for one text), and down while `down` is set.
+ */
 export class FakeEmbedder implements Embedder {
-  readonly model = "fake-embed";
+  readonly model: string;
   readonly dimensions = 4;
   down = false;
   calls = 0;
+  /** Passages (not queries) it embedded. */
+  passages = 0;
   #held: { enter: () => void; released: Promise<void> } | null = null;
+
+  constructor(model = "fake-embed") {
+    this.model = model;
+  }
 
   /** Holds the next call until `release`; `entered` resolves once it is made. */
   hold(): { entered: Promise<void>; release: () => void } {
@@ -53,7 +63,7 @@ export class FakeEmbedder implements Embedder {
     return { entered, release };
   }
 
-  async embed(texts: readonly string[]): Promise<EmbedResult> {
+  async embed(texts: readonly string[], options?: EmbedOptions): Promise<EmbedResult> {
     this.calls += 1;
     const held = this.#held;
     if (held !== null) {
@@ -64,10 +74,13 @@ export class FakeEmbedder implements Embedder {
     if (this.down) {
       return { status: "degraded", reason: "unavailable", retryAfterMs: null };
     }
+    if (options?.kind === "document") {
+      this.passages += texts.length;
+    }
     return {
       status: "ok",
       vectors: texts.map((text) => {
-        const digest = sha256(utf8(text));
+        const digest = sha256(utf8(`${this.model}\n${text}`));
         const vector = Float32Array.from(digest.slice(0, 4), (byte) => byte / 255 - 0.5);
         const norm = Math.hypot(...vector) || 1;
         return vector.map((v) => v / norm);
@@ -149,7 +162,8 @@ export async function head(harness: BuildHarness) {
   return pointer;
 }
 
-async function manifestInfo(harness: BuildHarness, id: string) {
+/** The summary of manifest `id`. */
+export async function manifestInfo(harness: BuildHarness, id: string) {
   const bytes = await harness.blobs.get(BLOB_LAYOUT.manifest(id));
   expect(bytes).not.toBeNull();
   return harness.engine.build.manifestInfo(bytes ?? new Uint8Array());

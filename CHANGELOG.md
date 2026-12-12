@@ -3,6 +3,19 @@
 Each release's notes start with its section here. Versions follow semantic versioning;
 before 1.0, a minor version may break compatibility, and its section says how to migrate.
 
+## [Unreleased]
+
+### Fixed
+
+- **Changing the embedder of a running deployment takes effect without a commit.** The
+  reconcile tick compares the embedder the served snapshot was built with to the
+  deployment's (`KIWI_EMBEDDER` turned on, off or to another model) and backfills the
+  snapshot to it: vectors are written again from the segments, nothing compiles, and the same
+  commit is published again. Queries already used a snapshot's vectors only under the model
+  that made them, so turning the embedder off or changing its model answers lexically until
+  then, never mixing two models' vectors. The reranker keeps nothing in a snapshot and was not
+  affected. No step is needed to upgrade.
+
 ## [0.3.0]
 
 A breaking release. Kiwi is one engine (Rust, compiled to WebAssembly) behind a

@@ -25,7 +25,8 @@ import { buildComponents, buildState, type KiwiIngest } from "./worker.js";
 describeBuilds("Cloudflare", async (): Promise<BuildHarness> => {
   buildState.corpus = uniqueName("corpus");
   buildState.github = new FakeGitHub();
-  buildState.embedder = new FakeEmbedder();
+  const embedder = new FakeEmbedder();
+  buildState.embedder = embedder;
   const built = buildComponents(env as KiwiEnv);
   const runner = new WorkflowJobRunner(
     env.KIWI_JOBS,
@@ -35,7 +36,7 @@ describeBuilds("Cloudflare", async (): Promise<BuildHarness> => {
   return {
     corpus: buildState.corpus,
     github: buildState.github,
-    embedder: buildState.embedder,
+    embedder,
     orchestration: built.orchestration,
     engine: built.engine,
     blobs: new R2BlobStore(env.KIWI_BLOBS),

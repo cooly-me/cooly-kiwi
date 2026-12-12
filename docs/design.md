@@ -197,8 +197,9 @@ the new manifest, fenced by the pointer's generation so a late activation never 
 back.
 
 - **Reconcile.** Every five minutes a tick compares the forge's head with the served commit
-  and rebuilds a lost signal, backfills missing vectors, flushes record memtables and
-  activates the served manifest on any shard behind it.
+  and rebuilds a lost signal, backfills a served snapshot that misses vectors or was built
+  under another embedder than the deployment's, flushes record memtables and activates the
+  served manifest on any shard behind it.
 - **Garbage collection.** A daily mark-and-sweep keeps the manifests within the retention
   (one year, so `@rev` citations resolve), the served one, the bases of open pull requests'
   checks and whatever running builds pin. A key is deleted only when it is still unreferenced
@@ -653,9 +654,11 @@ any other, carries its query only with `record_requests`.
 
 ## Embeddings and rerank
 
-Models are optional and off until a deployment chooses them (`KIWI_EMBEDDER`,
-`KIWI_RERANKER`: `workers-ai` on Cloudflare, `openai` on Node), so no text reaches a model
-unless the operator said so. Each sits behind a port:
+Models are optional adapters, off by default (`KIWI_EMBEDDER`, `KIWI_RERANKER`: `workers-ai`
+on Cloudflare, `openai` on Node), so no text reaches a model unless the operator said so.
+Kiwi is built for agents that form keyword queries themselves, several per call: the lexical
+tiers and fusion across those queries are the search, and an embedder adds a dense tier beside
+them, not a different kind of search. Each sits behind a port:
 
 | Port | Cloudflare | Node | Without it |
 | --- | --- | --- | --- |
@@ -669,6 +672,22 @@ whole access chain is one that principal may read. Atoms of other classes get no
 searched lexically; the reranker leaves them where fusion put them. Each manifest records the
 embedder and the classes it was allowed, so a change of policy or model re-embeds exactly the
 documents it affects.
+
+**Switching models on a running deployment.** The embedder is configuration, not content, so
+turning it on, off or to another model needs no commit. A query uses the served snapshot's
+vectors only when they were made by the configured model at its dimensions: turning the
+embedder off or changing its model makes answers lexical at once, and vectors of two models
+are never compared. The reconcile tick compares the embedder the served snapshot records with
+the deployment's and, when they differ, starts a backfill of that snapshot to it, keyed by the
+snapshot and the embedder: the documents that have or want vectors are re-indexed from their
+segments with vectors of the new model (or none), nothing compiles, and the same commit is
+published again; dense answers follow from then on. A backfill rather than a fresh build,
+because only vectors change: the compile cache keys documents by their bytes and the compile
+configuration, never by the embedder, so a rebuild would re-index the same documents with more
+work and nothing gained. Every passage's vector is keyed by its text, model and dimensions,
+and record memtables look vectors up by that key under the snapshot's model, so a row embedded
+under another model has no vector there until the snapshot is of that model. The reranker is
+called per search and keeps nothing in a snapshot: a change takes effect on the next call.
 
 **Quota is a signal, not a failure.** An atom whose vector the embedder could not give (it
 was down or over quota) is built lexical-only and counted as missing; a later build or
@@ -803,8 +822,9 @@ typed without diacritics. It measures duplicate detection among many short, simi
 | bm25 + vec (`hash`) | 0.336 | 0.492 | 0.516 | 1,561 | 2.27 ms | 2.93 ms | 3.11 ms | 0 |
 
 A rewording that shares no word with the query (`làm MC` for `dẫn chương trình`) is out of
-reach of any lexical method, which bounds recall here; the `hash` embedder only adds noise to
-such records. Full build 1.8 s.
+reach of one lexical query, which bounds recall here, since the benchmark asks one wording per
+question; an agent following the `kiwi-answer` skill sends such synonyms as further queries of
+the same call. The `hash` embedder only adds noise to such records. Full build 1.8 s.
 
 **Scale**: synthetic documents of twenty sections drawn from a fixed vocabulary with a
 Zipf-like distribution, every tenth document confidential, on one shard; 50 timed calls per
