@@ -12,8 +12,11 @@
  *   values are allowed); a zod schema, that is a
  *   call chain rooted at the identifier `z` imported from "zod" (schemas are immutable
  *   builders); or a call of a module-local arrow function whose body is such an
- *   expression. Everything else (`new`, other calls, IIFEs, `Object.create`, bare object
- *   and array literals) is refused.
+ *   expression; or `new ImmutableCache(...)` of immutable arguments, `ImmutableCache`
+ *   imported from "@kiwi/ports": the one cache a Worker isolate keeps across requests,
+ *   which holds only frozen values derived from content-addressed inputs, filed under
+ *   keys that name those inputs, and bounded in bytes. Everything else (other `new`, other
+ *   calls, IIFEs, `Object.create`, bare object and array literals) is refused.
  * - In classes, static fields are `readonly` with immutable initializers, and static
  *   blocks are refused.
  */
@@ -47,6 +50,22 @@ function chainRoot(node) {
   }
 }
 
+function importsCache(program) {
+  return program.body.some(
+    (statement) =>
+      statement.type === "ImportDeclaration" &&
+      statement.source.value === "@kiwi/ports" &&
+      statement.importKind !== "type" &&
+      statement.specifiers.some(
+        (specifier) =>
+          specifier.type === "ImportSpecifier" &&
+          specifier.importKind !== "type" &&
+          specifier.imported.name === "ImmutableCache" &&
+          specifier.local.name === "ImmutableCache",
+      ),
+  );
+}
+
 function importsZod(program) {
   return program.body.some(
     (statement) =>
@@ -65,6 +84,7 @@ export default {
   },
   create(context) {
     let zod = false;
+    let cache = false;
     const localArrows = new Map();
 
     /** `inFreeze`: inside Object.freeze, where literals are checked, not refused. */
@@ -124,6 +144,13 @@ export default {
                 ),
             )
           );
+        case "NewExpression":
+          return (
+            cache &&
+            node.callee.type === "Identifier" &&
+            node.callee.name === "ImmutableCache" &&
+            node.arguments.every((argument) => immutable(argument, true, seen))
+          );
         case "CallExpression": {
           if (isObjectFreeze(node)) {
             const [argument] = node.arguments;
@@ -168,6 +195,7 @@ export default {
     return {
       Program(program) {
         zod = importsZod(program);
+        cache = importsCache(program);
         for (const statement of program.body) {
           const declaration =
             statement.type === "ExportNamedDeclaration" ? statement.declaration : statement;

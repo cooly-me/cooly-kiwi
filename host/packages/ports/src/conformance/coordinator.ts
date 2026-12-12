@@ -583,6 +583,38 @@ export function describeCorpusCoordinator(
           isPortError(e, "invalid_argument"),
         );
       });
+      it("answers a request's session in one call: pointer, token, denied caller subjects", async () => {
+        const { harness, corpus } = await setup();
+        const empty = await corpus.session(null);
+        expect(empty).toEqual({ pointer: null, token: null, denied: [] });
+        const minted = mintToken(new SeededRandom(11));
+        await corpus.putToken({
+          id: minted.id,
+          secretHash: minted.secretHash,
+          owner: "alice",
+          kind: "personal",
+          scopes: ["kiwi:read"],
+          expiresAt: harness.now() + DAY,
+        });
+        await corpus.deny("principal:mallory", harness.now() + DAY, "compromised");
+        await corpus.deny("client:old", harness.now() + 300, "kill switch");
+        await corpus.deny("destination:siem", harness.now() + DAY, "paused");
+        const session = await corpus.session({ id: minted.id, secretHash: minted.secretHash });
+        expect(session.pointer).toEqual(await corpus.head());
+        expect(session.token).toMatchObject({ id: minted.id, owner: "alice" });
+        expect(session.token?.lastUsedAt).not.toBeNull();
+        // The caller subjects denied now, exactly what `denied` would answer for each.
+        expect(session.denied).toEqual(["client:old", "principal:mallory"]);
+        expect(
+          (await corpus.session({ id: minted.id, secretHash: "0".repeat(64) })).token,
+        ).toBeNull();
+        await harness.advance(450);
+        expect((await corpus.session(null)).denied).toEqual(["principal:mallory"]);
+        await corpus.revokeToken(minted.id);
+        const revoked = await corpus.session({ id: minted.id, secretHash: minted.secretHash });
+        expect(revoked.token).toBeNull();
+        expect(revoked.denied).toEqual(["principal:mallory", `token:${minted.id}`]);
+      });
     });
 
     describe("deployment secrets", () => {

@@ -15,9 +15,11 @@ import {
   type View,
 } from "@kiwi/engine";
 import {
+  ImmutableCache,
   errorMessage,
   isPortError,
   utf8,
+  type CacheSpace,
   type Embedder,
   type JsonValue,
   type Reranker,
@@ -67,14 +69,42 @@ export interface ShardQueriesOptions {
   readonly plugins?: () => QueryPlugins;
   /** Waits between attempts of a call that met a moving snapshot; real time by default. */
   readonly sleep?: (ms: number) => Promise<void>;
+  /**
+   * Where views and plugin classes are kept: the isolate's (or process's) cache of
+   * content-addressed values; this instance's own by default.
+   */
+  readonly cache?: ImmutableCache;
 }
 
 /** Waits before each new attempt of a stale call: a publish activates its shards meanwhile. */
 export const STALE_BACKOFF_MS = Object.freeze([20, 100, 400]);
 /** Decoded snapshots one instance keeps unused (beyond those calls are using). */
 const SNAPSHOT_CACHE = 8;
-/** Views and plugin classes one instance keeps. */
-const VIEW_CACHE = 256;
+
+/**
+ * A caller's view of a manifest under a judge's governance: a pure function of the two
+ * manifests (by id) and the identity, all of which its key names.
+ */
+const VIEW_SPACE: CacheSpace<View> = Object.freeze({
+  name: "view",
+  size: (view: View) => 64 + view.classes.reduce((sum, id) => sum + id.length, 0),
+});
+
+/** The classes a plugin may read of a manifest under a judge's governance, likewise. */
+const PLUGIN_CLASSES_SPACE: CacheSpace<readonly string[]> = Object.freeze({
+  name: "plugin-classes",
+  size: (classes: readonly string[]) => 64 + classes.reduce((sum, id) => sum + id.length, 0),
+});
+
+/**
+ * A search's query embedding, asked for as the run starts so the embedder works while the
+ * first rounds go to the shards. The run takes it only when it asks for exactly these
+ * texts; otherwise it asks the embedder itself, as without a prefetch.
+ */
+interface EmbedPrefetch {
+  readonly texts: readonly string[];
+  readonly result: ReturnType<Embedder["embed"]>;
+}
 
 /** A corpus made ready for a run. */
 interface Prepared {
@@ -176,41 +206,6 @@ export class SnapshotCache {
   }
 }
 
-/** A small least-recently-used map. */
-class Recent<V> {
-  readonly #entries = new Map<string, V>();
-
-  constructor(
-    readonly limit: number,
-    readonly evicted: (value: V) => void = () => {},
-  ) {}
-
-  get(key: string): V | undefined {
-    const value = this.#entries.get(key);
-    if (value !== undefined) {
-      this.#entries.delete(key);
-      this.#entries.set(key, value);
-    }
-    return value;
-  }
-
-  set(key: string, value: V): void {
-    this.#entries.delete(key);
-    this.#entries.set(key, value);
-    while (this.#entries.size > this.limit) {
-      const oldest = this.#entries.keys().next().value;
-      if (oldest === undefined) {
-        break;
-      }
-      const dropped = this.#entries.get(oldest);
-      this.#entries.delete(oldest);
-      if (dropped !== undefined) {
-        this.evicted(dropped);
-      }
-    }
-  }
-}
-
 function sleepFor(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -296,8 +291,7 @@ export class ShardQueries implements QueryOrchestrator {
   readonly #plugins: () => QueryPlugins;
   readonly #sleep: (ms: number) => Promise<void>;
   readonly #snapshots: SnapshotCache;
-  readonly #views = new Recent<View>(VIEW_CACHE);
-  readonly #classes = new Recent<readonly string[]>(VIEW_CACHE);
+  readonly #cache: ImmutableCache;
   #resolvedPlugins: QueryPlugins | null = null;
 
   constructor(options: ShardQueriesOptions) {
@@ -305,6 +299,7 @@ export class ShardQueries implements QueryOrchestrator {
     this.#plugins = options.plugins ?? (() => ({ embedder: null, reranker: null }));
     this.#sleep = options.sleep ?? sleepFor;
     this.#snapshots = new SnapshotCache((manifest) => this.#engine.query.snapshot(manifest));
+    this.#cache = options.cache ?? new ImmutableCache();
   }
 
   map(scope: CallScope, args: MapArgs): Promise<ToolAnswer> {
@@ -415,15 +410,17 @@ export class ShardQueries implements QueryOrchestrator {
     resource: { readonly rev: string; readonly id: string } | undefined,
   ): Promise<ToolAnswer | null> {
     {
-      for (const corpus of corpora) {
-        entries.push(
-          await this.#snapshots.acquire(corpus.snapshot.pointer.manifest, () =>
-            corpus.snapshot.manifest(),
-          ),
-        );
-      }
-      const prepared = corpora.map((corpus, index) =>
-        this.#prepare(scope, corpora, entries, corpus, index),
+      await scope.telemetry.span("kiwi.snapshots", {}, async () => {
+        for (const corpus of corpora) {
+          entries.push(
+            await this.#snapshots.acquire(corpus.snapshot.pointer.manifest, () =>
+              corpus.snapshot.manifest(),
+            ),
+          );
+        }
+      });
+      const prepared = await scope.telemetry.span("kiwi.view", {}, async () =>
+        corpora.map((corpus, index) => this.#prepare(scope, corpora, entries, corpus, index)),
       );
       const binding: CursorBinding = {
         principal: scope.identity.principal,
@@ -493,28 +490,32 @@ export class ShardQueries implements QueryOrchestrator {
     identity: EngineIdentity,
     judge: Prepared["judge"],
   ): View {
-    const key = JSON.stringify([id, judge?.id ?? null, identity]);
-    let view = this.#views.get(key);
-    if (view === undefined) {
-      view = this.#engine.view(manifest, identity, judge?.manifest ?? null);
-      this.#views.set(key, view);
-    }
-    return view;
+    const key = JSON.stringify([
+      id,
+      judge?.id ?? null,
+      identity.principal,
+      identity.client,
+      identity.channel,
+      identity.labels,
+    ]);
+    return this.#cache.loadSync(VIEW_SPACE, key, () =>
+      this.#engine.view(manifest, identity, judge?.manifest ?? null),
+    );
   }
 
   /** The classes of a snapshot a plugin may read, under the governance that governs it now. */
   #pluginClasses(prepared: Prepared, plugin: EmbedderSpec): readonly string[] {
-    const key = JSON.stringify([prepared.snapshot.id, prepared.judge?.id ?? null, plugin]);
-    let classes = this.#classes.get(key);
-    if (classes === undefined) {
-      classes = this.#engine.query.pluginClasses(
-        prepared.manifest,
-        plugin,
-        prepared.judge?.manifest ?? null,
-      );
-      this.#classes.set(key, classes);
-    }
-    return classes;
+    const key = JSON.stringify([
+      prepared.snapshot.id,
+      prepared.judge?.id ?? null,
+      plugin.name,
+      plugin.model,
+      plugin.dims,
+      plugin.network,
+    ]);
+    return this.#cache.loadSync(PLUGIN_CLASSES_SPACE, key, () =>
+      this.#engine.query.pluginClasses(prepared.manifest, plugin, prepared.judge?.manifest ?? null),
+    );
   }
 
   #embedderSpec(): EmbedderSpec | null {
@@ -573,8 +574,11 @@ export class ShardQueries implements QueryOrchestrator {
     cursor: { pointer: string; payload: string } | null;
     audit: readonly QueryAudit[];
   } | null> {
+    const queryCorpora = await scope.telemetry.span("kiwi.plugins", {}, async () =>
+      prepared.map((p) => this.#queryCorpus(scope, p)),
+    );
     const input: QueryInput = {
-      corpora: prepared.map((p) => this.#queryCorpus(scope, p)),
+      corpora: queryCorpora,
       tool,
       request: toolRequest,
       pinned:
@@ -586,6 +590,7 @@ export class ShardQueries implements QueryOrchestrator {
               view: pinned.view.classes,
             },
     };
+    const prefetch = this.#prefetch(tool, toolRequest, queryCorpora);
     let run;
     try {
       run = this.#engine.query.run(input);
@@ -598,7 +603,7 @@ export class ShardQueries implements QueryOrchestrator {
         run.setPinned(pinned.snapshot);
       }
       for (let round = 0; ; round += 1) {
-        const step = run.step();
+        const step = await scope.telemetry.span("kiwi.engine.step", {}, async () => run.step());
         switch (step.kind) {
           case "done":
             return {
@@ -615,9 +620,17 @@ export class ShardQueries implements QueryOrchestrator {
               "kiwi.query.round",
               { "kiwi.round": round, "kiwi.calls": step.calls.length },
               () =>
-                Promise.all(step.calls.map((call) => this.#call(scope, prepared, pinned, call))),
+                Promise.all(
+                  step.calls.map((call) =>
+                    scope.telemetry.span(`kiwi.call.${call.target.to}.${call.op}`, {}, () =>
+                      this.#call(scope, prepared, pinned, call, prefetch),
+                    ),
+                  ),
+                ),
             );
-            run.reply(replies);
+            await scope.telemetry.span("kiwi.engine.reply", {}, async () => {
+              run.reply(replies);
+            });
             break;
           }
         }
@@ -633,6 +646,7 @@ export class ShardQueries implements QueryOrchestrator {
     prepared: readonly Prepared[],
     pinned: Pinned | null,
     call: QueryCall,
+    prefetch: EmbedPrefetch | null,
   ): Promise<QueryReply> {
     const target = call.target;
     try {
@@ -653,7 +667,7 @@ export class ShardQueries implements QueryOrchestrator {
           return await pinned.blocks.run(() => pinned.shard.query(call.op, utf8(call.request)));
         }
         case "embed":
-          return await this.#embed(call.request);
+          return await this.#embed(call.request, prefetch);
         case "rerank":
           return await this.#rerank(call.request);
       }
@@ -665,13 +679,52 @@ export class ShardQueries implements QueryOrchestrator {
     }
   }
 
-  async #embed(body: string): Promise<QueryReply> {
+  /**
+   * A search's query embedding, started before the run's first round when a corpus of the
+   * call reads densely: the engine embeds a search's distinct original queries, trimmed, so
+   * those are the texts it is asked for (in the common case; see {@link EmbedPrefetch}).
+   */
+  #prefetch(
+    tool: QueryTool,
+    toolRequest: JsonValue,
+    corpora: readonly QueryCorpus[],
+  ): EmbedPrefetch | null {
+    const embedder = this.#pluginsNow.embedder;
+    const args = record(toolRequest);
+    if (
+      tool !== "kiwi_search" ||
+      embedder === null ||
+      args.literal !== undefined ||
+      !Array.isArray(args.queries) ||
+      !corpora.some((corpus) => corpus.embedderPlugin !== null)
+    ) {
+      return null;
+    }
+    const texts = [
+      ...new Set(args.queries.map((query) => String(query).trim()).filter((q) => q !== "")),
+    ];
+    if (texts.length === 0) {
+      return null;
+    }
+    const result = embedder.port.embed(texts, { kind: "query", lane: "query" });
+    // A failure is the run's to read when it asks; unasked, it is no one's.
+    result.catch(() => {});
+    return { texts, result };
+  }
+
+  async #embed(body: string, prefetch: EmbedPrefetch | null): Promise<QueryReply> {
     const embedder = this.#pluginsNow.embedder;
     const texts = record(JSON.parse(body)).texts;
     if (embedder === null || !Array.isArray(texts)) {
       return { error: "no query embedder" };
     }
-    const result = await embedder.port.embed(texts.map(String), { kind: "query", lane: "query" });
+    const asked = texts.map(String);
+    const result =
+      prefetch !== null &&
+      prefetch.texts.length === asked.length &&
+      prefetch.texts.every((text, index) => text === asked[index])
+        ? await prefetch.result
+        : await embedder.port.embed(asked, { kind: "query", lane: "query" });
     if (result.status !== "ok") {
       return { error: `degraded: ${result.reason}` };
     }

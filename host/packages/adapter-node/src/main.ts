@@ -2,7 +2,7 @@ import { WasmEngine, WasmShardEngines } from "@kiwi/engine-wasm";
 import { loadBuildModule, loadQueryModule } from "@kiwi/engine-wasm/node";
 import { BuildOrchestration, ShardQueries, type BuildDeps } from "@kiwi/server";
 import type { ForgeCredentials } from "@kiwi/connect-client";
-import type { Embedder, Reranker } from "@kiwi/ports";
+import { ImmutableCache, type Embedder, type Reranker } from "@kiwi/ports";
 import type { KiwiNode, NodeComponents } from "./serve.js";
 
 /**
@@ -51,10 +51,14 @@ export function wasmNodeComponents(
     return deps;
   };
   const orchestration = new BuildOrchestration(bound);
+  // The process's cache of content-addressed values, shared by the server and its queries.
+  const cache = new ImmutableCache();
   return {
     engine,
+    cache,
     query: new ShardQueries({
       engine,
+      cache,
       plugins: () => ({
         embedder: bound().embedder,
         reranker: reranker === null ? null : { port: reranker, name: RERANKER_NAME, network: true },

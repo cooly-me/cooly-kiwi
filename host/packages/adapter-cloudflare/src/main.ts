@@ -1,10 +1,12 @@
 /**
  * The deployment's module (`main` in the repository root's wrangler.jsonc): the Worker entry
  * and every class over the engine's wasm modules. Everything is built per invocation from the
- * bindings, so nothing here holds state.
+ * bindings; the one value the isolate keeps across invocations is its cache of
+ * content-addressed values (docs/architecture.md, "Module-scope state").
  */
 import buildModule from "@kiwi/engine-wasm/kiwi_build.wasm";
 import queryModule from "@kiwi/engine-wasm/kiwi_query.wasm";
+import { ImmutableCache } from "@kiwi/ports";
 import {
   AiGateDO,
   CorpusDO,
@@ -20,8 +22,10 @@ import {
   type KiwiQueueMessage,
 } from "./index.js";
 
+const cache = new ImmutableCache();
+
 const components = (env: KiwiEnv) =>
-  wasmWorkerComponents(env, { module: buildModule, queryModule });
+  wasmWorkerComponents(env, { module: buildModule, queryModule, cache });
 
 export { AiGateDO, CorpusDO, JobIndexDO };
 

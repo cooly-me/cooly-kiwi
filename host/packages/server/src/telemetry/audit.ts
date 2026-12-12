@@ -123,10 +123,32 @@ export class AuditLog {
 
   /** Appends records to the corpus's chain and anchors the batch; resolves its receipt. */
   async append(corpus: string, records: readonly TelemetryRecord[]): Promise<AuditReceipt> {
-    const shard = this.#deps.shards.shard({ corpus, shard: AUDIT_SHARD });
-    const receipt = await shard.appendAudit(records.map(encodeRecord));
+    const receipt = await this.#appendDurably(corpus, records);
     await this.#anchor(corpus, receipt);
     return receipt;
+  }
+
+  /**
+   * Appends records to the corpus's chain, which keeps them durably before this resolves,
+   * and anchors the batch in the background (`defer`): a tool call is answered once its
+   * record is kept, without waiting on the coordinator. A batch whose anchoring was lost is
+   * anchored by the next append (the coordinator answers `gap` and the batches between are
+   * anchored first) or by the next {@link flush}, and nothing leaves the shard unanchored.
+   */
+  async record(
+    corpus: string,
+    records: readonly TelemetryRecord[],
+    defer: (anchoring: Promise<void>) => void,
+  ): Promise<AuditReceipt> {
+    const receipt = await this.#appendDurably(corpus, records);
+    defer(this.#anchor(corpus, receipt));
+    return receipt;
+  }
+
+  #appendDurably(corpus: string, records: readonly TelemetryRecord[]): Promise<AuditReceipt> {
+    return this.#deps.shards
+      .shard({ corpus, shard: AUDIT_SHARD })
+      .appendAudit(records.map(encodeRecord));
   }
 
   /**
@@ -161,8 +183,10 @@ export class AuditLog {
 
   /**
    * Moves anchored batches out of the shard: each is archived (when `archive`), published
-   * for the destinations, then trimmed. Safe to run concurrently and again: archive writes
-   * are put-if-absent and events are deduplicated by their record hash.
+   * for the destinations, then trimmed. A batch the shard holds that no one anchored yet
+   * (its call's background anchoring was lost) is anchored first. Safe to run concurrently
+   * and again: anchoring is idempotent, archive writes are put-if-absent and events are
+   * deduplicated by their record hash.
    */
   async flush(corpus: string, archive: boolean): Promise<number> {
     const shard = this.#deps.shards.shard({ corpus, shard: AUDIT_SHARD });
@@ -171,11 +195,18 @@ export class AuditLog {
     if (first === undefined) {
       return 0;
     }
-    const anchored = new Set(
-      (await this.#deps.coordinator.corpus(corpus).anchors(AUDIT_SHARD, first.seq - 1, 100)).map(
-        (receipt) => `${receipt.seq}:${receipt.chain}`,
-      ),
-    );
+    const anchors = async (): Promise<Set<string>> =>
+      new Set(
+        (await this.#deps.coordinator.corpus(corpus).anchors(AUDIT_SHARD, first.seq - 1, 100)).map(
+          (receipt) => `${receipt.seq}:${receipt.chain}`,
+        ),
+      );
+    let anchored = await anchors();
+    const newest = batches[batches.length - 1];
+    if (newest !== undefined && !anchored.has(`${newest.seq}:${newest.chain}`)) {
+      await this.#anchor(corpus, receiptOf(newest));
+      anchored = await anchors();
+    }
     let last: AuditBatch | null = null;
     for (const batch of batches) {
       if (!anchored.has(`${batch.seq}:${batch.chain}`)) {

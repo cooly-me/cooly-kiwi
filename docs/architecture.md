@@ -183,8 +183,13 @@ degraded is answered with its reason and the answer says `degraded`. A stale run
 again from the start on the snapshots served then, after 20, 100 and 400 ms; a call still
 stale after that is refused as `busy`, which the caller may retry. An `invalid` step is
 the caller's tool error. The server keeps the decoded snapshots of the manifests it served
-last (each decoded once, counted while calls use it, closed only once evicted and unused),
-and each caller's view and each plugin's classes per manifest and governance. A run that
+last (each decoded once, counted while calls use it, closed only once evicted and unused);
+the manifests' bytes, their parsed governance, each caller's view and each plugin's
+classes per manifest and governance are kept in the isolate's `ImmutableCache`, across
+requests. A search's query embedding is asked for as its run starts, so the embedder
+works while the first round goes to the shards; the run takes it when it asks for exactly
+those texts (the search's distinct trimmed queries), and asks the embedder itself
+otherwise. A run that
 asks an empty round 1,024 times in a row, or takes more than 4,096 rounds, fails instead
 of spinning. Builds activate and queries read the same shard layout, from one setting
 (`KIWI_SHARDS`).
@@ -477,7 +482,8 @@ directory). A body is one call: `write` (upserts and deletes), `begin`, `put`, `
    or more, the dense scan's codes and rescored values bypass it), 4 MiB of decoded
    rows, and one operation's working set; it reads by range and never loads a section
    whole. It has its own wasm instance, and no module-scope mutable state exists anywhere
-   in the server (a lint rule and a test). A bench (`pnpm --filter @kiwi/engine-wasm
+   in the server (a lint rule and a test) but the isolate's cache of content-addressed
+   values ("Module-scope state"). A bench (`pnpm --filter @kiwi/engine-wasm
    bench:memory`) holds a shard of 100,000 atoms within it at every tool's largest budget.
 
 ## Ports and adapters
@@ -489,7 +495,7 @@ complete when it passes every suite.
 | --- | --- | --- | --- |
 | `BlobStore` | immutable content-addressed objects (verified per key family: BLAKE3 or SHA-256); range reads; conditional put; list by prefix; delete for GC | R2 | filesystem or S3 |
 | `ShardHost` | addressable single-threaded shard actors per `(corpus, shard)`: query phases, hydrate, memtable ingest, audit batch append | Durable Object `ShardDO` (SQLite) | in-process actors, one SQLite file per shard |
-| `CorpusCoordinator` | write lease, pointer CAS with lineage (naming the governance's hash), commit → manifest, lint state, feedback and knowledge gaps, token hashes, deny-list, single-use claims (replay guards), audit anchors, audit notes | Durable Object `CorpusDO` | SQLite |
+| `CorpusCoordinator` | write lease, pointer CAS with lineage (naming the governance's hash), commit → manifest, lint state, feedback and knowledge gaps, token hashes, deny-list, a request's session (pointer, token and denied caller subjects in one call), single-use claims (replay guards), audit anchors, audit notes | Durable Object `CorpusDO` | SQLite |
 | `JobRunner` | durable, idempotent jobs by id with retried steps; step outputs are hashes and keys | Workflows | SQLite job table and a worker loop |
 | `EventBus` | at-least-once topics with one consumer per destination | Queues | SQLite outbox |
 | `Scheduler` | periodic ticks | cron triggers | intervals |
@@ -553,7 +559,19 @@ How the ports are built:
   schemas (call chains rooted at `z` imported from `zod`); and calls of module-local arrow
   functions whose body is such an expression. Static class fields are `readonly` and
   immutable, and static blocks are refused. Anything else (`new`, other calls, IIFEs,
-  `Object.create`, bare literals) lives on an instance.
+  `Object.create`, bare literals) lives on an instance. One exception: `new
+  ImmutableCache(...)` of `@kiwi/ports`, which the Worker's module (`main.ts`) makes once
+  so the isolate keeps what it derived from content-addressed inputs across requests:
+  parsed governance (by the hash the pointer names), manifests' bytes (by id, checked once),
+  callers' views and plugins' classes (by both manifests' ids and every field of the
+  identity). It stays safe where a mutable module value would not: a value is a pure
+  function of the inputs its key names, so a hit is what computing it again would give, for
+  any request, corpus or caller; values are frozen (bytes copied out), failures are not
+  kept, and the cache is bounded in bytes (16 MiB by default) and dropped with the isolate,
+  so a new release never reads an older one's values. Every key is content-addressed, so
+  no corpus or caller reads another's values. Anything that can change (the pointer,
+  tokens, the deny-list) is read fresh on every request: the coordinator answers it in one
+  call (`session`).
 
 Cloudflare-specific notes:
 
@@ -745,7 +763,10 @@ Three streams, three open standards, never mixed:
 
 - **Audit records**: principal, client, credential, tool, returned sections, snapshot,
   `call`, chain hash. The server appends one record per call to its corpus's audit shard
-  (shard 0) and anchors the batch before answering; product events are records of the same
+  (shard 0), which keeps it durably before the call is answered, and anchors the batch
+  right after, in the background (`AuditLog.record`): the next append anchors any batch
+  whose anchoring was lost first (the coordinator answers `gap`), and so does the minute's
+  flush, which moves only anchored batches; product events are records of the same
   chain. A batch's `seq` is what a replay starts from: anchored batches are archived as
   NDJSON (`telemetry/<corpus>/<shard>/<seq>.ndjson`), published as CloudEvents whose `id` is
   the record's SHA-256 (with `kiwiseq` and `kiwicorpus`), then trimmed from the shard. Shards append hash-chained batches; the corpus coordinator anchors

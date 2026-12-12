@@ -25,8 +25,11 @@ import {
   utf8,
   type JsonValue,
   type EventConsumer,
+  type CorpusClient,
   type ScheduledTask,
+  type Session,
   type Telemetry,
+  type TokenRecord,
 } from "@kiwi/ports";
 import { createMcpHandler, type McpServer } from "@modelcontextprotocol/server";
 import type { JWK } from "jose";
@@ -52,6 +55,7 @@ import type { CallContext } from "./mcp/calls.js";
 import { buildMcpServer } from "./mcp/server.js";
 import { Runtime, type ServerDeps } from "./runtime.js";
 import type { ServedSnapshot } from "./snapshots.js";
+import { ServerTimings, TimingTelemetry } from "./telemetry/timing.js";
 import { WebhookConsumer } from "./telemetry/webhooks.js";
 
 /** The parts of an execution context the server uses (Workers' `ExecutionContext` has them). */
@@ -87,6 +91,25 @@ export const OAUTH_LIFETIMES = Object.freeze({
 interface ProviderEnv {
   OAUTH_KV: ServerDeps["oauthKV"];
   OAUTH_PROVIDER?: OAuthHelpers;
+}
+
+/**
+ * What an MCP request read of the coordinator in its one round trip ({@link Session}), and
+ * the bearer token it presented then, so the token is verified and the caller's subjects
+ * checked against the deny-list without asking again.
+ */
+interface RequestSession {
+  readonly bearer: string | null;
+  readonly session: Session;
+}
+
+/**
+ * One request's telemetry: the server's, or with `KIWI_SERVER_TIMING` the same with every
+ * span timed into the request's {@link ServerTimings}.
+ */
+interface RequestTrace {
+  readonly telemetry: Telemetry;
+  readonly timings: ServerTimings | null;
 }
 
 interface ApiContext extends RequestContext {
@@ -125,17 +148,36 @@ export class KiwiServer {
 
   async fetch(request: Request, context: RequestContext): Promise<Response> {
     const url = new URL(request.url);
-    const telemetry = this.#deps.telemetry;
+    const timings = this.runtime.config.serverTiming ? new ServerTimings(this.#deps.clock) : null;
+    const trace: RequestTrace = {
+      telemetry:
+        timings === null
+          ? this.#deps.telemetry
+          : new TimingTelemetry(this.#deps.telemetry, timings),
+      timings,
+    };
+    const telemetry = trace.telemetry;
     try {
-      return await telemetry.span(
+      const response = await telemetry.span(
         "kiwi.http",
         { "http.request.method": request.method, "url.path": url.pathname },
         async (span) => {
-          const response = await this.#route(request, url, context);
+          const response = await this.#route(request, url, context, trace);
           span.setAttributes({ "http.response.status_code": response.status });
-          return response;
+          // With server timing the body is read whole inside the span, so the header can
+          // name every phase of the answer.
+          return timings === null ? response : withTimings(response, timings, true);
         },
       );
+      if (timings === null) {
+        return response;
+      }
+      const cache = this.runtime.cache.stats;
+      timings.note(
+        "kiwi.cache",
+        `hits ${cache.hits} misses ${cache.misses} entries ${cache.entries} bytes ${cache.bytes}`,
+      );
+      return withTimings(response, timings, false);
     } catch (error) {
       telemetry.log("error", "request failed", { "exception.message": errorMessage(error) });
       return json({ error: "server_error" }, 500);
@@ -149,7 +191,12 @@ export class KiwiServer {
     return this.#deps.admit === undefined || (await this.#deps.admit(key));
   }
 
-  async #route(request: Request, url: URL, context: RequestContext): Promise<Response> {
+  async #route(
+    request: Request,
+    url: URL,
+    context: RequestContext,
+    trace: RequestTrace,
+  ): Promise<Response> {
     if (url.pathname !== PATHS.mcp && url.pathname !== PATHS.health) {
       const address =
         request.headers.get("cf-connecting-ip") ??
@@ -167,22 +214,53 @@ export class KiwiServer {
       case PATHS.verify:
         return this.#verify(request);
     }
-    const snapshot = await this.runtime.snapshots.current(this.runtime.config.corpus);
+    const corpus = this.runtime.config.corpus;
+    const session =
+      url.pathname === PATHS.mcp
+        ? await trace.telemetry.span("kiwi.session", {}, () => this.#session(request))
+        : null;
+    const snapshot = await trace.telemetry.span("kiwi.snapshot", {}, () =>
+      session === null
+        ? this.runtime.snapshots.current(corpus, trace.telemetry)
+        : session.session.pointer === null
+          ? Promise.resolve(null)
+          : this.runtime.snapshots.at(corpus, session.session.pointer, trace.telemetry),
+    );
     if (url.pathname.startsWith(PATHS.ingest)) {
       return this.#ingest(request, url, snapshot);
     }
-    const provider = new OAuthProvider<ProviderEnv>(this.#providerOptions(snapshot));
+    const provider = new OAuthProvider<ProviderEnv>(
+      this.#providerOptions(snapshot, trace, session),
+    );
     const ctx: ApiContext = { waitUntil: (promise) => context.waitUntil(promise) };
     return provider.fetch(request, { OAUTH_KV: this.#deps.oauthKV }, ctx as never);
   }
 
-  #providerOptions(snapshot: ServedSnapshot | null): OAuthProviderOptions<ProviderEnv> {
+  /**
+   * The coordinator's part of an MCP request in one round trip: the served pointer, the
+   * presented Kiwi token verified (an OAuth access token is the OAuth library's to read),
+   * and the caller subjects denied now.
+   */
+  async #session(request: Request): Promise<RequestSession> {
+    const bearer = /^Bearer[\t ]+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
+    const parsed = bearer === undefined ? null : parseToken(bearer);
+    const session = await this.runtime.coordinator.session(
+      parsed === null ? null : { id: parsed.id, secretHash: parsed.secretHash },
+    );
+    return { bearer: parsed === null ? null : (bearer ?? null), session };
+  }
+
+  #providerOptions(
+    snapshot: ServedSnapshot | null,
+    trace: RequestTrace | null,
+    session: RequestSession | null = null,
+  ): OAuthProviderOptions<ProviderEnv> {
     const { config } = this.runtime;
     return {
       apiRoute: PATHS.mcp,
       apiHandler: {
         fetch: (request: Request, env: ProviderEnv, ctx: ApiContext) =>
-          this.#mcp(request, env, ctx, snapshot),
+          this.#mcp(request, env, ctx, snapshot, trace ?? this.#untraced(), session),
       },
       defaultHandler: {
         fetch: (request: Request, env: ProviderEnv) => this.#default(request, env, snapshot),
@@ -200,7 +278,15 @@ export class KiwiServer {
       accessTokenTTL: OAUTH_LIFETIMES.accessTokenSeconds,
       refreshTokenTTL: OAUTH_LIFETIMES.refreshTokenSeconds,
       refreshTokenIdleTTL: OAUTH_LIFETIMES.refreshIdleSeconds,
-      resolveExternalToken: ({ token }) => this.#kiwiToken(token),
+      resolveExternalToken: async ({ token }) => {
+        if (session !== null && session.bearer === token) {
+          // The session verified this very token already.
+          return session.session.token === null ? null : this.#tokenResult(session.session.token);
+        }
+        return trace === null
+          ? this.#kiwiToken(token)
+          : trace.telemetry.span("kiwi.token", {}, () => this.#kiwiToken(token));
+      },
       tokenExchangeCallback: (options) => this.#onTokenExchange(options),
       onError: ({ code, status, internal }) => {
         this.#deps.telemetry.log(status >= 500 ? "error" : "info", "oauth error", {
@@ -212,6 +298,10 @@ export class KiwiServer {
     } as OAuthProviderOptions<ProviderEnv>;
   }
 
+  #untraced(): RequestTrace {
+    return { telemetry: this.#deps.telemetry, timings: null };
+  }
+
   // --- Credentials. -----------------------------------------------------------------------
 
   /** A Kiwi token presented as a bearer token: accepted only when this deployment issued it. */
@@ -221,9 +311,11 @@ export class KiwiServer {
       return null;
     }
     const record = await this.runtime.coordinator.verifyToken(parsed.id, parsed.secretHash);
-    if (record === null) {
-      return null;
-    }
+    return record === null ? null : this.#tokenResult(record);
+  }
+
+  /** What the OAuth library takes of a verified Kiwi token. */
+  #tokenResult(record: TokenRecord): ResolveExternalTokenResult {
     const props: TokenProps = {
       v: 1,
       kind: "token",
@@ -284,6 +376,8 @@ export class KiwiServer {
     env: ProviderEnv,
     ctx: ApiContext,
     snapshot: ServedSnapshot | null,
+    trace: RequestTrace,
+    session: RequestSession | null,
   ): Promise<Response> {
     if (snapshot === null) {
       return json(
@@ -295,18 +389,20 @@ export class KiwiServer {
     const token = tokenPropsSchema.safeParse(ctx.props);
     let caller: Caller;
     try {
-      caller = await resolveCaller(
-        ctx.props,
-        {
-          scopes: token.success ? token.data.scopes : (ctx.auth?.scope ?? []),
-          clientId: ctx.auth?.clientId ?? null,
-          grantId: token.success ? null : grantIdOf(ctx.auth?.token ?? ""),
-          grantEndsAt: token.success
-            ? null
-            : this.#deps.clock.now() + OAUTH_LIFETIMES.refreshTokenSeconds * 1000,
-        },
-        snapshot.governance.directory,
-        this.runtime.coordinator,
+      caller = await trace.telemetry.span("kiwi.caller", {}, () =>
+        resolveCaller(
+          ctx.props,
+          {
+            scopes: token.success ? token.data.scopes : (ctx.auth?.scope ?? []),
+            clientId: ctx.auth?.clientId ?? null,
+            grantId: token.success ? null : grantIdOf(ctx.auth?.token ?? ""),
+            grantEndsAt: token.success
+              ? null
+              : this.#deps.clock.now() + OAUTH_LIFETIMES.refreshTokenSeconds * 1000,
+          },
+          snapshot.governance.directory,
+          deniedBy(session, this.runtime.coordinator),
+        ),
       );
     } catch (error) {
       if (error instanceof CallerRefused) {
@@ -316,10 +412,15 @@ export class KiwiServer {
       }
       throw error;
     }
-    if (!(await this.#admit(`principal:${caller.principal.id}`))) {
+    const admitted = await trace.telemetry.span("kiwi.admit", {}, () =>
+      this.#admit(`principal:${caller.principal.id}`),
+    );
+    if (!admitted) {
       return json({ error: "rate_limited" }, 429, { "retry-after": "60" });
     }
-    const telemetry = await this.runtime.telemetryFor(snapshot.settings);
+    const configured = await this.runtime.telemetryFor(snapshot.settings);
+    const telemetry =
+      trace.timings === null ? configured : new TimingTelemetry(configured, trace.timings);
     const context: CallContext = {
       runtime: this.runtime,
       caller,
@@ -665,7 +766,7 @@ export class KiwiServer {
         name: "kiwi.oauth.purge",
         periodMinutes: 60,
         run: async () => {
-          const provider = new OAuthProvider<ProviderEnv>(this.#providerOptions(null));
+          const provider = new OAuthProvider<ProviderEnv>(this.#providerOptions(null, null));
           await provider.purgeExpiredData({ OAUTH_KV: this.#deps.oauthKV }, { batchSize: 100 });
         },
       },
@@ -759,5 +860,51 @@ function sdkLogger(telemetry: Telemetry): {
   return {
     debug: (...args) => telemetry.log("debug", args.map(String).join(" ")),
     warn: (...args) => telemetry.log("warn", args.map(String).join(" ")),
+  };
+}
+
+/**
+ * The response with its `Server-Timing` header. Inside the request's span (`whole`) the body
+ * is read to its end, so the phases of a streamed MCP answer are all counted; outside it the
+ * header is set on the body already read.
+ */
+async function withTimings(
+  response: Response,
+  timings: ServerTimings,
+  whole: boolean,
+): Promise<Response> {
+  if (whole) {
+    const body = response.body === null ? null : await response.arrayBuffer();
+    return new Response(body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  }
+  const headers = new Headers(response.headers);
+  headers.set("server-timing", timings.header());
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/**
+ * The deny-list as the request's session read it: the subjects among `subjects` denied
+ * then, exactly what the coordinator's `denied` answers; asked of it when the session
+ * listed none (more were denied than a session lists) or there is no session.
+ */
+function deniedBy(
+  session: RequestSession | null,
+  coordinator: CorpusClient,
+): Pick<CorpusClient, "denied"> {
+  const listed = session?.session.denied ?? null;
+  if (listed === null) {
+    return coordinator;
+  }
+  const denied = new Set(listed);
+  return {
+    denied: async (subjects) => subjects.filter((subject) => denied.has(subject)),
   };
 }

@@ -220,6 +220,7 @@ The deployment's own configuration: on Cloudflare, the Worker's `vars` and secre
 | `KIWI_REPOSITORY` | The knowledge repository, `owner/name`: builds, PR checks and proposals need it. |
 | `KIWI_BRANCH` | The branch whose head is served (default `main`). |
 | `KIWI_SHARDS` | Shards each corpus spreads its segments over, 1 to 64 (default 1): builds activate and queries read by it. |
+| `KIWI_SERVER_TIMING` | `on` adds a `Server-Timing` header to every response: each phase of the request (the coordinator's session, governance, the snapshots, each round's shard and embedder calls, the audit append) with its milliseconds and count, and the cache's hits and misses. It names phases only, never a principal or a query; MCP answers are then sent whole rather than streamed. Default `off`. |
 | `KIWI_JURISDICTION` | Cloudflare: `eu`, `us` or `fedramp` creates every Kiwi Durable Object in that jurisdiction; unset or empty for none. Any other value fails every request. Set it before the first deploy with the same `jurisdiction` on the `KIWI_BLOBS` bucket and the `KIWI_JOBS` Workflow; the bucket and each coordinator record it, and a coordinator refuses to serve when it changes. |
 | `KIWI_WORKERS_AI` | Cloudflare, with a jurisdiction: `on` keeps Workers AI, which is otherwise off. |
 
@@ -383,7 +384,9 @@ Every call writes one record to its corpus's audit chain; product events are rec
 the same chain. Records are compact JSON, and an optional field is left out when empty,
 so a record hashes the same whichever of them it carries. Batches of records are
 hash-chained in the corpus's audit shard and their Merkle roots anchored by the corpus
-coordinator before the call is answered; anchored batches are archived as NDJSON under
+coordinator: a call's record is kept by the shard before the call is answered, and its
+batch anchored right after (by the next append or the minute's flush when that is lost;
+nothing leaves the shard unanchored); anchored batches are archived as NDJSON under
 `telemetry/<corpus>/<shard>/<seq>.ndjson` in the blob store and published to the
 destinations, each record as a CloudEvent whose `id` is the record's SHA-256, with
 `kiwiseq` (the batch, which a replay starts from) and `kiwicorpus`.

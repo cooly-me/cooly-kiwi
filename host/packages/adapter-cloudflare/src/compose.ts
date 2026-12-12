@@ -5,6 +5,7 @@ import {
   SystemClock,
   deadLettersToBlobStore,
   type Embedder,
+  type ImmutableCache,
   type Reranker,
 } from "@kiwi/ports";
 import {
@@ -47,6 +48,12 @@ export interface WorkerComposition {
   readonly module: WebAssembly.Module;
   /** The precompiled query module (`@kiwi/engine-wasm/kiwi_query.wasm`): shards and queries. */
   readonly queryModule: WebAssembly.Module;
+  /**
+   * The isolate's cache of content-addressed values (`main.ts` makes it at module scope,
+   * the one module-scope value the deployment keeps): parsed governance, manifests, views.
+   * Without it each invocation keeps its own.
+   */
+  readonly cache?: ImmutableCache;
   /** The most live vectors one exact dense scan of a shard reads (the engine's default if unset). */
   readonly denseCap?: number;
   /** Replacements for tests: the forge, outbound HTTP to GitHub, the embedder, the reranker. */
@@ -133,6 +140,7 @@ export function wasmWorkerComponents(
   );
   const query = new ShardQueries({
     engine,
+    ...(composition.cache === undefined ? {} : { cache: composition.cache }),
     plugins: () => {
       const reranker =
         composition.reranker !== undefined
@@ -156,6 +164,7 @@ export function wasmWorkerComponents(
     ingest: orchestration.ingest,
     signals: orchestration.signals,
     jobs: orchestration.jobs,
+    ...(composition.cache === undefined ? {} : { cache: composition.cache }),
     shardEngines: new WasmShardEngines(
       composition.queryModule,
       composition.denseCap === undefined ? {} : { denseCap: composition.denseCap },

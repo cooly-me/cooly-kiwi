@@ -40,8 +40,10 @@ import { WorkersTelemetry } from "./telemetry.js";
  * });
  * ```
  *
- * Everything is built per invocation from the bindings: there is no module state, and what
- * must be shared lives in Durable Objects, R2 and KV.
+ * Everything is built per invocation from the bindings, and what must be shared lives in
+ * Durable Objects, R2 and KV. The one value the module keeps is its `ImmutableCache` of
+ * content-addressed values (`cache` in `WorkerComposition`), which spares a warm
+ * isolate the blob reads and the parsing a request would otherwise repeat.
  */
 
 /** The components of a deployment on Workers, with the engine its shards open. */

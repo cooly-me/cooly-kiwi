@@ -407,8 +407,10 @@ channel, which tool and snapshot; how the call ended (`ok`, `refused`, `failed` 
 withheld, the tokens of the answer and the budget applied. What the caller asked for is
 recorded only with `[telemetry] record_requests`, since query text can itself be
 confidential. A record never holds content. The server appends the record to the
-corpus's audit shard and the coordinator anchors the batch's Merkle root, hash-chained
-to the previous batch, before the call is answered; anchored batches are archived as
+corpus's audit shard, which keeps it durably before the call is answered, and the
+coordinator anchors the batch's Merkle root, hash-chained to the previous batch, right
+after (a lost anchoring is caught up by the next append or the minute's flush, and no
+batch leaves the shard unanchored); anchored batches are archived as
 NDJSON in the blob store and delivered to the destinations `kiwi.toml` names as
 CloudEvents signed per Standard Webhooks. A refusal's or failure's cause (`note`), which
 may concern content the caller cannot see, stays with the coordinator.
