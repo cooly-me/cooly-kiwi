@@ -5,6 +5,20 @@ before 1.0, a minor version may break compatibility, and its section says how to
 
 ## [Unreleased]
 
+### Changed
+
+- **Search ranking for several queries.** Fusion runs in two levels: each query ranks what
+  its own tiers found, then the queries' rankings are fused by reciprocal rank with a `k` of
+  5, so one query's clear first answer is no longer buried by atoms every query matches
+  weakly. Each list is credited to the same depth whatever the `limit`, so a larger limit
+  adds results after the same order. A query's glossary expansions count as one list at half
+  weight, so an alias that is an everyday word no longer fills the answer, and a query that
+  is only an alias is still searched; what a whole query names by id, path or document title
+  leads. `rrf_k` and `approved_boost` now apply within each query.
+- **BM25F.** A query term's counts in an atom's fields are summed before one saturation, with
+  one idf for the term, so a long section holding every word of a query outranks a short one
+  whose title holds one of them.
+
 ### Fixed
 
 - **Changing the embedder of a running deployment takes effect without a commit.** The
@@ -15,6 +29,10 @@ before 1.0, a minor version may break compatibility, and its section says how to
   that made them, so turning the embedder off or changing its model answers lexically until
   then, never mixing two models' vectors. The reranker keeps nothing in a snapshot and was not
   affected. No step is needed to upgrade.
+- `kiwi bench --principals` is read: each principal must read its `must_see` ids and none of
+  its `must_not_see`, no ranked or literal search answers it with a canary word of a section
+  it may not read, and a literal search finds the canaries of sections it may read. A leak or
+  a denied read fails the run and is reported per principal.
 
 ## [0.3.0]
 
