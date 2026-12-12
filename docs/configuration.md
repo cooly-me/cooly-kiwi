@@ -421,7 +421,10 @@ carry `warnings` where they apply (`review_overdue`, `unapproved`, `deprecated`,
 A refused call is a tool error whose text says why and what to do, with `structuredContent`
 `{"error": <reason>, "message": <text>}`: for example `no_snapshot` (nothing is built yet),
 `insufficient_scope`, `not_enabled` (no proposals without a forge), `unknown_principal` (a
-stdio session's principal is not in the served `principals.yaml`).
+stdio session's principal is not in the served `principals.yaml`). Before the first snapshot,
+HTTP has no governance to resolve a credential against, so `/mcp` answers the usual `401`
+challenge; an accepted request while no snapshot is served gets `503` with
+`{"error": "no_snapshot", "message": …}`, the same code a stdio call is refused with.
 
 ### kiwi_map
 

@@ -441,11 +441,12 @@ export class KiwiServer {
     trace: RequestTrace,
     session: RequestSession | null,
   ): Promise<Response> {
+    // Before the first snapshot no credential resolves (governance names who may sign in), so
+    // this answers only a request accepted without one being served: the stdio refusal's code.
     if (snapshot === null) {
-      return json(
-        { error: "not_built", message: "The knowledge base has not been built yet." },
-        503,
-      );
+      return json({ error: "no_snapshot", message: noSnapshot(this.runtime.config).message }, 503, {
+        "retry-after": "60",
+      });
     }
     // A Kiwi token carries its scopes in its props; an OAuth token's are the grant's.
     const token = tokenPropsSchema.safeParse(ctx.props);

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { FORGE_SECRETS, TELEMETRY_DELIVERY, readConfig } from "@kiwi/server";
 import template from "../../../../wrangler.jsonc?raw";
 import testConfig from "./wrangler.jsonc?raw";
-import { kiwiCrons, type KiwiEnv } from "../src/index.js";
+import { kiwiCrons, workerConfig, type KiwiEnv } from "../src/index.js";
 import { components } from "./worker.js";
 
 /** Reads JSONC: drops comments and trailing commas. */
@@ -74,6 +74,9 @@ describe("the deployment's Worker configuration (wrangler.jsonc at the repositor
     // No jurisdiction on the button's form: it is chosen with the bucket, before the first deploy.
     expect(vars.KIWI_JURISDICTION).toBeUndefined();
     expect(() => readConfig(vars)).not.toThrow();
+    // A local repository is the Node server's alone; a Worker refuses it at configuration.
+    expect(() => workerConfig(vars)).not.toThrow();
+    expect(() => workerConfig({ ...vars, KIWI_SOURCE: "/srv/kb" })).toThrow(/only the Node server/);
     // Every binding names a resource or nothing, so the button provisions it.
     expect(config.kv_namespaces).toEqual([{ binding: "KIWI_OAUTH_KV" }]);
   });

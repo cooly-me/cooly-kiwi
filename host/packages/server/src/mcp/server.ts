@@ -298,8 +298,8 @@ function build(session: McpSession, follows: boolean): SessionServer {
           if (config.source !== null) {
             throw new ToolRefusal(
               "not_enabled",
-              `Proposals are off: this server serves the local repository ${config.source}. ` +
-                "Edit and commit there; Kiwi serves the new commit.",
+              "Proposals are off: this server serves a local Git repository without GitHub. " +
+                "Edit and commit in that repository; Kiwi serves the new commit.",
             );
           }
           if (proposals === null || config.forge.kind === "none") {
@@ -414,13 +414,11 @@ function build(session: McpSession, follows: boolean): SessionServer {
       },
       (args) =>
         withContext((context) =>
-          runCall(context, "kiwi_admin", (call, telemetry) => {
-            // A session's caller is resolved on every call: one no longer an admin is refused.
-            if (!administers(context)) {
-              throw new ToolRefusal("not_admin", "kiwi_admin is for the deployment's admins.");
-            }
-            return adminTool(context, args, () => callScope(context, call, telemetry));
-          }),
+          // A session's caller is resolved on every call; `adminTool` refuses one no longer an
+          // admin (`not_admin`).
+          runCall(context, "kiwi_admin", (call, telemetry) =>
+            adminTool(context, args, () => callScope(context, call, telemetry)),
+          ),
         ),
     );
     // Registered before the session connects, so hiding it notifies nobody.

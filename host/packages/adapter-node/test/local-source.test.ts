@@ -11,7 +11,13 @@ import { afterAll, describe, expect, it } from "vitest";
 // @ts-expect-error -- the build script is plain JavaScript.
 import { bundle } from "../build.mjs";
 import { UsageError, localSource } from "../src/cli.js";
-import { GitRepository, LocalSourceError } from "../src/git-source.js";
+import {
+  ARCHIVE_BATCH_FILES,
+  GitRepository,
+  LocalSourceError,
+  gitEnvironment,
+  openFailure,
+} from "../src/git-source.js";
 import { wasmNodeComponents } from "../src/main.js";
 import { KiwiNode } from "../src/serve.js";
 
@@ -159,6 +165,60 @@ describe("a local repository as the source", () => {
     expect((await source.compare("0".repeat(40), second)).status).toBe("diverged");
   });
 
+  it("says why a repository cannot be served", async () => {
+    const bare = join(root, "bare.git");
+    git(root, "init", "-q", "--bare", bare);
+    await expect(GitRepository.open(bare)).rejects.toThrow(/is a bare repository/);
+    expect(openFailure("/srv/kb", "fatal: detected dubious ownership in repository").message).toBe(
+      "git refuses /srv/kb: another user owns it. If you trust it, run " +
+        "git config --global --add safe.directory /srv/kb",
+    );
+    expect(openFailure("/srv/kb", "fatal: not a git repository").message).toContain("git init");
+  });
+
+  it("runs git on the served repository whatever GIT_* variables the process inherits", async () => {
+    const dir = repository("env");
+    const other = repository("elsewhere", { "other.md": "# Other\n" });
+    expect(gitEnvironment({ GIT_DIR: "/x", GIT_INDEX_FILE: "/y", PATH: "/bin" })).toEqual({
+      PATH: "/bin",
+      LC_ALL: "C",
+    });
+    const head = git(dir, "rev-parse", "HEAD");
+    const saved = process.env.GIT_DIR;
+    process.env.GIT_DIR = join(other, ".git");
+    try {
+      const source = await GitRepository.open(dir);
+      expect(await source.head()).toBe(head);
+    } finally {
+      if (saved === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = saved;
+    }
+  });
+
+  it("reads archives in bounded batches, and refuses a blob larger than a document", async () => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < ARCHIVE_BATCH_FILES * 2 + 3; i++) {
+      files[`notes/n${i}.md`] = `# Note ${i}\n`;
+    }
+    files["huge.md"] = `# Huge\n${"x".repeat(10 * 1024 * 1024)}\n`;
+    const dir = repository("batches", files);
+    const source = await GitRepository.open(dir);
+    const head = (await source.head()) ?? "";
+    const read: string[] = [];
+    for await (const file of source.archive(head, (path) => path.endsWith(".md"))) {
+      read.push(file.path);
+    }
+    // Every note, in batches; the oversized file is left for `blob`, which refuses it.
+    expect(read.filter((path) => path.startsWith("notes/"))).toHaveLength(
+      ARCHIVE_BATCH_FILES * 2 + 3,
+    );
+    expect(read).not.toContain("huge.md");
+    const huge = (await source.tree((await source.commit(head)).tree)).find(
+      (entry) => entry.path === "huge.md",
+    );
+    await expect(source.blob(huge?.sha ?? "")).rejects.toThrow(/larger than a document/);
+  });
+
   it("defaults the data directory and origin, and takes one way to name it", () => {
     const local = localSource({}, "/srv/kb", 8787);
     expect(local?.env).toMatchObject({
@@ -190,7 +250,9 @@ describe("a local repository as the source", () => {
     expect((await session.initialize()).result?.serverInfo).toMatchObject({ name: "kiwi" });
     const before = await session.tool("kiwi_search", { queries: ["agents"] });
     expect(before.structured).toMatchObject({ error: "no_snapshot" });
-    expect(before.text).toContain(dir);
+    // It names the local repository, never the server's path to it.
+    expect(before.text).toContain("local repository");
+    expect(before.text).not.toContain(dir);
     // A session the node serves over stdio is told when its tool list changes: Ada
     // administers through `cli`, which the first snapshot reveals, before she calls anything.
     const input = new PassThrough();
@@ -241,6 +303,7 @@ describe("a local repository as the source", () => {
       title: "test",
     });
     expect(propose.structured).toMatchObject({ error: "not_enabled" });
+    expect(propose.text).not.toContain(dir);
     // A new commit is built and served to the same session.
     const next = commit(dir, { "notes.md": "# Notes\n\nA zyxwv note.\n" }, "notes");
     const rebuilt = await servedAt(session, next, "kiwi_search", { queries: ["zyxwv"] });

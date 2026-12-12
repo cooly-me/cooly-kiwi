@@ -1,5 +1,29 @@
 import type { ArchiveFile } from "./archive.js";
-import type { Commit, Comparison, TreeEntry } from "./forge.js";
+
+/** The largest blob a build reads as a document, from any source; a larger one fails the build. */
+export const DOCUMENT_MAX_BYTES = 10 * 1024 * 1024;
+
+export interface TreeEntry {
+  readonly path: string;
+  readonly sha: string;
+  readonly type: "blob" | "tree" | "commit";
+  readonly mode: string;
+}
+
+export interface Commit {
+  readonly sha: string;
+  readonly tree: string;
+  readonly parents: readonly string[];
+}
+
+export type CompareStatus = "ahead" | "behind" | "identical" | "diverged";
+
+export interface Comparison {
+  readonly status: CompareStatus;
+  /** The commits from `base` (excluded) to `head`, oldest first (GitHub lists at most 250). */
+  readonly commits: readonly string[];
+  readonly files: readonly string[];
+}
 
 /**
  * What a build reads of the knowledge repository: commits, trees and blobs by their Git

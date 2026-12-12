@@ -18,7 +18,8 @@ before 1.0, a minor version may break compatibility, and its section says how to
   file: its checked-out commit is built on start and rebuilt whenever it changes, pinned to
   the commit like a GitHub build. Builds read the repository through a new
   `RepositorySource`, GitHub's REST API or `git`. Proposals, pull-request checks and GitHub
-  sign-in are off in this mode, and `kiwi_propose` says so. One command gives Claude Code a
+  sign-in are off in this mode, and `kiwi_propose` says so. A Cloudflare Worker refuses
+  `KIWI_SOURCE` when it reads its configuration. One command gives Claude Code a
   knowledge base on your machine:
   `claude mcp add kiwi-local -- npx -y <cooly-kiwi.tgz> serve --stdio --corpus "$PWD" --principal <login>`.
 - **Typed refusals.** A refused tool call carries `structuredContent`
@@ -47,7 +48,9 @@ before 1.0, a minor version may break compatibility, and its section says how to
   follows new commits, and a principal the served governance does not list is refused per
   call (`unknown_principal`) rather than failing the session. Its tool list lists
   `kiwi_admin` while the principal administers, as over HTTP, and the client is sent
-  `notifications/tools/list_changed` when a snapshot changes that.
+  `notifications/tools/list_changed` when a snapshot changes that. Over HTTP, a request accepted
+  while no snapshot is served answers `503` with the same code, `no_snapshot` (it was
+  `not_built`).
 - **Changing the embedder of a running deployment takes effect without a commit.** The
   reconcile tick compares the embedder the served snapshot was built with to the
   deployment's (`KIWI_EMBEDDER` turned on, off or to another model) and backfills the

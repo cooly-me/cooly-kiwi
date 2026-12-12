@@ -120,10 +120,10 @@ export function noSnapshot(config: DeploymentConfig): ToolRefusal {
   let how: string;
   if (config.source !== null) {
     how =
-      `Kiwi builds the commit checked out in ${config.source} when it starts and whenever ` +
-      "that commit changes; the first build is not published yet, so try again in a " +
-      "moment. Only committed files are served: a repository without a commit has nothing " +
-      "to build.";
+      "Kiwi builds the commit checked out in the local repository it serves when it starts " +
+      "and whenever that commit changes; the first build is not published yet, so try again " +
+      "in a moment. Only committed files are served: a repository without a commit has " +
+      "nothing to build.";
   } else if (config.forge.kind === "none" || config.repository === null) {
     how =
       "This deployment has no repository to build from: register it with `kiwi connect` " +

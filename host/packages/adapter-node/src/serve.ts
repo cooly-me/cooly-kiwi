@@ -108,12 +108,14 @@ export class KiwiNode {
   readonly server: KiwiServer;
   readonly #sessions = new Set<SessionServer>();
   #refreshing: NodeJS.Timeout | null = null;
+  #refreshRun: Promise<void> | null = null;
   /** The local repository served (`KIWI_SOURCE`), which builds read instead of GitHub. */
   readonly source: GitRepository | null;
   readonly #scheduler: IntervalScheduler;
   readonly #pending = new Set<Promise<unknown>>();
   #governance: string | null = null;
   #watching: NodeJS.Timeout | null = null;
+  #looking: Promise<void> | null = null;
   #watched = false;
 
   private constructor(options: KiwiNodeOptions, source: GitRepository | null) {
@@ -221,7 +223,8 @@ export class KiwiNode {
       await reconcile.run({ task: RECONCILE_TASK, scheduledTime: this.host.clock.now() });
       return head;
     };
-    void look()
+    // `stop` waits for the look in flight, and the reconcile it runs.
+    this.#looking = look()
       .catch((error: unknown) => {
         this.host.telemetry.log("error", "the local repository could not be built", {
           "exception.message": errorMessage(error),
@@ -229,6 +232,7 @@ export class KiwiNode {
         return built;
       })
       .then((next) => {
+        this.#looking = null;
         if (!this.#watched) {
           return;
         }
@@ -369,13 +373,14 @@ export class KiwiNode {
       return;
     }
     this.#refreshing = setTimeout(() => {
-      void Promise.all([...this.#sessions].map((session) => session.refresh()))
+      this.#refreshRun = Promise.all([...this.#sessions].map((session) => session.refresh()))
         .catch((error: unknown) =>
           this.host.telemetry.log("warn", "a stdio session was not refreshed", {
             "exception.message": errorMessage(error),
           }),
         )
-        .finally(() => {
+        .then(() => {
+          this.#refreshRun = null;
           this.#refreshing = null;
           this.#refreshSessions();
         });
@@ -394,6 +399,7 @@ export class KiwiNode {
       clearTimeout(this.#watching);
       this.#watching = null;
     }
+    await Promise.all([this.#looking, this.#refreshRun]);
     this.#scheduler.stop();
     await this.idle();
     await this.server.runtime.flushTelemetry();
