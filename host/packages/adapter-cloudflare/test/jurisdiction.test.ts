@@ -3,11 +3,12 @@ import { describe, expect, it } from "vitest";
 import {
   JurisdictionError,
   jurisdictionOf,
+  locationHintOf,
   residentEnv,
   workerServer,
   type KiwiEnv,
 } from "../src/index.js";
-import { components } from "./worker.js";
+import { buildComponents, components } from "./worker.js";
 
 /**
  * A namespace that records the jurisdiction it is restricted to and answers with the real
@@ -76,5 +77,73 @@ describe("the deployment's jurisdiction", () => {
     expect(restricted).toContain("corpus:fedramp");
     expect(restricted).toContain("jobs:fedramp");
     expect(restricted).toContain("gate:fedramp");
+  });
+});
+
+/** A namespace that records the location hint of every stub it makes, over the real one. */
+function recording(name: string, real: DurableObjectNamespace, gets: string[]) {
+  return new Proxy(real, {
+    get(target, property) {
+      if (property === "get") {
+        return (id: DurableObjectId, options?: { locationHint?: string }) => {
+          gets.push(`${name}:${options?.locationHint ?? "none"}`);
+          return target.get(id);
+        };
+      }
+      const value: unknown = Reflect.get(target, property, target);
+      return typeof value === "function" ? (value as () => unknown).bind(target) : value;
+    },
+  });
+}
+
+function hinted(vars: Record<string, string>, gets: string[]): KiwiEnv {
+  const real = env as KiwiEnv;
+  return {
+    ...real,
+    KIWI_SHARD: recording("shard", real.KIWI_SHARD, gets),
+    KIWI_CORPUS: recording("corpus", real.KIWI_CORPUS, gets),
+    KIWI_JOB_INDEX: recording("jobs", real.KIWI_JOB_INDEX, gets),
+    KIWI_AI_GATE: recording("gate", real.KIWI_AI_GATE, gets),
+    KIWI_AI: {} as Ai,
+    ...vars,
+  } as KiwiEnv;
+}
+
+describe("the deployment's location hint", () => {
+  it("creates every Durable Object with it, wherever the stub is made", async () => {
+    const gets: string[] = [];
+    const scoped = hinted({ KIWI_LOCATION_HINT: "apac" }, gets);
+    expect(locationHintOf(scoped)).toBe("apac");
+    // The server's ports (requests, crons, queue consumers) and the components (jobs,
+    // builds, queries, the shards' own engines) each make their stubs.
+    const { ports } = workerServer(components(scoped), scoped);
+    await ports.shards.shard({ corpus: "hinted", shard: 0 }).status();
+    await ports.coordinator.corpus("hinted").head();
+    await ports.jobs.status("hinted/job");
+    const built = buildComponents(scoped).orchestration.context.deps;
+    await built.coordinator.corpus("hinted").head();
+    await built.shards.shard({ corpus: "hinted", shard: 1 }).status();
+    for (const name of ["shard", "corpus", "jobs", "gate"]) {
+      expect(gets.some((get) => get.startsWith(`${name}:`))).toBe(true);
+    }
+    expect(gets.filter((get) => !get.endsWith(":apac"))).toEqual([]);
+  });
+
+  it("is not applied without one, and a jurisdiction wins over it", () => {
+    const gets: string[] = [];
+    const plain = hinted({}, gets);
+    expect(residentEnv(plain)).toBe(plain);
+    const restricted: string[] = [];
+    const scoped = residentEnv(
+      bindings({ KIWI_JURISDICTION: "eu", KIWI_LOCATION_HINT: "apac" }, restricted),
+    );
+    expect(restricted.sort()).toEqual(["corpus:eu", "gate:eu", "jobs:eu", "shard:eu"]);
+    expect(scoped.KIWI_SHARD).toBe((env as KiwiEnv).KIWI_SHARD);
+  });
+
+  it("fails closed on a hint it does not know", () => {
+    expect(() => locationHintOf(hinted({ KIWI_LOCATION_HINT: "moon" }, []))).toThrow(
+      JurisdictionError,
+    );
   });
 });

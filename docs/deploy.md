@@ -115,8 +115,8 @@ sources no release built has no lock for them: build the modules with Rust inste
 What the button cannot do, and you do by hand:
 
 - the **custom domain** (step 3), on a zone of your account;
-- a bucket in a **jurisdiction** (step 2), which must exist before the first deploy that
-  binds it;
+- a bucket in a **location** or a **jurisdiction** (step 2), which must exist before the
+  first deploy that binds it;
 - the **GitHub App** installation (step 4) and the deployment's **key** (step 5,
   `kiwi connect` makes and sets it);
 - the **secrets your governance names** (step 6).
@@ -126,7 +126,27 @@ variables in `wrangler.jsonc`, and run `pnpm run deploy`; wrangler creates what 
 
 ### 2. Choose where data lives (optional)
 
-The jurisdiction is not on the button's form: it is chosen together with a bucket that must
+**Near your readers.** Every request waits on the deployment's Durable Objects (its corpus
+coordinator, its shards) and on its bucket, so they belong together, near the people and
+agents who read the knowledge base. A Durable Object is created near the first request that
+names it, and a new deployment's first requests come from crons, queue consumers and
+Workflow steps that run anywhere, so without a hint its objects can land on different
+continents and every call waits on each of them in turn. Set `KIWI_LOCATION_HINT` to one of
+Cloudflare's location hints (`wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `oc`, `afr`,
+`me`) on the button's form or in `vars`, before the first deploy, and create the bucket in
+the matching location first, naming it in your copy's `wrangler.jsonc`:
+
+```sh
+npx wrangler r2 bucket create kiwi-blobs --location apac
+```
+
+The hint applies only to objects not yet created: an object never moves, so changing it
+later places only objects made afterwards (a new corpus, a new shard). Moving a deployment
+means a new one. A jurisdiction, when set, wins: objects then live in the jurisdiction,
+wherever in it Cloudflare places them. An unknown hint fails every request rather than
+placing anything.
+
+**In a jurisdiction.** The jurisdiction is not on the button's form: it is chosen together with a bucket that must
 exist first, before the first deploy, and set in your copy's `wrangler.jsonc`. Data written
 before is not moved.
 

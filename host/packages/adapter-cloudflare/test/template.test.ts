@@ -61,6 +61,7 @@ describe("the deployment's Worker configuration (wrangler.jsonc at the repositor
       "KIWI_CONNECT_URL",
       "KIWI_REPOSITORY",
       "KIWI_BRANCH",
+      "KIWI_LOCATION_HINT",
     ]);
   });
 

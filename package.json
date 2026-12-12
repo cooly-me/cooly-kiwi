@@ -46,6 +46,9 @@
       "KIWI_BRANCH": {
         "description": "The branch Kiwi serves."
       },
+      "KIWI_LOCATION_HINT": {
+        "description": "Where Kiwi's Durable Objects are created, near the people who read your knowledge base: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `oc`, `afr` or `me`; empty for wherever the first request comes from. Choose it now: objects never move later. Create the R2 bucket in the same location first (docs/deploy.md, \"Choose where data lives\")."
+      },
       "KIWI_BLOBS": {
         "description": "The R2 bucket for segments, manifests and the telemetry archive."
       },
