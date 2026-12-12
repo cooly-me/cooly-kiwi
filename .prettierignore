@@ -1,0 +1,10 @@
+target
+**/dist
+**/node_modules
+**/.wrangler
+pnpm-lock.yaml
+*.md
+crates
+fixtures
+bench
+host/packages/engine-wasm/wasm

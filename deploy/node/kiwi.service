@@ -1,0 +1,46 @@
+# /etc/systemd/system/kiwi.service: Kiwi on Node under systemd.
+#
+# /opt/kiwi holds dist/kiwi-node.mjs and wasm/ (pnpm build && pnpm --filter
+# @kiwi/adapter-node build, then copy host/packages/adapter-node/dist and wasm), and
+# /etc/kiwi/kiwi.env the variables (deploy/node/kiwi.env.example), mode 600. Secrets are
+# files under /var/lib/kiwi/secrets/, owned by kiwi: start the service once so systemd
+# creates /var/lib/kiwi, then the operator CLI writes them, run as root:
+#
+#   sudo npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --env-file /etc/kiwi/kiwi.env
+#   sudo npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz secret set <NAME> --env-file /etc/kiwi/kiwi.env
+#
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin kiwi
+#   sudo systemctl daemon-reload && sudo systemctl enable --now kiwi
+
+[Unit]
+Description=Kiwi
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=kiwi
+Group=kiwi
+EnvironmentFile=/etc/kiwi/kiwi.env
+Environment=KIWI_DATA_DIR=/var/lib/kiwi
+ExecStart=/usr/bin/node /opt/kiwi/dist/kiwi-node.mjs --port 8787 --host 127.0.0.1
+Restart=on-failure
+# 78 (EX_CONFIG): a configuration Kiwi cannot run with, such as a secret file it may not read.
+RestartPreventExitStatus=78
+StateDirectory=kiwi
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

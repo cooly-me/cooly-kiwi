@@ -1,0 +1,41 @@
+[package]
+name = "kiwi-engine"
+description = "Kiwi engine: the build planner, delta segments, merges and key checks, and the sharded query executor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[features]
+default = ["compile"]
+# Compiling documents in the build (`build`, `compile_cached`); without it the engine
+# assembles, merges and reads documents compiled elsewhere.
+compile = ["kiwi-compile/compile", "dep:serde_yaml_ng"]
+
+[dependencies]
+kiwi-core.workspace = true
+kiwi-compile.workspace = true
+kiwi-policy.workspace = true
+kiwi-index.workspace = true
+kiwi-lint.workspace = true
+blake3.workspace = true
+roaring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_yaml_ng.workspace = true
+unicode-normalization.workspace = true
+
+[[bench]]
+name = "build"
+harness = false
+
+[lints]
+workspace = true

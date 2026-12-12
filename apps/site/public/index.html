@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kiwi by Cooly: governed knowledge for AI agents</title>
+    <meta
+      name="description"
+      content="Kiwi serves your team's Markdown in Git to AI agents over MCP, with each person's permissions applied before anything is ranked. Open source, on Cloudflare or one Node process."
+    />
+    <script>
+      try {
+        const theme = localStorage.getItem("theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0a0b0d" media="(prefers-color-scheme: dark)" />
+    <link rel="canonical" href="https://kiwi.cooly.me/" />
+    <link rel="alternate" hreflang="en" href="https://kiwi.cooly.me/" />
+    <link rel="alternate" hreflang="vi" href="https://kiwi.cooly.me/vi/" />
+    <link rel="alternate" hreflang="x-default" href="https://kiwi.cooly.me/" />
+    <link rel="icon" href="/kiwi.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="stylesheet" href="/site.css" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Kiwi by Cooly" />
+    <meta property="og:title" content="Kiwi: governed knowledge for AI agents" />
+    <meta
+      property="og:description"
+      content="Your team's Markdown in Git, served to AI agents over MCP with each person's permissions applied before ranking."
+    />
+    <meta property="og:url" content="https://kiwi.cooly.me/" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:locale:alternate" content="vi_VN" />
+    <meta property="og:image" content="https://kiwi.cooly.me/kiwi-512.png" />
+    <meta property="og:image:alt" content="The Kiwi logo: a pair of eyes at the core of a kiwi" />
+    <meta name="twitter:card" content="summary" />
+    <script src="/site.js" defer></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="wrap top">
+      <a class="brand" href="/" aria-label="Kiwi by Cooly, home">
+        <img src="/kiwi.svg" width="32" height="32" alt="" />
+        Kiwi
+      </a>
+      <div class="tools">
+        <a class="lang" href="/vi/" hreflang="vi" lang="vi">Tiếng Việt</a>
+        <button
+          class="theme"
+          type="button"
+          aria-label="Theme"
+          data-system="Theme: system"
+          data-light="Theme: light"
+          data-dark="Theme: dark"
+        >
+          <svg class="is-system" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.6" />
+            <path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor" />
+          </svg>
+          <svg class="is-light" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.6" />
+            <path
+              d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+            />
+          </svg>
+          <svg class="is-dark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M19.5 14.6A8 8 0 0 1 9.4 4.5a8 8 0 1 0 10.1 10.1Z"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="wrap hero" aria-labelledby="name">
+        <div>
+          <h1 class="name" id="name">Kiwi <small>by Cooly</small></h1>
+          <p class="what">Governed knowledge for AI&nbsp;agents, over&nbsp;MCP.</p>
+          <div class="actions">
+            <a
+              class="button primary"
+              href="https://deploy.workers.cloudflare.com/?url=https://github.com/cooly-me/cooly-kiwi"
+            >
+              Deploy to Cloudflare
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path
+                  d="M4 10h11m-4.5-4.5L15 10l-4.5 4.5"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </a>
+            <a class="button secondary" href="https://github.com/cooly-me/cooly-kiwi">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
+                />
+              </svg>
+              GitHub
+            </a>
+          </div>
+        </div>
+
+        <figure class="term" aria-label="Adding Kiwi to Claude Code, then one search">
+          <div class="term-head">
+            <span>Claude Code</span>
+            <button
+              class="copy"
+              type="button"
+              data-copy="claude mcp add --transport http kiwi https://kiwi.example.com/mcp"
+              data-done="Copied"
+              data-select="Select to copy"
+            >
+              Copy
+            </button>
+          </div>
+          <pre><span class="p">$ </span>claude mcp add --transport http kiwi https://kiwi.example.com/mcp</pre>
+          <div class="call">
+            <p>
+              <span class="k">kiwi_search</span>
+              <span class="m">{"queries": ["retry duplicate charge"], "limit": 2}</span>
+            </p>
+            <ul class="hits">
+              <li>
+                <span class="ok">L1</span>
+                <p>
+                  ADR-005 · Idempotency keys on every write API › Consequences
+                  <span class="m"
+                    >Retries are now safe everywhere, and clients can retry automatically without
+                    asking the user.</span
+                  >
+                </p>
+              </li>
+              <li>
+                <span class="ok">L1</span>
+                <p>
+                  RFC-010 · Checkout as a saga over Kafka › Idempotency
+                  <span class="m">Kafka delivers messages at least once, and buyers retry.</span>
+                </p>
+              </li>
+            </ul>
+            <p class="m">snapshot cd705a8 · 119 of 1,000 tokens</p>
+          </div>
+        </figure>
+      </section>
+
+      <section class="wrap" aria-labelledby="permissions">
+        <div class="section">
+          <h2 id="permissions">Permissions before ranking.</h2>
+          <p>
+            Kiwi applies each person's access, set by a Cedar policy in your repository, before it
+            ranks anything, so hidden sections never shape an answer.
+          </p>
+        </div>
+      </section>
+
+      <section class="wrap" aria-labelledby="start">
+        <div class="section">
+          <h2 id="start">Start.</h2>
+          <ul class="steps">
+            <li>
+              <span>Deploy the Worker to your Cloudflare account.</span>
+              <a
+                href="https://deploy.workers.cloudflare.com/?url=https://github.com/cooly-me/cooly-kiwi"
+                >Deploy to Cloudflare</a
+              >
+            </li>
+            <li>
+              <span>Install the GitHub App on your knowledge repository.</span>
+              <a href="https://github.com/apps/cooly-kiwi">Cooly Kiwi App</a>
+            </li>
+            <li>
+              <span>Run this in your copy of the Kiwi repository to register the deployment.</span>
+              <div class="term">
+                <div class="term-head">
+                  <span>Terminal</span>
+                  <button
+                    class="copy"
+                    type="button"
+                    data-copy="npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin https://kiwi.example.com"
+                    data-done="Copied"
+                    data-select="Select to copy"
+                  >
+                    Copy
+                  </button>
+                </div>
+                <pre><span class="p">$ </span>npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin https://kiwi.example.com</pre>
+              </div>
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="wrap" aria-labelledby="self-host">
+        <div class="section">
+          <h2 id="self-host">Self-host.</h2>
+          <div>
+            <p>
+              The same server runs as one Node process or a container, with its data in a directory
+              or an S3 bucket.
+            </p>
+            <a
+              class="go"
+              href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/deploy.md#self-host-with-node"
+              >Self-hosting guide</a
+            >
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <div class="wrap">
+        <p>Kiwi by <a href="https://cooly.me">Cooly</a></p>
+        <ul>
+          <li><a href="https://github.com/cooly-me/cooly-kiwi">GitHub</a></li>
+          <li>
+            <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/deploy.md">Docs</a>
+          </li>
+          <li><a href="/privacy">Privacy</a></li>
+          <li>
+            <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/SECURITY.md">Security</a>
+          </li>
+        </ul>
+      </div>
+    </footer>
+  </body>
+</html>

@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Quyền riêng tư · Kiwi by Cooly</title>
+    <meta
+      name="description"
+      content="Kiwi Connect, dịch vụ đứng sau GitHub App Cooly Kiwi, nhận và lưu những gì, và trang này làm gì khi bạn ghé thăm."
+    />
+    <script>
+      try {
+        const theme = localStorage.getItem("theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0a0b0d" media="(prefers-color-scheme: dark)" />
+    <link rel="canonical" href="https://kiwi.cooly.me/vi/privacy" />
+    <link rel="alternate" hreflang="en" href="https://kiwi.cooly.me/privacy" />
+    <link rel="alternate" hreflang="vi" href="https://kiwi.cooly.me/vi/privacy" />
+    <link rel="alternate" hreflang="x-default" href="https://kiwi.cooly.me/privacy" />
+    <link rel="icon" href="/kiwi.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="stylesheet" href="/site.css" />
+    <script src="/site.js" defer></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Chuyển đến nội dung</a>
+    <header class="wrap top">
+      <a class="brand" href="/vi/" aria-label="Kiwi by Cooly, trang chủ">
+        <img src="/kiwi.svg" width="32" height="32" alt="" />
+        Kiwi
+      </a>
+      <div class="tools">
+        <a class="lang" href="/privacy" hreflang="en" lang="en">English</a>
+        <button
+          class="theme"
+          type="button"
+          aria-label="Giao diện"
+          data-system="Giao diện: theo hệ thống"
+          data-light="Giao diện: sáng"
+          data-dark="Giao diện: tối"
+        >
+          <svg class="is-system" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.6" />
+            <path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor" />
+          </svg>
+          <svg class="is-light" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.6" />
+            <path
+              d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+            />
+          </svg>
+          <svg class="is-dark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M19.5 14.6A8 8 0 0 1 9.4 4.5a8 8 0 1 0 10.1 10.1Z"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main id="main" class="wrap">
+      <article class="doc">
+        <h1>Quyền riêng tư</h1>
+        <p class="lead">
+          Kiwi chạy trên hạ tầng của bạn. Dự án Kiwi chỉ vận hành một dịch vụ nhỏ, Kiwi Connect, cho
+          những deployment dùng GitHub App Cooly Kiwi. Trang này nói rõ dịch vụ đó xử lý những gì.
+        </p>
+        <p class="updated">Cập nhật ngày 12/12/2026.</p>
+
+        <h2>Tóm tắt</h2>
+        <ul>
+          <li>
+            Connect không bao giờ lưu hay chuyển tiếp nội dung repo, commit message hay thông tin
+            tác giả.
+          </li>
+          <li>
+            Connect không lưu token nào nó cấp, và thu hồi các GitHub token nó dùng ngay khi xong
+            việc.
+          </li>
+          <li>
+            Cả Connect lẫn trang này đều không dùng cookie, analytics hay bất kỳ hình thức theo dõi
+            nào.
+          </li>
+          <li>Deployment dùng GitHub App riêng thì không hề kết nối tới Connect.</li>
+        </ul>
+        <p>
+          Connect chạy tại <code>connect.kiwi.cooly.me</code> trên Cloudflare Workers. Mã nguồn công
+          khai ở
+          <a href="https://github.com/cooly-me/cooly-kiwi/tree/main/apps/connect"
+            ><code>apps/connect</code></a
+          >, nên bạn có thể đối chiếu từng điều ở đây với chính code đang chạy.
+        </p>
+
+        <h2>Connect làm gì</h2>
+        <ul>
+          <li>Chuyển tới deployment của bạn một tín hiệu tối giản từ mỗi webhook của GitHub.</li>
+          <li>
+            Cấp installation token có hạn một giờ, để private key của App không bao giờ rời Connect.
+          </li>
+          <li>
+            Đăng nhập GitHub cho người dùng deployment của bạn, để client secret của App chỉ nằm ở
+            Connect.
+          </li>
+        </ul>
+        <p>Nội dung của bạn đi thẳng giữa GitHub và deployment của bạn.</p>
+
+        <h2>Connect lưu gì</h2>
+        <dl>
+          <div>
+            <dt>Tín hiệu webhook</dt>
+            <dd>
+              Chỉ với push, pull request hoặc thay đổi installation: delivery id, loại sự kiện và
+              action, installation id, id và tên đầy đủ của repo, branch, sha của commit và commit
+              trước, push có bị force hay không, số, base và trạng thái merge của pull request, cùng
+              các repo được thêm hoặc gỡ. Payload (đọc tối đa 1 MiB) không bao giờ được lưu. Tín
+              hiệu được giữ đến khi gửi xong hoặc bỏ cuộc sau mười hai lần thử, rồi bị xoá khi đủ
+              bảy ngày. Webhook của installation chưa có deployment nào đăng ký sẽ bị bỏ qua.
+            </dd>
+          </div>
+          <div>
+            <dt>Đăng ký</dt>
+            <dd>
+              Installation id; URL, public key, key id và redirect URL của deployment; login và loại
+              tài khoản của installation; GitHub id và login của người đăng ký, kèm thời điểm.
+            </dd>
+          </div>
+          <div>
+            <dt>Audit</dt>
+            <dd>
+              Một mục cho mỗi lần đăng ký (ai, khi nào, URL và key mới lẫn cũ) và cho mỗi token được
+              cấp (URL và key id của deployment, request id, các repo, quyền và thời hạn). Chỉ
+              deployment đã đăng ký mới đọc được.
+            </dd>
+          </div>
+          <div>
+            <dt>Đăng nhập</dt>
+            <dd>
+              Connect đọc GitHub id, login và email chính đã xác minh của người dùng, rồi gửi cho
+              deployment một bản xác nhận có chữ ký, hiệu lực năm phút. Connect không ghi lại ai đã
+              đăng nhập. Trong lúc đăng nhập, nó giữ state, PKCE challenge, redirect URL của
+              deployment và một verifier của riêng nó, tối đa mười phút.
+            </dd>
+          </div>
+          <div>
+            <dt>Request id</dt>
+            <dd>
+              Giữ lại để chặn replay, đến request có chữ ký kế tiếp sau khi chúng hết hạn; mỗi
+              request sống tối đa một phút.
+            </dd>
+          </div>
+          <div>
+            <dt>GitHub user token</dt>
+            <dd>Không bao giờ lưu; thu hồi ngay khi dùng xong.</dd>
+          </div>
+        </dl>
+        <p>
+          Thông tin đăng ký và audit được giữ chừng nào Connect còn chạy. Gỡ App sẽ dừng mọi tín
+          hiệu, token và đăng nhập nhưng không xoá gì; bạn yêu cầu thì chúng tôi xoá.
+        </p>
+
+        <h2>Log và giới hạn</h2>
+        <ul>
+          <li>Connect không tự ghi log.</li>
+          <li>
+            Cloudflare giữ log của từng request (method, URL, status và metadata của request, có thể
+            gồm địa chỉ IP và vị trí của bạn) tối đa bảy ngày. Bí mật duy nhất một URL có thể chứa
+            là mã đăng nhập dùng một lần của GitHub, vô dụng nếu thiếu client secret và PKCE
+            verifier của Connect.
+          </li>
+          <li>
+            Request được đếm theo địa chỉ IP, theo người dùng GitHub khi đăng ký, và theo
+            installation khi cấp token hay đọc audit, bằng rate limiting của Cloudflare và bộ đếm
+            trong bộ nhớ. Các con số này không được lưu.
+          </li>
+        </ul>
+
+        <h2>Trang này</h2>
+        <ul>
+          <li>
+            Trang tĩnh do Cloudflare phục vụ: không cookie, không analytics, không tải gì từ trang
+            khác.
+          </li>
+          <li>
+            Lựa chọn giao diện sáng hay tối được lưu ngay trong trình duyệt của bạn và không gửi đi
+            đâu.
+          </li>
+        </ul>
+
+        <h2>Chia sẻ</h2>
+        <p>
+          Chúng tôi không bán hay chia sẻ bất cứ thứ gì Connect xử lý. Dữ liệu chỉ đi tới deployment
+          đã đăng ký cho installation của bạn, và tới GitHub, Cloudflare, nơi Connect chạy.
+        </p>
+
+        <h2>Liên hệ</h2>
+        <p>
+          Để hỏi, hoặc yêu cầu xoá thông tin đăng ký và audit,
+          <a href="https://github.com/cooly-me/cooly-kiwi/issues">mở một issue</a>. Với những gì
+          không muốn công khai, hãy báo riêng qua
+          <a href="https://github.com/cooly-me/cooly-kiwi/security">trang security</a> của repo, như
+          <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/SECURITY.md">SECURITY.md</a>
+          hướng dẫn.
+        </p>
+      </article>
+    </main>
+
+    <footer class="foot">
+      <div class="wrap">
+        <p>Kiwi by <a href="https://cooly.me">Cooly</a></p>
+        <ul>
+          <li><a href="https://github.com/cooly-me/cooly-kiwi">GitHub</a></li>
+          <li>
+            <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/deploy.md">Tài liệu</a>
+          </li>
+          <li><a href="/vi/privacy" aria-current="page">Quyền riêng tư</a></li>
+          <li>
+            <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/SECURITY.md">Bảo mật</a>
+          </li>
+        </ul>
+      </div>
+    </footer>
+  </body>
+</html>

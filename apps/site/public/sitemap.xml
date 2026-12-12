@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <url>
+    <loc>https://kiwi.cooly.me/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://kiwi.cooly.me/" />
+    <xhtml:link rel="alternate" hreflang="vi" href="https://kiwi.cooly.me/vi/" />
+  </url>
+  <url>
+    <loc>https://kiwi.cooly.me/vi/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://kiwi.cooly.me/" />
+    <xhtml:link rel="alternate" hreflang="vi" href="https://kiwi.cooly.me/vi/" />
+  </url>
+  <url>
+    <loc>https://kiwi.cooly.me/privacy</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://kiwi.cooly.me/privacy" />
+    <xhtml:link rel="alternate" hreflang="vi" href="https://kiwi.cooly.me/vi/privacy" />
+  </url>
+  <url>
+    <loc>https://kiwi.cooly.me/vi/privacy</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://kiwi.cooly.me/privacy" />
+    <xhtml:link rel="alternate" hreflang="vi" href="https://kiwi.cooly.me/vi/privacy" />
+  </url>
+</urlset>

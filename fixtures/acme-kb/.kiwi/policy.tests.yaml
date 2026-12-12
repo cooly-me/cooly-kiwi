@@ -8,18 +8,22 @@ tests:
   - { name: finance reads finance, principal: fiona, label: confidential, groups: [finance], expect: allow }
   - { name: engineers do not read finance, principal: alice, label: confidential, groups: [finance], expect: deny }
   - { name: finance does not read legal, principal: fiona, label: confidential, groups: [legal], expect: deny }
-  - { name: exec reads restricted over http, principal: erin, channel: http, label: restricted, groups: [exec], expect: allow }
+  - { name: exec reads restricted over oauth, principal: erin, channel: oauth, label: restricted, groups: [exec], expect: allow }
   - { name: no restricted content over stdio, principal: erin, channel: stdio, label: restricted, groups: [exec], expect: deny }
   - { name: finance does not read restricted, principal: fiona, label: restricted, groups: [exec], expect: deny }
   - { name: unlabeled content is denied, principal: erin, label: unlabeled, expect: deny }
   - { name: unknown users read public only, principal: nobody, label: internal, expect: deny }
-  - { name: agent grant narrows a user, principal: fiona, agent: summarizer, label: confidential, groups: [finance], expect: deny }
-  - { name: agent grant keeps internal, principal: fiona, agent: summarizer, label: internal, expect: allow }
-  - { name: untrusted agents read public only, principal: erin, agent: untrusted-bot, label: internal, expect: deny }
-  - { name: untrusted agents keep public, principal: erin, agent: untrusted-bot, label: public, expect: allow }
-  - { name: unlisted agents read nothing, principal: erin, agent: some-new-agent, label: public, expect: deny }
+  - { name: client grant narrows a user, principal: fiona, client: summarizer, label: confidential, groups: [finance], expect: deny }
+  - { name: client grant keeps internal, principal: fiona, client: summarizer, label: internal, expect: allow }
+  - { name: untrusted clients read public only, principal: erin, client: untrusted-bot, label: internal, expect: deny }
+  - { name: untrusted clients keep public, principal: erin, client: untrusted-bot, label: public, expect: allow }
+  - { name: unlisted clients read nothing, principal: erin, client: some-new-client, label: public, expect: deny }
   - { name: staff propose, principal: alice, action: propose, label: internal, expect: allow }
   - { name: contractors do not propose, principal: carl, action: propose, label: public, expect: deny }
   - { name: platform merges internal directly, principal: paul, action: merge, label: internal, expect: allow }
   - { name: others need review, principal: alice, action: merge, label: internal, expect: deny }
   - { name: no direct merge of confidential, principal: erin, action: merge, label: confidential, groups: [finance], expect: deny }
+  - { name: the embedder is sent public content, principal: "plugin:embedder", channel: network, label: public, expect: allow }
+  - { name: the embedder is sent nothing internal, principal: "plugin:embedder", channel: network, label: internal, expect: deny }
+  - { name: the reranker is sent public content, principal: "plugin:reranker", channel: network, label: public, expect: allow }
+  - { name: local models read everything, principal: "plugin:hash", channel: local, label: confidential, groups: [finance], expect: allow }

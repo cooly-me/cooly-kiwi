@@ -1,0 +1,659 @@
+/*
+ * Kiwi by Cooly: one stylesheet for every page. Colours come only from the tokens below, each
+ * a light-dark() pair: Cooly's neutral ground with blue as the one interactive hue. The page
+ * follows the device unless the reader picks a theme, which the head's bootstrap script puts on
+ * <html data-theme> before the first paint. test/site.test.ts holds every pair to AA.
+ */
+
+@font-face {
+  font-family: "Be Vietnam Pro";
+  src: url("/fonts/bevietnampro-latin.woff2") format("woff2");
+  font-weight: 200 600;
+  font-style: normal;
+  font-display: swap;
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Be Vietnam Pro";
+  src: url("/fonts/bevietnampro-vietnamese.woff2") format("woff2");
+  font-weight: 200 600;
+  font-style: normal;
+  font-display: swap;
+  unicode-range:
+    U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301,
+    U+0303, U+0309, U+0323, U+1EA0-1EF9, U+20AB;
+}
+
+/* Arial sized to Be Vietnam Pro's advance and line, so text keeps its place at the swap. */
+@font-face {
+  font-family: "Be Vietnam Pro Fallback";
+  src: local("Arial"), local("Arimo"), local("Liberation Sans"), local("Roboto");
+  size-adjust: 108%;
+  ascent-override: 92.6%;
+  descent-override: 24.5%;
+  line-gap-override: 0%;
+}
+
+:root {
+  color-scheme: light dark;
+
+  --bg: light-dark(#ffffff, #0a0b0d);
+  --surface: light-dark(#f3f5f8, #17191d);
+  --fg: light-dark(#0f1216, #f2f3f6);
+  --muted: light-dark(#565b64, #a9aeb6);
+  --line: light-dark(#e1e4e9, #26292e);
+  --line-strong: light-dark(#81868f, #6a6f77);
+  --primary: light-dark(#0068ff, #0068ff);
+  --primary-hover: light-dark(#0057d6, #0057d6);
+  --primary-ink: light-dark(#ffffff, #ffffff);
+  --link: light-dark(#0057d6, #5ea6ff);
+  --focus: light-dark(#0068ff, #5ea6ff);
+  --code-bg: light-dark(#0c1f45, #111a2c);
+  --code-line: light-dark(#23365e, #26344e);
+  --code-fg: light-dark(#f2f3f6, #f2f3f6);
+  --code-muted: light-dark(#adb8cb, #a3afc4);
+  --code-key: light-dark(#8fc1ff, #8fc1ff);
+  --code-ok: light-dark(#6fd89b, #6fd89b);
+
+  --font: "Be Vietnam Pro", "Be Vietnam Pro Fallback", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+  --gutter: 16px;
+  --page: 1200px;
+  --radius: 16px;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+@media (min-width: 640px) {
+  :root {
+    --gutter: 32px;
+  }
+}
+
+@media (min-width: 1024px) {
+  :root {
+    --gutter: 48px;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  min-height: 100svh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--fg);
+  font: 400 17px/1.6 var(--font);
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+main {
+  flex: 1;
+}
+
+h1,
+h2,
+p,
+ul,
+dl,
+dd,
+figure,
+pre {
+  margin: 0;
+}
+
+ul {
+  padding: 0;
+  list-style: none;
+}
+
+a {
+  color: var(--link);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+a:hover {
+  text-decoration-thickness: 2px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 3px;
+  border-radius: 6px;
+}
+
+code,
+pre {
+  font-family: var(--mono);
+  font-size: 0.875em;
+}
+
+.wrap {
+  width: 100%;
+  max-width: calc(var(--page) + 2 * var(--gutter));
+  margin: 0 auto;
+  padding: 0 var(--gutter);
+}
+
+.skip {
+  position: absolute;
+  left: var(--gutter);
+  top: -100px;
+  z-index: 10;
+  padding: 10px 16px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--primary-ink);
+}
+
+.skip:focus {
+  top: 12px;
+}
+
+/* The bar: the mark on the left; the language and the theme on the right. */
+
+.top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 72px;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  color: var(--fg);
+  font-weight: 600;
+  font-size: 18px;
+  text-decoration: none;
+}
+
+.brand img {
+  border-radius: 8px;
+}
+
+.tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: -10px;
+}
+
+.lang,
+.theme {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 999px;
+  color: var(--fg);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: background-color 160ms var(--ease);
+}
+
+.lang {
+  padding: 0 14px;
+}
+
+.theme {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.lang:hover,
+.theme:hover {
+  background: var(--surface);
+}
+
+.theme svg {
+  display: none;
+  width: 20px;
+  height: 20px;
+}
+
+:root:not([data-theme]) .theme .is-system,
+:root[data-theme="light"] .theme .is-light,
+:root[data-theme="dark"] .theme .is-dark {
+  display: block;
+}
+
+/* The first screen: the name, what it is, the two actions and one real exchange. */
+
+.hero {
+  display: grid;
+  gap: 40px;
+  padding-top: 24px;
+  padding-bottom: 64px;
+}
+
+.name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 14px;
+  font-weight: 500;
+  font-size: clamp(72px, 22vw, 160px);
+  line-height: 1;
+  letter-spacing: -0.045em;
+}
+
+.name small {
+  font-size: clamp(18px, 4.6vw, 24px);
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--muted);
+}
+
+.what {
+  max-width: 17em;
+  margin-top: 16px;
+  font-size: clamp(24px, 6.2vw, 38px);
+  font-weight: 300;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 32px;
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 52px;
+  padding: 0 24px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-weight: 500;
+  font-size: 16px;
+  text-decoration: none;
+  transition:
+    background-color 160ms var(--ease),
+    border-color 160ms var(--ease);
+}
+
+.button > svg {
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+
+.primary {
+  background: var(--primary);
+  color: var(--primary-ink);
+}
+
+.primary:hover {
+  background: var(--primary-hover);
+}
+
+.secondary {
+  border-color: var(--line-strong);
+  color: var(--fg);
+}
+
+.secondary:hover {
+  background: var(--surface);
+}
+
+@media (max-width: 479px) {
+  .actions {
+    display: grid;
+  }
+}
+
+/* A terminal: commands and answers, wrapped inside its own width. */
+
+.term {
+  min-width: 0;
+  border-radius: var(--radius);
+  background: var(--code-bg);
+  color: var(--code-fg);
+  overflow: hidden;
+}
+
+.term-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+  padding: 0 6px 0 18px;
+  border-bottom: 1px solid var(--code-line);
+  color: var(--code-muted);
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.term pre {
+  padding: 16px 18px;
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.call {
+  display: grid;
+  gap: 14px;
+  padding: 16px 18px 18px;
+  border-top: 1px solid var(--code-line);
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.hits {
+  display: grid;
+  gap: 12px;
+}
+
+.hits li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px;
+}
+
+.hits .m {
+  display: block;
+  margin-top: 2px;
+}
+
+.term .p,
+.term .m {
+  color: var(--code-muted);
+}
+
+.term .p {
+  user-select: none;
+}
+
+.term .k {
+  color: var(--code-key);
+}
+
+.term .ok {
+  color: var(--code-ok);
+}
+
+.copy {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--code-fg);
+  font: 500 13px var(--font);
+  cursor: pointer;
+}
+
+.copy:hover {
+  background: var(--code-line);
+}
+
+/* The sections below: a heading and a sentence or two, side by side from a tablet up. */
+
+.section {
+  display: grid;
+  gap: 12px;
+  padding-top: 36px;
+  padding-bottom: 44px;
+  border-top: 1px solid var(--line);
+}
+
+.section h2 {
+  font-size: clamp(26px, 5vw, 32px);
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+}
+
+.section p {
+  max-width: 34em;
+  color: var(--muted);
+  font-size: 18px;
+}
+
+.steps li {
+  display: grid;
+  gap: 4px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.steps li:first-child {
+  padding-top: 0;
+}
+
+.steps li:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.steps li > span {
+  color: var(--muted);
+  font-size: 18px;
+}
+
+.steps a,
+.go {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  min-height: 44px;
+  font-weight: 500;
+}
+
+.steps .term {
+  margin-top: 8px;
+}
+
+/* A document: the privacy page and the missing page. */
+
+.doc {
+  max-width: 44rem;
+  padding-top: 24px;
+  padding-bottom: 72px;
+}
+
+.doc h1 {
+  font-size: clamp(44px, 11vw, 72px);
+  font-weight: 500;
+  line-height: 1.05;
+  letter-spacing: -0.035em;
+}
+
+.doc .lead {
+  margin-top: 20px;
+  font-size: 20px;
+  font-weight: 300;
+  line-height: 1.5;
+}
+
+.doc .updated {
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 15px;
+}
+
+.doc h2 {
+  margin: 40px 0 12px;
+  padding-top: 24px;
+  border-top: 1px solid var(--line);
+  font-size: 24px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.doc p + p,
+.doc p + ul,
+.doc ul + p,
+.doc dl + p {
+  margin-top: 12px;
+}
+
+.doc ul {
+  display: grid;
+  gap: 8px;
+}
+
+.doc ul li {
+  position: relative;
+  padding-left: 20px;
+}
+
+.doc ul li::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 0.7em;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--line-strong);
+}
+
+.doc dl div {
+  display: grid;
+  gap: 2px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.doc dl div:first-child {
+  padding-top: 0;
+}
+
+.doc dt {
+  font-weight: 500;
+}
+
+.doc dd {
+  color: var(--muted);
+}
+
+/* The foot: the name and four links. */
+
+.foot {
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 15px;
+}
+
+.foot .wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 24px;
+  padding-top: 12px;
+  padding-bottom: 20px;
+}
+
+.foot ul {
+  display: flex;
+  flex-wrap: wrap;
+  margin: 0 -12px;
+}
+
+.foot li a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 12px;
+  color: var(--fg);
+  text-decoration: none;
+}
+
+.foot li a:hover,
+.foot li a[aria-current] {
+  text-decoration: underline;
+}
+
+.foot p a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  color: inherit;
+}
+
+@media (min-width: 768px) {
+  .section {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+    gap: 32px;
+    padding-top: 48px;
+    padding-bottom: 56px;
+  }
+
+  .steps li {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 24px;
+  }
+
+  .steps li:has(.term) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (min-width: 1024px) {
+  .hero {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+    align-items: center;
+    gap: 64px;
+    padding-top: 72px;
+    padding-bottom: 112px;
+  }
+
+  .term pre,
+  .call {
+    font-size: 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
+}

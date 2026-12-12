@@ -1,9 +1,13 @@
 # Baseline of the `acme` suite (bench/run.sh): the example corpus with the `hash`
-# embedder, and the 100,000-atom synthetic scale point. Quality is deterministic;
-# timings were measured on an AMD Ryzen 5 5600G (6 cores, 12 threads), Ubuntu 22.04,
-# with a release build of the Linux feature set, and are loose on purpose: they catch
-# a slowdown of the algorithm, not a slower machine. Update the figures in the pull
-# request of a change that moves them on purpose.
+# embedder, and synthetic scale points of 100,000 and 250,000 atoms on one shard. Quality
+# is deterministic; timings were measured on an Apple M-series laptop with a release
+# build of kiwi-cli, and are loose on purpose: they catch a slowdown of the algorithm,
+# not a slower machine. Update the figures in the pull request of a change that moves
+# them on purpose.
+#
+# Kiwi 0.2 scored bm25 recall@5 0.848, recall@10 0.947 and MRR 0.677 on this corpus; 0.3
+# keeps recall@5 and MRR, and one answer of one question moved from the tenth place to
+# the eleventh with the abstract field.
 
 [tolerance]
 quality = 0.01          # recall@5, recall@10 and MRR may drop this much (absolute)
@@ -14,27 +18,38 @@ latency_floor_ms = 5.0  # ...or by this many milliseconds, whichever is larger
 recall_at_5 = 0.621
 recall_at_10 = 0.621
 mrr = 0.491
-p95_ms = 0.049
+p95_ms = 1.2
 
 [modes.bm25]
 recall_at_5 = 0.848
-recall_at_10 = 0.947
-mrr = 0.677
-p95_ms = 0.075
+recall_at_10 = 0.936
+mrr = 0.678
+p95_ms = 1.0
 
 [modes."bm25+vec"]
-recall_at_5 = 0.773
-recall_at_10 = 0.856
-mrr = 0.689
-p95_ms = 0.192
+recall_at_5 = 0.871
+recall_at_10 = 0.913
+mrr = 0.727
+p95_ms = 2.1
 
-[timings]
-full_build_ms = 162
-reload_ms = 0.45
-cold_start_ms = 0.15
+# The heap a shard (with its coordinator) holds above an open shard: the budget is 20 MiB,
+# the engine's SHARD_MEMORY_BUDGET.
+[scale."100000"]
+exact_p95_ms = 0.15
+search_lexical_p95_ms = 17.3
+search_hybrid_p95_ms = 21.4
+read_p95_ms = 0.5
+map_p95_ms = 0.11
+trace_p95_ms = 0.08
+literal_p95_ms = 110.0
+peak_shard_mb = 20.0
 
-[scale]
-build_ms = 14355
-exact_p95_ms = 0.007
-bm25_p95_ms = 2.022
-vec_p95_ms = 0.992
+[scale."250000"]
+exact_p95_ms = 0.12
+search_lexical_p95_ms = 44.7
+search_hybrid_p95_ms = 51.3
+read_p95_ms = 0.5
+map_p95_ms = 0.12
+trace_p95_ms = 0.08
+literal_p95_ms = 110.0
+peak_shard_mb = 20.0

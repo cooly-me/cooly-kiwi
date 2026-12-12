@@ -1,10 +1,9 @@
 # Security policy
 
-Kiwi enforces permissions on knowledge, so leaks are security bugs. That
-includes any way for a caller to learn something about content it may not read:
-returned ids, titles, text or scores, ranking changes, counts, timing that
-depends on hidden content, error messages that distinguish hidden from absent atoms,
-or audit-log tampering that verification does not catch.
+Kiwi enforces permissions on knowledge, so a leak is a security bug. That includes any way
+for a caller to learn something about content it may not read: returned ids, titles, text or
+scores, ranking changes, counts, timing that depends on hidden content, error messages that
+tell hidden from absent atoms, or audit tampering that the chain does not catch.
 
 ## Supported versions
 
@@ -12,100 +11,120 @@ Only the latest commit on `main` is supported before 1.0.
 
 ## Reporting a vulnerability
 
-Report privately to the maintainers through GitHub's private vulnerability reporting
-on this repository (Security → Report a vulnerability). Please do not open a public
-issue for a vulnerability.
+Report privately through GitHub's private vulnerability reporting on this repository
+(Security → Report a vulnerability). Do not open a public issue for a vulnerability.
 
 Include the commit, the corpus or a minimal reproduction (a few Markdown files, the
-`KIWIOWNERS`, `policy.cedar` and `principals.yaml`), the principal and the tool calls
-that show the problem. We aim to acknowledge a report within three working days and to
-agree on a disclosure date with you once a fix is ready.
+`KIWIOWNERS`, `policy.cedar` and `principals.yaml`), the principal and the tool calls that
+show the problem. We aim to acknowledge a report within three working days and to agree on a
+disclosure date with you once a fix is ready.
 
-## What Kiwi does and does not protect
+This covers Kiwi Connect at `connect.kiwi.cooly.me` too: a way to register a deployment you
+do not run, to obtain another installation's token or sign-in, or to make Connect forward
+anything beyond its minimal signals is a vulnerability.
 
-- Kiwi filters every query to the caller's permitted atoms before ranking. BM25 reads
-  only the posting partitions of the caller's permission classes and computes its
-  statistics from them (`bm25_stats = "strict"`, the default), so hidden content
-  changes neither scores nor the postings a query reads. The leak and non-interference
-  tests in `crates/kiwi-cli/tests/leak.rs` (one corpus) and `federation.rs` (two) are
-  the contract.
-- A federated server treats a corpus the caller can see nothing of exactly like a
-  namespace that does not exist: it is not listed, adds nothing to answers, and its ids
-  are reported as absent.
-- Plugins that send text off the machine (an embeddings API, an HTTP reranker) receive
-  only the atoms the policy lets `plugin:<name>` read on the `network` channel; a build
-  with such a plugin refuses to run without the corpus policy. Their endpoints must be
-  `https` (or `http` on loopback), their secrets come from environment variables, and
-  they follow no redirects. Query text you send to Kiwi is sent to the embeddings API
-  when vectors come from one.
-- The audit log and its sinks hold, for each call: sequence, time, who, which agent and
-  channel, which tool, corpus and snapshot, the status (`ok`, `refused`, `failed` and
-  its reference), the stable ids and document paths of the atoms returned (or named by a
-  feedback, or changed by a proposal) with their pack uids, how many items and how many
-  withheld matches, the response's tokens, the budget, the server time, and the chain's
-  `prev` and `hash`; never content. Ids and documents are only ever of atoms the caller
-  can see (the leak suite checks every record), and withheld matches only a count. What
-  the caller asked for (queries, read ids, scopes, the paths and sections a proposal
-  names) is written, to the log and every sink, only when the corpus sets
-  `audit.record_requests = true`: turn it on knowing that query text can itself be
-  personal or confidential, and that it then leaves the machine with every sink.
-  Contents, rationales, filters and feedback notes are never recorded. A record's
-  `note`, which can name content hidden from the caller (why a proposal was refused, its
-  conflicts with hidden documents), stays in the local log: sinks receive only a keyed
-  BLAKE3 of it (`note_mac`), under a key kept beside the local log (refused when others
-  may read it), so a receiver cannot test a guess of the note; quarantine records carry
-  a keyed hash of the torn bytes' hash, not the hash or its size. A sink that is down
-  drops records after its queue fills; the local log stays complete.
-- Over stdio, the caller is a trusted local user: the identity comes from the command
-  line or the Git e-mail, asserted, not proven. Anyone who can run `kiwi serve` locally
-  can choose its `--principal` and can read the corpus's files; stdio governance keeps
-  an agent within its user's view and is for a person's own machine, not a shared
-  service. Policies should not trust the `stdio` channel more than `http`.
-- Agents are an allow-list: one `principals.yaml` does not list, or a token naming no
-  client, reads only what `default_agent` grants (nothing by default).
-- Over HTTP, Kiwi is an OAuth 2.1 resource server: it validates bearer tokens (HS256
-  secret, RSA / EC public keys or a JWKS file; signature, issuer, audience, expiry and
-  not-before), requires a `kiwi:` scope, and does not issue tokens. Run it behind TLS.
-- Internal errors reach MCP clients as a reference only; details (paths, tool output)
-  go to the server's standard error. A federated corpus the caller cannot see never
-  makes a call fail.
-- A pinned citation (`kiwi://atom/{id}@{rev}`) needs the atom to be readable now and
-  under the access it had then (by the current policy), and none of its paragraphs to
-  be held now only by content hidden from the caller. Only snapshots of the served
-  source's lineage are served (a commit's ancestors, never another branch), named in
-  full or by at least seven hex digits.
-- Every command that answers serves only the pack built from the snapshot its policy
-  was read from (`--rev`, `HEAD`, or the files of a directory as they are); without
-  that pack it refuses.
-- The audit chain detects edits, reordering and deletions inside the log. Truncation of
-  the tail is only detected against a saved anchor (`kiwi audit verify --anchor`). A
-  line a crash left half written is moved aside and recorded as a break in the chain,
-  which `kiwi audit verify` reports. `kiwi audit export` writes nothing from a log that
-  does not verify, and exports records exactly as sinks receive them (notes as their
-  keyed MACs); it needs the key file only for records that carry a note. The local
-  `note` of a refused or failed proposal may quote the paths the caller named.
-- A corpus configuration may read secrets only from the environment variables the
-  operator lists in `KIWI_SECRET_ENV`, and never the HS256 token secret, which is
-  reserved before any corpus opens.
-- Everything `kiwi_propose` tells the caller (accepted or refused, messages, compile
-  errors, lint, `merge`) is decided on the corpus stripped of what the caller cannot
-  see, every change before any real file is built. Hidden sections are then put back
-  by their own spans; a conflict with them never changes the answer, it marks the
-  proposal for an owner's review (the pull request says so without naming hidden
-  content; the audit note has the details). A file that would replace a hidden file is
-  left out of the commit, and a commit that would change any path its plan does not
-  name is refused.
-- `owner_review` is advisory unless the repository enforces it: on GitHub the pull
-  request is created as a draft labelled `kiwi:owner-review`, with the owners' reviews
-  requested after, and branch protection must keep such a pull request from merging
-  until an owner approves (see docs/configuration.md, "Proposals"). Where drafts are
-  not available (private repositories on GitHub's free plan) the label and branch
-  protection are the only guard.
-- A proposal's file that would replace any entry of the base tree the author cannot
-  see (a hidden document or directory, a non-Markdown file, a symbolic link, a
-  submodule) is left out of the commit; paths are compared after Unicode NFC
-  normalisation and case folding.
-- `--insecure-principal` disables HTTP authentication for local development, only
-  binds to loopback addresses, and acts on the `insecure` channel, never `http`.
-- `kiwi gaps` shows a writer a query only if the writer may read everything its asker
-  could read when asking.
+## Threat model
+
+Kiwi defends against:
+
+- **Callers**, people and agents, who try to learn what the policy hides from them, through
+  any tool, any argument, a cursor, a citation, a proposal or an error.
+- **Clients** that try to act beyond their grant, or to get a person to authorize them
+  (a client registered with an attacker's redirect, a client metadata document that changes).
+- **Anyone on the network**: unauthenticated requests, replayed or forged tokens, signals
+  and assertions, and URLs meant to reach the deployment's private network.
+- **A governance change** that tries to point a telemetry destination at the deployment's
+  own keys.
+- **Models and destinations** as recipients: an embedding or rerank service, or a webhook,
+  receives only what the policy and the configuration send it.
+
+Kiwi trusts:
+
+- **The operator** of the deployment, who holds its platform account, its secrets and its
+  data, and can read everything stored.
+- **Whoever merges to the served branch**, who changes content and governance alike; that is
+  why review must be enforced by branch protection.
+- **The platform and GitHub**: Cloudflare or the machine Node runs on, and GitHub as the
+  forge and the default sign-in.
+- **Kiwi Connect**, for deployments that use it, within what it is shown (below).
+
+## What Kiwi guarantees
+
+- **Permissions apply before ranking.** Every query runs inside the caller's view: the
+  permission classes a Cedar policy allows for the person or agent, the client's grant and
+  the credential's scopes together. BM25 reads only the postings of those classes and computes
+  its statistics from them, so hidden content changes neither scores nor counts. The leak
+  suites (`crates/kiwi-engine/tests/leak.rs`, `federation.rs`) hold every tool to answering
+  byte for byte as on a corpus without the hidden content.
+- **Callers are authenticated on every request.** People's agents hold OAuth 2.1 access
+  tokens the deployment issues after the person signs in with GitHub or the OIDC provider
+  `kiwi.toml` names, matched to a principal with `sso: true`; an unknown person is refused.
+  Autonomous agents hold Kiwi tokens, stored hashed. Tokens from any other issuer are never
+  accepted. The principal is resolved again against the served governance on every request.
+- **Only listed clients authorize.** There is no consent page and no dynamic client
+  registration: `/authorize` refuses a client not listed in `principals.yaml` before anything
+  is fetched or anyone is sent to sign in. A client's grant only narrows what a person reads,
+  and `kiwi:admin` reaches a client only when its entry says `admin: true`, through a
+  loopback redirect.
+- **Credentials are narrow and short-lived.** Access tokens live an hour and are bound to
+  `<origin>/mcp`; a grant ends when it goes seven days without a refresh, and `[signin]
+  grant_days` (30 by default) after the sign-in that made it however often it is refreshed,
+  and every refresh checks the person and the client again. Every Kiwi token expires (a
+  person's within 90 days, an agent's within `[tokens] agent_max_days`, 90 by default) and
+  holds at most the scopes of the credential that issued it, from a listed client, never
+  outliving that credential: a person's token keeps its client, and an agent's token is
+  bounded by the admin who issues it. `kiwi_admin` `revoke_token`
+  and `deny` take effect at once, through a deny-list checked on every request and refresh.
+- **Cursors and citations cannot cross views.** A cursor is sealed with the principal, the
+  client and the snapshot it was read from; a pinned citation is judged by the current
+  policy, and does not reopen a section narrowed since.
+- **Proposals cannot probe.** A proposal is decided on the caller's view alone; a conflict
+  with hidden content opens the pull request as a draft for the owners, without telling the
+  caller why.
+- **Governance cannot reach the deployment's keys.** A secret `kiwi.toml` names must start
+  with `KIWI_USER_`, a prefix no deployment secret uses, so a reviewed change can point a
+  destination at a secret, never at the Connect key, an App's private key or storage
+  credentials.
+- **Outbound requests reach public addresses only.** On Cloudflare through
+  `global_fetch_strictly_public`; on Node the process's `fetch` checks every address a host
+  resolves to and refuses private IP literals, except for the hosts the operator lists. A URL a
+  caller or a client metadata document names can never reach the deployment's network.
+- **Audit is never sampled and holds no content.** Each tool call's record names the principal,
+  client, credential, channel, tool, snapshot and status, the ids of the atoms returned (only
+  ever atoms the caller can see), and how many matches the policy withheld. Batches are
+  hash-chained and their Merkle roots anchored by the corpus coordinator, which refuses gaps
+  and forks, before the call is answered.
+- **Errors do not leak.** An internal error reaches the caller as a reference only; the
+  details stay in the deployment's logs under that reference.
+- **Knowledge gaps keep their askers' views.** `kiwi_admin gaps` shows a gap only to an admin
+  who may read every class any of its askers could read.
+
+## What Kiwi does not protect
+
+- **Content from the operator and the platform.** Snapshots, records and audit live in the
+  deployment's own storage, readable by whoever administers it.
+- **Unreviewed changes.** `kiwi_propose` never writes to the served branch, but review is
+  binding only when the repository protects that branch and requires review.
+- **Stdio identity.** Over stdio the person is whoever `--principal` names, chosen by whoever
+  starts the process. It keeps an agent inside that person's view on their own machine; it is
+  not authentication, and never for a shared service.
+- **Query text.** Queries are sent to the embedding and rerank services the deployment uses,
+  and recorded in audit only with `[telemetry] record_requests = true`, which sends them to
+  every destination; query text can itself be confidential.
+- **Record ingest over RPC on Cloudflare.** The `KiwiIngest` binding is the credential: a
+  Worker on the account that binds it writes records as any principal of `principals.yaml`
+  it names, unless that principal is denied.
+
+## Kiwi Connect
+
+Connect sees GitHub's webhooks for installations of the shared App and forwards only a minimal
+signal: the event kind and action, the installation and repository (id and `owner/name`), the
+ref, the shas before and after, whether a push was forced, the pull request's number, base
+branch and merge state, and the repositories an installation gained or lost. Content, commit
+messages and authors never pass through it. It mints installation tokens only for requests the
+registered deployment signs, and registration needs a GitHub user who administers the
+installation and proof that the deployment's origin holds the registered key.
+[apps/connect/README.md](apps/connect/README.md) has the protocol, and
+[kiwi.cooly.me/privacy](https://kiwi.cooly.me/privacy) what Connect stores. A deployment that
+must not depend on it uses a GitHub App of its own
+([docs/deploy.md](docs/deploy.md#use-your-own-github-app)).

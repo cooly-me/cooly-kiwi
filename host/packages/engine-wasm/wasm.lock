@@ -1,0 +1,12 @@
+{
+  "version": "0.3.0",
+  "sources": "d6502f1578f36bc45de30cafeee9bec3befd8a0aa9532cd92581e8dc3b825754",
+  "files": {
+    "kiwi_build.wasm": "4bda9feffb839426d8e5232bdb5de1816f108764cbad924b9019a5b21c579326",
+    "kiwi_build.js": "5308db4faf7022d35c883f0c7439430009f36eda87e7823d3e72b3a9c5540cac",
+    "kiwi_build.d.ts": "53441288ae7e93a77f27930849e7e3dac6488ebd177eb8f6bf2eadd50cc724a0",
+    "kiwi_query.wasm": "6f898de2bd6cb7ec169e14cc3d039955f96540c435a9851e87a8275e671fabca",
+    "kiwi_query.js": "0bc985bd6d1be003d9ffba8c142ec19e74f1a68a39cbcebc13f3fdec0b8be90a",
+    "kiwi_query.d.ts": "c74f356ed90bad2ff513eae4a1efaafd86d519d28b995e888dde75a610e86e55"
+  }
+}

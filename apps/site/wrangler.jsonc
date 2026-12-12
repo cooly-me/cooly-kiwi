@@ -1,0 +1,19 @@
+// The Kiwi landing page: static files served by Workers Static Assets, with no Worker code.
+// Every value is fit for a fork or a local run (`pnpm --filter @kiwi/site dev`); add a custom
+// domain route for your host before deploying. The Kiwi project's own site is
+// wrangler.production.jsonc.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "kiwi-site",
+  "compatibility_date": "2026-03-01",
+  "workers_dev": false,
+  "assets": {
+    "directory": "./public",
+    // /privacy serves privacy.html and /vi/ serves vi/index.html; /privacy.html redirects to
+    // /privacy and /vi to /vi/.
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page",
+  },
+  // Static pages log nothing.
+  "observability": { "enabled": false },
+}

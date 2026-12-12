@@ -1,303 +1,398 @@
-//! Kiwi third-party plugins as WebAssembly components (wasmtime + WIT).
+//! wasm-bindgen bindings of the Kiwi engine, with byte and JSON boundaries.
 //!
-//! A plugin exports the `kiwi:plugin` world (`wit/plugin.wit`) and imports nothing, so
-//! it has no file system, clock or network: it only sees the atoms the host passes.
-//! The host passes an atom only when the plugin declared `content` in its capability
-//! manifest *and* the corpus policy allows that plugin to read the atom's access chain
-//! (see `PolicyGate::plugin_allows`). Labels are passed only when declared. Every call
-//! runs in a fresh store with a fuel budget and a memory cap.
+//! Two modules are built from this crate:
 //!
-//! Plain core modules built with `wit-bindgen` (for `wasm32-unknown-unknown`) are
-//! turned into components when loaded.
+//! - the **build module** (default feature `build`): `compile_key`, `plan`, `compile`,
+//!   `passages`, `kept_passages`, `assemble`, `backfill`, `merge`, with everything
+//!   below;
+//! - the **query module** (`--no-default-features`): `view`, `embedder_classes`,
+//!   `manifest_summary`, `revision`, and the classes `Snapshot`, `ShardEngine` (a shard's
+//!   operations over its segments) and `QueryRun` (the coordinator, step by step),
+//!   without the compiler and its tokenizer data.
+//!
+//! [`api`] holds the calls as plain Rust; the `#[wasm_bindgen]` layer, built for
+//! `wasm32` only, converts `Uint8Array`s and strings and calls the host's block reader,
+//! a JavaScript function `(segmentId: string, offset: number, length: number) =>
+//! Uint8Array`, synchronously.
 
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-use std::path::Path;
-use std::sync::Arc;
+pub mod api;
+#[cfg(all(target_arch = "wasm32", feature = "build"))]
+mod host_bindings;
 
-use kiwi_core::model::AccessDecl;
-use kiwi_core::plugin::{Capabilities, Enricher, Finding, IndexDoc, Lint, Severity};
-use kiwi_core::{KiwiError, Pack};
-use wasmtime::component::{Component, Linker};
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
-
+#[cfg(target_arch = "wasm32")]
 mod bindings {
-    wasmtime::component::bindgen!({ path: "wit", world: "plugin" });
-}
+    use std::borrow::Cow;
+    use std::rc::Rc;
 
-use bindings::kiwi::plugin::types;
+    use js_sys::{Array, Function, Uint8Array};
+    use kiwi_core::{ContentId, KiwiError};
+    use kiwi_engine::BlockSource;
+    use wasm_bindgen::prelude::*;
 
-/// Decides whether a plugin may read content with an access chain.
-pub type Gate = Arc<dyn Fn(&str, &Capabilities, &[AccessDecl]) -> bool + Send + Sync>;
+    use crate::api;
 
-/// Fuel per call: enough for linting thousands of atoms, small enough to stop a loop.
-const FUEL: u64 = 2_000_000_000;
-/// Memory a plugin may grow to.
-const MEMORY_BYTES: usize = 256 * 1024 * 1024;
-
-fn err(plugin: &str, error: impl std::fmt::Display) -> KiwiError {
-    KiwiError::plugin(format!("wasm:{plugin}"), error)
-}
-
-/// A loaded plugin component.
-pub struct WasmPlugin {
-    engine: Engine,
-    component: Component,
-    linker: Linker<StoreLimits>,
-    name: String,
-    capabilities: Capabilities,
-    gate: Option<Gate>,
-}
-
-impl std::fmt::Debug for WasmPlugin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WasmPlugin")
-            .field("name", &self.name)
-            .field("capabilities", &self.capabilities)
-            .finish()
-    }
-}
-
-fn is_component(bytes: &[u8]) -> bool {
-    // A component's preamble is `\0asm` with layer 1 (bytes 6..8 = 01 00).
-    bytes.len() >= 8 && &bytes[..4] == b"\0asm" && bytes[6..8] == [1, 0]
-}
-
-impl WasmPlugin {
-    /// Loads a component (or a `wit-bindgen` core module) from bytes, as the plugin
-    /// `name`. The host chooses the name (the configuration's), never the component:
-    /// the policy governs the plugin as `plugin:<name>`, and a plugin that could name
-    /// itself could take the principal of a plugin the policy trusts more.
-    pub fn from_bytes(name: &str, bytes: &[u8], gate: Option<Gate>) -> kiwi_core::Result<Self> {
-        let label = name;
-        if name.is_empty()
-            || name.len() > 64
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err(err(label, format!("invalid plugin name `{name}`")));
-        }
-        let component_bytes = if is_component(bytes) {
-            bytes.to_vec()
-        } else {
-            wit_component::ComponentEncoder::default()
-                .module(bytes)
-                .and_then(|encoder| encoder.validate(true).encode())
-                .map_err(|e| err(label, format!("not a kiwi plugin: {e:#}")))?
-        };
-        let mut config = Config::new();
-        config.consume_fuel(true);
-        let engine = Engine::new(&config).map_err(|e| err(label, e))?;
-        let component = Component::new(&engine, &component_bytes).map_err(|e| err(label, e))?;
-        let linker = Linker::new(&engine);
-        let mut plugin = Self {
-            engine,
-            component,
-            linker,
-            name: label.to_owned(),
-            capabilities: Capabilities::default(),
-            gate,
-        };
-        // The component's own `name` export is not consulted.
-        let caps = plugin.with_instance(|instance, store| instance.call_capabilities(&mut *store))?;
-        plugin.capabilities = Capabilities {
-            content: caps.content,
-            labels: caps.labels,
-            network: caps.network,
-        };
-        Ok(plugin)
+    fn error(message: String) -> JsError {
+        JsError::new(&message)
     }
 
-    /// Loads a plugin file as the plugin `name`.
-    pub fn load(name: &str, path: &Path, gate: Option<Gate>) -> kiwi_core::Result<Self> {
-        let bytes = std::fs::read(path).map_err(|e| KiwiError::io(path, e))?;
-        Self::from_bytes(name, &bytes, gate)
-    }
+    /// The host's block reader, a JavaScript function `(segmentId, offset, length) =>
+    /// Uint8Array` called synchronously; both modules read segments through it.
+    pub(crate) struct JsBlocks(pub(crate) Function);
 
-    fn with_instance<T>(
-        &self,
-        run: impl FnOnce(&bindings::Plugin, &mut Store<StoreLimits>) -> wasmtime::Result<T>,
-    ) -> kiwi_core::Result<T> {
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(MEMORY_BYTES)
-            .instances(4)
-            .build();
-        let mut store = Store::new(&self.engine, limits);
-        store.limiter(|limits| limits);
-        store.set_fuel(FUEL).map_err(|e| err(&self.name, e))?;
-        let instance = bindings::Plugin::instantiate(&mut store, &self.component, &self.linker)
-            .map_err(|e| err(&self.name, e))?;
-        run(&instance, &mut store).map_err(|e| err(&self.name, e))
-    }
-
-    /// The plugin's name.
-    pub fn plugin_name(&self) -> &str {
-        &self.name
-    }
-
-    fn allowed(&self, chain: &[AccessDecl]) -> bool {
-        if !self.capabilities.content {
-            return false;
-        }
-        match &self.gate {
-            Some(gate) => gate(&self.name, &self.capabilities, chain),
-            None => true,
-        }
-    }
-
-    fn atom(&self, doc: &IndexDoc<'_>, chain: &[AccessDecl]) -> types::Atom {
-        types::Atom {
-            id: doc.id.to_owned(),
-            title: doc.title.to_owned(),
-            breadcrumb: doc.breadcrumb.to_owned(),
-            summary: doc.summary.to_owned(),
-            body: doc.body.to_owned(),
-            labels: if self.capabilities.labels {
-                chain.iter().map(|d| d.label.clone()).collect()
-            } else {
-                Vec::new()
-            },
-        }
-    }
-
-    /// Runs the plugin's lint over the atoms of `pack` it may read.
-    pub fn lint_pack(&self, pack: &Pack) -> kiwi_core::Result<Vec<Finding>> {
-        let data = pack.data();
-        let mut atoms = Vec::new();
-        for uid in 0..pack.atom_count() {
-            let Some(atom) = pack.atom(uid) else { continue };
-            let chain: Vec<AccessDecl> = data
-                .classes
-                .get(atom.class.to_native() as usize)
-                .map(|class| {
-                    class
-                        .chain
-                        .iter()
-                        .map(|d| {
-                            AccessDecl::new(d.label.as_str(), d.groups.iter().map(|g| g.as_str().to_owned()))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !self.allowed(&chain) {
-                continue;
+    impl BlockSource for JsBlocks {
+        fn read(&self, segment: &ContentId, offset: u64, len: u64) -> kiwi_core::Result<Cow<'_, [u8]>> {
+            let value = self
+                .0
+                .call3(
+                    &JsValue::NULL,
+                    &JsValue::from_str(&segment.to_hex()),
+                    &JsValue::from_f64(offset as f64),
+                    &JsValue::from_f64(len as f64),
+                )
+                .map_err(|e| KiwiError::InvalidInput(format!("the block reader failed: {e:?}")))?;
+            let bytes = value
+                .dyn_into::<Uint8Array>()
+                .map_err(|_| KiwiError::InvalidInput("the block reader must return a Uint8Array".into()))?
+                .to_vec();
+            if bytes.len() as u64 != len {
+                return Err(KiwiError::InvalidInput(format!(
+                    "the block reader returned {} bytes for {len}",
+                    bytes.len()
+                )));
             }
-            let body = pack.body(uid)?;
-            let doc = IndexDoc {
-                uid,
-                id: &atom.id,
-                title: &atom.title,
-                breadcrumb: &atom.l0,
-                summary: &atom.l1,
-                body: &body,
-                hash: &[0; 32],
-                class: atom.class.to_native(),
-                withheld: false,
-            };
-            atoms.push(self.atom(&doc, &chain));
+            Ok(Cow::Owned(bytes))
         }
-        let findings = self.with_instance(|instance, store| instance.call_lint(store, &atoms))?;
-        Ok(findings
-            .into_iter()
-            .map(|f| Finding {
-                severity: match f.severity {
-                    types::Severity::Warning => Severity::Warning,
-                    types::Severity::Error => Severity::Error,
-                },
-                rule: format!("{}/{}", self.name, f.rule),
-                id: f.id,
-                message: f.message,
-            })
-            .collect())
-    }
-}
-
-impl Lint for WasmPlugin {
-    fn name(&self) -> &str {
-        &self.name
     }
 
-    fn check(&self, pack: &Pack) -> kiwi_core::Result<Vec<Finding>> {
-        self.lint_pack(pack)
-    }
-}
-
-impl Enricher for WasmPlugin {
-    fn name(&self) -> &str {
-        &self.name
+    /// The classes an identity (`{principal, client, channel, session_labels?}`) may
+    /// read in a manifest: `{"classes": [...]}`, judged by `governance`'s policy when it
+    /// is given (a pinned snapshot under the current policy), else the manifest's own.
+    #[wasm_bindgen]
+    pub fn view(manifest: &[u8], identity: &str, governance: Option<Vec<u8>>) -> Result<String, JsError> {
+        api::view(manifest, identity, governance.as_deref()).map_err(error)
     }
 
-    fn capabilities(&self) -> Capabilities {
-        self.capabilities.clone()
+    /// The classes of a manifest its embedder (`{name, model, dims, network}`) may read,
+    /// judged by `governance`'s policy when it is given, else the manifest's own.
+    #[wasm_bindgen]
+    pub fn embedder_classes(
+        manifest: &[u8],
+        embedder: &str,
+        governance: Option<Vec<u8>>,
+    ) -> Result<String, JsError> {
+        api::embedder_classes(manifest, embedder, governance.as_deref()).map_err(error)
     }
 
-    fn summarize(&self, doc: &IndexDoc<'_>) -> kiwi_core::Result<Option<String>> {
-        // The build's plugin gate has already checked this atom's access chain.
-        if !self.capabilities.content {
-            return Ok(None);
+    /// A manifest's summary as JSON (segments to hydrate, lineage, embedder, missing
+    /// vectors, lint state).
+    #[wasm_bindgen]
+    pub fn manifest_summary(manifest: &[u8]) -> Result<String, JsError> {
+        api::manifest_summary(manifest).map_err(error)
+    }
+
+    /// The engine's compile revision.
+    #[wasm_bindgen]
+    pub fn revision() -> String {
+        api::revision()
+    }
+
+    /// A decoded manifest, shared by the query runs and shard engines of one snapshot;
+    /// hosts keep one per manifest.
+    #[wasm_bindgen]
+    pub struct Snapshot(Rc<kiwi_engine::query::Snapshot>);
+
+    #[wasm_bindgen]
+    impl Snapshot {
+        /// Decodes a manifest.
+        #[wasm_bindgen(constructor)]
+        pub fn new(manifest: &[u8]) -> Result<Snapshot, JsError> {
+            kiwi_engine::query::Snapshot::decode(manifest)
+                .map(|s| Snapshot(Rc::new(s)))
+                .map_err(|e| JsError::new(&e.to_string()))
         }
-        let atom = self.atom(doc, &[]);
-        self.with_instance(|instance, store| instance.call_summarize(store, &atom))
-    }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+        /// The commit it is of.
+        #[wasm_bindgen(getter)]
+        pub fn commit(&self) -> String {
+            self.0.manifest.commit.clone()
+        }
 
-    fn example() -> Vec<u8> {
-        std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../plugins/example-lint/example_lint.wasm"
-        ))
-        .unwrap()
+        /// Its content id (hex): the BLAKE3 of the manifest's bytes.
+        #[wasm_bindgen(getter)]
+        pub fn id(&self) -> String {
+            self.0.id.to_hex()
+        }
     }
 
-    #[test]
-    fn loads_the_example_and_reads_its_manifest() {
-        let plugin = WasmPlugin::from_bytes("example", &example(), None).unwrap();
-        // The host's name, not the one the component reports (`example-lint`).
-        assert_eq!(plugin.plugin_name(), "example");
-        assert!(plugin.capabilities.content);
-        assert!(plugin.capabilities.network.is_empty());
-        let hash = [0u8; 32];
-        let doc = IndexDoc {
-            uid: 0,
-            id: "a#b",
-            title: "Retries",
-            breadcrumb: "A › Retries",
-            summary: "Retries",
-            body: "Clients retry with backoff. More text follows here.",
-            hash: &hash,
-            class: 0,
-            withheld: false,
+    /// Memtable rows from JavaScript objects `{path, version, deleted, body?, vector?}`.
+    fn memtable_rows(rows: &Array) -> Result<Vec<kiwi_engine::query::shard::MemtableRow>, JsError> {
+        let field = |row: &JsValue, name: &str| {
+            js_sys::Reflect::get(row, &JsValue::from_str(name))
+                .map_err(|_| JsError::new(&format!("a memtable row has no `{name}`")))
         };
-        assert_eq!(
-            Enricher::summarize(&plugin, &doc).unwrap().as_deref(),
-            Some("Clients retry with backoff.")
-        );
+        let bytes = |value: JsValue, name: &str| -> Result<Option<Vec<u8>>, JsError> {
+            if value.is_undefined() || value.is_null() {
+                return Ok(None);
+            }
+            value
+                .dyn_into::<Uint8Array>()
+                .map(|b| Some(b.to_vec()))
+                .map_err(|_| JsError::new(&format!("a memtable row's `{name}` must be a Uint8Array")))
+        };
+        let mut out = Vec::with_capacity(rows.length() as usize);
+        for row in rows.iter() {
+            let path = field(&row, "path")?
+                .as_string()
+                .ok_or_else(|| JsError::new("a memtable row's `path` must be a string"))?;
+            let version = field(&row, "version")?;
+            let version = match version.as_f64() {
+                Some(v) if v >= 0.0 && v.fract() == 0.0 && v <= 9_007_199_254_740_991.0 => v as u64,
+                _ => u64::try_from(js_sys::BigInt::from(version))
+                    .map_err(|_| JsError::new("a memtable row's `version` must be a whole number"))?,
+            };
+            out.push(kiwi_engine::query::shard::MemtableRow {
+                path,
+                version,
+                deleted: field(&row, "deleted")?.is_truthy(),
+                body: bytes(field(&row, "body")?, "body")?,
+                vector: bytes(field(&row, "vector")?, "vector")?,
+            });
+        }
+        Ok(out)
     }
 
-    #[test]
-    fn the_policy_sees_the_configured_name() {
-        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let log = Arc::clone(&asked);
-        let gate: Gate = Arc::new(move |name: &str, _: &Capabilities, _: &[AccessDecl]| {
-            log.lock().unwrap().push(name.to_owned());
-            false
-        });
-        let plugin = WasmPlugin::from_bytes("site-lint", &example(), Some(gate)).unwrap();
-        assert!(!plugin.allowed(&[AccessDecl::new("internal", Vec::new())]));
-        assert_eq!(*asked.lock().unwrap(), vec!["site-lint".to_owned()]);
-        assert!(WasmPlugin::from_bytes("bad name", &example(), None).is_err());
+    /// One shard's engine over the segments it holds of one snapshot.
+    #[wasm_bindgen]
+    pub struct ShardEngine(kiwi_engine::query::ShardEngine);
+
+    #[wasm_bindgen]
+    impl ShardEngine {
+        /// Opens the segments `segments` (hex ids) of `snapshot`, read through the host's
+        /// synchronous `read_block`.
+        #[wasm_bindgen(constructor)]
+        pub fn new(
+            snapshot: &Snapshot,
+            segments: Vec<String>,
+            read_block: Function,
+        ) -> Result<ShardEngine, JsError> {
+            api::query::open_shard_of(Rc::clone(&snapshot.0), &segments, Box::new(JsBlocks(read_block)))
+                .map(ShardEngine)
+                .map_err(error)
+        }
+
+        /// Runs one operation (`lookup`, `incoming`, `atoms`, `stats`, `search`, `map`,
+        /// `literal`, `paragraphs`, `overlay`) on an envelope of JSON request bytes;
+        /// answers JSON bytes. A request for another manifest or memtable state fails
+        /// with a message starting with `stale_manifest`.
+        pub fn query(&self, op: &str, request: &[u8]) -> Result<Vec<u8>, JsError> {
+            self.0
+                .query(op, request)
+                .map_err(|e| JsError::new(&e.to_string()))
+        }
+
+        /// Replaces the shard's memtable with `rows`, as the host's memtable reader scans
+        /// them: an array of `{path, version, deleted, body?: Uint8Array, vector?:
+        /// Uint8Array}` (`body` a compiled record, `vector` its `[passage hash: 32][dims:
+        /// u32 LE][dims × f32 LE]` records).
+        #[wasm_bindgen(js_name = setMemtable)]
+        pub fn set_memtable(&mut self, rows: Array) -> Result<(), JsError> {
+            let rows = memtable_rows(&rows)?;
+            self.0
+                .set_memtable(&rows)
+                .map_err(|e| JsError::new(&e.to_string()))
+        }
+
+        /// Applies what changed in the memtable since it was last set or applied: the
+        /// `rows` written (in `setMemtable`'s shape) and the paths `removed`. Only those
+        /// records are indexed again.
+        #[wasm_bindgen(js_name = applyMemtable)]
+        pub fn apply_memtable(&mut self, rows: Array, removed: Vec<String>) -> Result<(), JsError> {
+            let rows = memtable_rows(&rows)?;
+            self.0
+                .apply_memtable(&rows, &removed)
+                .map_err(|e| JsError::new(&e.to_string()))
+        }
+
+        /// Sets the most live vectors one exact dense scan of this shard reads.
+        #[wasm_bindgen(js_name = setDenseCap)]
+        pub fn set_dense_cap(&mut self, cap: u32) {
+            self.0.set_dense_cap(cap as usize);
+        }
+
+        /// Bytes read through the block reader so far.
+        #[wasm_bindgen(js_name = bytesRead)]
+        pub fn bytes_read(&self) -> f64 {
+            self.0.bytes_read() as f64
+        }
     }
 
-    #[test]
-    fn rejects_non_plugins() {
-        assert!(WasmPlugin::from_bytes("junk", b"not wasm", None).is_err());
-        // A valid module that does not export the world.
-        let empty = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-        assert!(WasmPlugin::from_bytes("empty", &empty, None).is_err());
+    /// A query in progress (see `api::query`): give it its snapshots, then step, answer
+    /// each round's calls, and step again until it is done.
+    #[wasm_bindgen]
+    pub struct QueryRun(api::query::QueryRun);
+
+    #[wasm_bindgen]
+    impl QueryRun {
+        /// Parses a query: `{corpora, tool, request, pinned?}`.
+        #[wasm_bindgen(constructor)]
+        pub fn new(input: &str) -> Result<QueryRun, JsError> {
+            api::query::QueryRun::new(input).map(QueryRun).map_err(error)
+        }
+
+        /// Gives corpus `index` its current snapshot.
+        #[wasm_bindgen(js_name = setSnapshot)]
+        pub fn set_snapshot(&mut self, index: usize, snapshot: &Snapshot) -> Result<(), JsError> {
+            self.0.set_snapshot(index, Rc::clone(&snapshot.0)).map_err(error)
+        }
+
+        /// Gives a resource call its pinned snapshot.
+        #[wasm_bindgen(js_name = setPinned)]
+        pub fn set_pinned(&mut self, snapshot: &Snapshot) -> Result<(), JsError> {
+            self.0.set_pinned(Rc::clone(&snapshot.0)).map_err(error)
+        }
+
+        /// Gives the replies of the last step's calls, in order: each a `Uint8Array`, or a
+        /// string saying why the call failed. Refused when they do not number the calls.
+        pub fn reply(&mut self, replies: Array) -> Result<(), JsError> {
+            let mut out = Vec::with_capacity(replies.length() as usize);
+            for value in replies.iter() {
+                if let Some(message) = value.as_string() {
+                    out.push(Err(message));
+                } else {
+                    let bytes = value
+                        .dyn_into::<Uint8Array>()
+                        .map_err(|_| JsError::new("a reply must be a Uint8Array or a string"))?;
+                    out.push(Ok(bytes.to_vec()));
+                }
+            }
+            self.0.reply(out).map_err(error)
+        }
+
+        /// The next step: `{calls}`, `{done}`, `{invalid}` or `{stale}`, as JSON.
+        pub fn step(&mut self) -> Result<String, JsError> {
+            self.0.step().map_err(error)
+        }
+    }
+
+    #[cfg(feature = "build")]
+    pub(crate) mod build {
+        use js_sys::{Array, Function, Object, Reflect, Uint8Array};
+        use wasm_bindgen::prelude::*;
+
+        use super::{JsBlocks, error};
+        use crate::api;
+
+        pub(crate) fn result(
+            segment: Option<Vec<u8>>,
+            manifest: Option<Vec<u8>>,
+            json: &str,
+        ) -> Result<Object, JsError> {
+            let object = Object::new();
+            let bytes =
+                |b: Option<Vec<u8>>| b.map_or(JsValue::NULL, |b| Uint8Array::from(b.as_slice()).into());
+            for (key, value) in [
+                ("segment", bytes(segment)),
+                ("manifest", bytes(manifest)),
+                ("json", JsValue::from_str(json)),
+            ] {
+                Reflect::set(&object, &JsValue::from_str(key), &value)
+                    .map_err(|_| JsError::new("could not build the result"))?;
+            }
+            Ok(object)
+        }
+
+        /// The compile key of a document: `{path, bytes_hash, defaults, kiwi_toml?}`.
+        #[wasm_bindgen]
+        pub fn compile_key(input: &str) -> Result<String, JsError> {
+            api::compile_key(input).map_err(error)
+        }
+
+        /// Plans a build: `previous` manifest bytes (or null) and `{tree, governance,
+        /// embedder?}`; returns the plan's JSON.
+        #[wasm_bindgen]
+        pub fn plan(previous: Option<Vec<u8>>, input: &str) -> Result<String, JsError> {
+            api::plan(previous.as_deref(), input).map_err(error)
+        }
+
+        /// Compiles a document; returns its `CompiledDoc` bytes.
+        #[wasm_bindgen]
+        pub fn compile(
+            path: &str,
+            bytes: &[u8],
+            defaults: &str,
+            kiwi_toml: Option<String>,
+        ) -> Result<Vec<u8>, JsError> {
+            api::compile(path, bytes, defaults, kiwi_toml).map_err(error)
+        }
+
+        /// The passages of a compiled document the embedder may read, as JSON.
+        #[wasm_bindgen]
+        pub fn passages(doc: &[u8], governance: &str, embedder: &str) -> Result<String, JsError> {
+            api::passages(doc, governance, embedder).map_err(error)
+        }
+
+        /// The passages of kept documents (a plan's `refresh`) the embedder may read.
+        #[wasm_bindgen]
+        pub fn kept_passages(
+            manifest: &[u8],
+            paths: &str,
+            embedder: &str,
+            read_block: &Function,
+        ) -> Result<String, JsError> {
+            api::kept_passages(manifest, paths, embedder, &JsBlocks(read_block.clone())).map_err(error)
+        }
+
+        /// Assembles a snapshot. Returns `{segment: Uint8Array | null, manifest:
+        /// Uint8Array | null, json: string}`; `json` holds the ids, key conflicts, lint
+        /// delta, `merge_due` and the report.
+        #[wasm_bindgen]
+        pub fn assemble(
+            request: &str,
+            previous: Option<Vec<u8>>,
+            docs: Array,
+            vectors: &[u8],
+            read_block: &Function,
+        ) -> Result<Object, JsError> {
+            let docs: Vec<Vec<u8>> = docs
+                .iter()
+                .map(|d| {
+                    d.dyn_into::<Uint8Array>()
+                        .map(|a| a.to_vec())
+                        .map_err(|_| JsError::new("documents must be Uint8Arrays"))
+                })
+                .collect::<Result<_, _>>()?;
+            let out = api::assemble(
+                request,
+                previous.as_deref(),
+                &docs,
+                vectors,
+                &JsBlocks(read_block.clone()),
+            )
+            .map_err(error)?;
+            result(out.segment, out.manifest, &out.json)
+        }
+
+        /// Writes again the vectors of kept documents that need them, without a
+        /// compile. Answers like `assemble`.
+        #[wasm_bindgen]
+        pub fn backfill(
+            manifest: &[u8],
+            embedder: &str,
+            vectors: &[u8],
+            read_block: &Function,
+        ) -> Result<Object, JsError> {
+            let out =
+                api::backfill(manifest, embedder, vectors, &JsBlocks(read_block.clone())).map_err(error)?;
+            result(out.segment, out.manifest, &out.json)
+        }
+
+        /// Merges a manifest's segments into a new base. Answers like `assemble`.
+        #[wasm_bindgen]
+        pub fn merge(manifest: &[u8], read_block: &Function) -> Result<Object, JsError> {
+            let out = api::merge(manifest, &JsBlocks(read_block.clone())).map_err(error)?;
+            result(out.segment, Some(out.manifest), &out.json)
+        }
     }
 }

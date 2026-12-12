@@ -1,22 +1,47 @@
-//! The policy gate: Cedar decides, once per identity and pack, which permission
-//! classes a caller may read. The planner then works on the OR of those classes'
-//! bitmaps, so no ranking tier ever sees anything else.
+//! The policy gate: Cedar decides which permission classes an identity may read. A
+//! query then works on those classes only, so no ranking tier ever sees anything else.
 //!
 //! The effective permission is the intersection of three things (on-behalf-of):
-//! what Cedar allows the *user*, the labels the *agent's* grant covers, and the labels
-//! the *session* was granted. An agent never sees more than the person it acts for.
+//! what Cedar allows the *principal*, the labels the *client's* grant covers, and the
+//! labels the *session's credential* was granted. A client never sees more than the
+//! principal it acts for.
+//!
+//! Cedar sees principals as `Kiwi::User` entities (with `groups` and `kind`
+//! attributes, members of their `Kiwi::Group`s), content as `Kiwi::Content` entities
+//! with a `label` and `groups`, actions `read`, `propose` and `merge`, and a context
+//! with the `client` and the `channel`.
 
-use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::Mutex;
 
-use cedar_policy::{Authorizer, Context, Decision, Entities, EntityUid, PolicySet, Request};
+use cedar_policy::{
+    Authorizer, Context, Decision, Entities, EntityUid, PolicySet, Request, Schema, ValidationMode, Validator,
+};
+use kiwi_core::ClassId;
 use kiwi_core::model::AccessDecl;
-use kiwi_core::plugin::Capabilities;
-use kiwi_core::{Pack, View};
 use serde_json::json;
 
-use crate::directory::{Directory, Identity};
+use crate::directory::{Directory, Identity, PLUGIN_CLIENT, PrincipalKind};
+
+/// The Cedar schema every policy is validated against: what principals, content,
+/// actions and the context are. A policy that names anything else (an attribute that
+/// does not exist, such as the 0.2 `context.agent`) is refused rather than left to
+/// fail open.
+pub const SCHEMA: &str = r#"
+namespace Kiwi {
+  entity Group;
+  entity User in [Group] { groups: Set<String>, kind: String };
+  entity Content { label: String, groups: Set<String> };
+  action read, propose, merge appliesTo {
+    principal: [User],
+    resource: [Content],
+    context: { client: String, channel: String }
+  };
+}
+"#;
+
+/// The revision of how access is matched and decided (`KIWIOWNERS` patterns, chains,
+/// the schema): part of the engine's compile revision.
+pub const MATCHING_REVISION: &str = "access-1";
 
 /// Errors of the policy gate.
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +49,9 @@ pub enum PolicyError {
     /// The Cedar policy does not parse.
     #[error("policy: {0}")]
     Parse(String),
+    /// The Cedar policy does not validate against [`SCHEMA`].
+    #[error("policy does not validate against the Kiwi schema: {0}")]
+    Invalid(String),
     /// An entity or request could not be built.
     #[error("policy request: {0}")]
     Request(String),
@@ -55,14 +83,13 @@ pub struct PolicyGate {
     policies: PolicySet,
     directory: Directory,
     authorizer: Authorizer,
-    cache: Mutex<HashMap<(String, Identity), Vec<u32>>>,
 }
 
 impl std::fmt::Debug for PolicyGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PolicyGate")
-            .field("users", &self.directory.users.len())
-            .field("agents", &self.directory.agents.len())
+            .field("principals", &self.directory.principals.len())
+            .field("clients", &self.directory.clients.len())
             .finish()
     }
 }
@@ -75,11 +102,17 @@ impl PolicyGate {
     /// Compiles a Cedar policy source with a directory.
     pub fn new(policy: &str, directory: Directory) -> Result<Self, PolicyError> {
         let policies = PolicySet::from_str(policy).map_err(|e| PolicyError::Parse(e.to_string()))?;
+        let (schema, _) =
+            Schema::from_cedarschema_str(SCHEMA).map_err(|e| PolicyError::Parse(e.to_string()))?;
+        let result = Validator::new(schema).validate(&policies, ValidationMode::Strict);
+        if !result.validation_passed() {
+            let errors: Vec<String> = result.validation_errors().map(|e| e.to_string()).collect();
+            return Err(PolicyError::Invalid(errors.join("; ")));
+        }
         Ok(Self {
             policies,
             directory,
             authorizer: Authorizer::new(),
-            cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -89,14 +122,15 @@ impl PolicyGate {
     }
 
     fn entities(&self, identity: &Identity, decl: &AccessDecl) -> Result<Entities, PolicyError> {
-        let groups: Vec<String> = self
-            .directory
-            .user(&identity.principal)
-            .map(|u| u.groups.clone())
-            .unwrap_or_default();
+        let groups: Vec<String> = self.directory.groups(&identity.principal).to_vec();
+        let kind = match self.directory.principal(&identity.principal).map(|p| p.kind) {
+            Some(PrincipalKind::Agent) => "agent",
+            Some(PrincipalKind::Person) => "person",
+            None => "unknown",
+        };
         let mut entities = vec![json!({
             "uid": { "type": "Kiwi::User", "id": identity.principal },
-            "attrs": { "groups": groups },
+            "attrs": { "groups": groups, "kind": kind },
             "parents": groups.iter().map(|g| json!({ "type": "Kiwi::Group", "id": g })).collect::<Vec<_>>(),
         })];
         for group in &groups {
@@ -113,7 +147,7 @@ impl PolicyGate {
     }
 
     /// Whether Cedar allows `action` for `identity` on content declared `decl`
-    /// (before the agent and session limits).
+    /// (before the client and session limits).
     pub fn cedar_allows(
         &self,
         identity: &Identity,
@@ -133,7 +167,7 @@ impl PolicyGate {
         ))
         .map_err(|e| PolicyError::Request(e.to_string()))?;
         let context = Context::from_json_value(
-            json!({ "agent": identity.agent, "channel": identity.channel }),
+            json!({ "client": identity.client, "channel": identity.channel }),
             None,
         )
         .map_err(|e| PolicyError::Request(e.to_string()))?;
@@ -144,18 +178,18 @@ impl PolicyGate {
         Ok(response.decision() == Decision::Allow)
     }
 
-    /// Whether the agent's grant and the session's scope cover a label. An agent the
-    /// directory does not list has the directory's default grant (none by default).
+    /// Whether the client's grant and the session's scope cover a label. A client the
+    /// directory does not list has its default grant (none by default).
     fn scopes_allow(&self, identity: &Identity, label: &str) -> bool {
-        let agent_ok = self
+        let client_ok = self
             .directory
-            .agent_labels(&identity.agent)
+            .client_labels(&identity.client)
             .is_none_or(|l| l.iter().any(|x| x == label));
         let session_ok = identity
             .session_labels
             .as_ref()
             .is_none_or(|l| l.iter().any(|x| x == label));
-        agent_ok && session_ok
+        client_ok && session_ok
     }
 
     /// Whether `identity` may read content behind a whole access chain.
@@ -170,42 +204,25 @@ impl PolicyGate {
         Ok(!chain.is_empty())
     }
 
-    /// The permission classes of `pack` that `identity` may read (cached per pack).
-    pub fn classes(&self, pack: &Pack, identity: &Identity) -> Result<Vec<u32>, PolicyError> {
-        let key = (pack.id().to_owned(), identity.clone());
-        if let Ok(cache) = self.cache.lock()
-            && let Some(hit) = cache.get(&key)
-        {
-            return Ok(hit.clone());
-        }
+    /// The classes of `classes` (each with its access chain) that `identity` may read,
+    /// in the order given. Callers cache the answer per governance version.
+    pub fn allowed_classes(
+        &self,
+        classes: &[(ClassId, Vec<AccessDecl>)],
+        identity: &Identity,
+    ) -> Result<Vec<ClassId>, PolicyError> {
         let mut allowed = Vec::new();
-        for (index, class) in pack.data().classes.iter().enumerate() {
-            let chain: Vec<AccessDecl> = class
-                .chain
-                .iter()
-                .map(|d| AccessDecl::new(d.label.as_str(), d.groups.iter().map(|g| g.as_str().to_owned())))
-                .collect();
-            if self.allows_chain(identity, &chain)? {
-                allowed.push(index as u32);
+        for (id, chain) in classes {
+            if self.allows_chain(identity, chain)? {
+                allowed.push(*id);
             }
-        }
-        if let Ok(mut cache) = self.cache.lock() {
-            if cache.len() > 4096 {
-                cache.clear();
-            }
-            cache.insert(key, allowed.clone());
         }
         Ok(allowed)
     }
 
-    /// The view of `pack` for `identity`: the OR of its permitted class bitmaps.
-    pub fn view(&self, pack: &Pack, identity: &Identity) -> Result<View, PolicyError> {
-        Ok(View::from_classes(pack, self.classes(pack, identity)?))
-    }
-
-    /// Whether the policy alone (no agent grant, no session limit) lets the user of
-    /// `identity` do `action` on content behind `chain`; `kiwi policy test` checks this
-    /// for cases that name no agent. Writes also need the read.
+    /// Whether the policy alone (no client grant, no session limit) lets the principal
+    /// of `identity` do `action` on content behind `chain`; `kiwi policy test` checks
+    /// this for cases that name no client. Writes also need the read.
     pub fn user_allows(
         &self,
         identity: &Identity,
@@ -241,23 +258,19 @@ impl PolicyGate {
         Ok(true)
     }
 
-    /// Governance over plugins: a plugin is treated as the principal
-    /// `Kiwi::User::"plugin:<name>"` with `context.agent = "plugin"` and
-    /// `context.channel = "network"` when it declares network access, else `"local"`.
-    pub fn plugin_allows(&self, name: &str, caps: &Capabilities, chain: &[AccessDecl]) -> bool {
+    /// Governance over plugins (an embedder, a reranker): a plugin is the principal
+    /// `Kiwi::User::"plugin:<name>"` acting through the client `plugin`, on the
+    /// `network` channel when it sends content off the machine, else `local`.
+    pub fn plugin_allows(&self, name: &str, network: bool, chain: &[AccessDecl]) -> bool {
         let identity = Identity::new(
             format!("plugin:{name}"),
-            "plugin",
-            if caps.network.is_empty() {
-                "local"
-            } else {
-                "network"
-            },
+            PLUGIN_CLIENT,
+            if network { "network" } else { "local" },
         );
-        chain
-            .iter()
-            .all(|decl| self.cedar_allows(&identity, Action::Read, decl).unwrap_or(false))
-            && !chain.is_empty()
+        !chain.is_empty()
+            && chain
+                .iter()
+                .all(|decl| self.cedar_allows(&identity, Action::Read, decl).unwrap_or(false))
     }
 }
 
@@ -269,12 +282,12 @@ mod tests {
     const POLICY: &str = r#"
 permit (principal, action == Kiwi::Action::"read", resource) when { resource.label == "public" };
 permit (principal in Kiwi::Group::"staff", action == Kiwi::Action::"read", resource) when { resource.label == "internal" };
-permit (principal, action == Kiwi::Action::"read", resource) when { context.agent == "plugin" && context.channel == "local" };
+permit (principal, action == Kiwi::Action::"read", resource) when { context.client == "plugin" && context.channel == "local" };
 "#;
 
     fn gate() -> PolicyGate {
         let directory = Directory::parse(
-            "users:\n  - id: alice\n    groups: [staff]\nagents:\n  - id: claude-code\n  - id: narrow\n    labels: [public]\n",
+            "principals:\n  - id: alice\n    groups: [staff]\nclients:\n  - id: claude-code\n  - id: narrow\n    labels: [public]\n",
         )
         .unwrap();
         PolicyGate::new(POLICY, directory).unwrap()
@@ -300,7 +313,7 @@ permit (principal, action == Kiwi::Action::"read", resource) when { context.agen
             !gate
                 .allows_chain(&narrow, std::slice::from_ref(&internal))
                 .unwrap(),
-            "agent grant"
+            "client grant"
         );
         let mut session = alice.clone();
         session.session_labels = Some(vec!["public".into()]);
@@ -310,12 +323,12 @@ permit (principal, action == Kiwi::Action::"read", resource) when { context.agen
                 .unwrap(),
             "session scope"
         );
-        // An agent the directory does not list, or a token that names no client,
-        // reads nothing: the default grant is empty.
+        // A client the directory does not list and a credential that names no client
+        // read nothing: their default grant is empty.
         let public = [AccessDecl::new("public", Vec::new())];
-        for agent in ["unlisted-agent", crate::directory::UNIDENTIFIED_AGENT] {
-            let stranger = Identity::new("alice", agent, "http");
-            assert!(!gate.allows_chain(&stranger, &public).unwrap(), "{agent}");
+        for client in ["unlisted-client", crate::directory::UNIDENTIFIED_CLIENT] {
+            let stranger = Identity::new("alice", client, "http");
+            assert!(!gate.allows_chain(&stranger, &public).unwrap(), "{client}");
             assert!(
                 !gate
                     .allows_chain(&stranger, std::slice::from_ref(&internal))
@@ -328,20 +341,49 @@ permit (principal, action == Kiwi::Action::"read", resource) when { context.agen
     #[test]
     fn network_plugins_read_public_only() {
         let gate = gate();
-        let local = Capabilities {
-            content: true,
-            labels: false,
-            network: Vec::new(),
-        };
-        let remote = Capabilities {
-            content: true,
-            labels: false,
-            network: vec!["api.example.com".into()],
-        };
         let internal = [AccessDecl::new("internal", Vec::new())];
         let public = [AccessDecl::new("public", Vec::new())];
-        assert!(gate.plugin_allows("p", &local, &internal));
-        assert!(!gate.plugin_allows("p", &remote, &internal));
-        assert!(gate.plugin_allows("p", &remote, &public));
+        assert!(gate.plugin_allows("p", false, &internal));
+        assert!(!gate.plugin_allows("p", true, &internal));
+        assert!(gate.plugin_allows("p", true, &public));
+    }
+
+    #[test]
+    fn allowed_classes_follow_their_chains() {
+        let gate = gate();
+        let chains = [
+            vec![AccessDecl::new("public", Vec::new())],
+            vec![AccessDecl::new("internal", Vec::new())],
+            vec![
+                AccessDecl::new("internal", Vec::new()),
+                AccessDecl::new("confidential", ["finance".to_owned()]),
+            ],
+        ];
+        let classes: Vec<(ClassId, Vec<AccessDecl>)> =
+            chains.iter().map(|c| (ClassId::of_chain(c), c.clone())).collect();
+        let alice = Identity::new("alice", "claude-code", "stdio");
+        assert_eq!(
+            gate.allowed_classes(&classes, &alice).unwrap(),
+            vec![classes[0].0, classes[1].0]
+        );
+        let carl = Identity::new("carl", "claude-code", "stdio");
+        assert_eq!(gate.allowed_classes(&classes, &carl).unwrap(), vec![classes[0].0]);
+    }
+
+    #[test]
+    fn policies_must_validate_against_the_schema() {
+        let directory = Directory::default();
+        // The 0.2 context key: a `forbid` on it would never match, so it is refused.
+        let old = r#"forbid (principal, action, resource) when { context.agent == "untrusted" };"#;
+        let err = PolicyGate::new(old, directory.clone()).unwrap_err();
+        assert!(matches!(err, PolicyError::Invalid(_)), "{err}");
+        for bad in [
+            r#"permit (principal, action, resource) when { resource.owner == "x" };"#,
+            r#"permit (principal, action == Kiwi::Action::"delete", resource);"#,
+            r#"permit (principal, action, resource) when { principal.groups == "eng" };"#,
+        ] {
+            assert!(PolicyGate::new(bad, directory.clone()).is_err(), "{bad}");
+        }
+        assert!(PolicyGate::new(POLICY, directory).is_ok());
     }
 }

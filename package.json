@@ -1,0 +1,66 @@
+{
+  "name": "kiwi-workspace",
+  "version": "0.3.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "pnpm@10.26.2",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "build": "pnpm --filter @kiwi/engine-wasm prebuilt",
+    "deploy": "wrangler deploy",
+    "kiwi": "pnpm --silent --filter cooly-kiwi build && node host/packages/cli/dist/kiwi.mjs",
+    "typecheck": "pnpm -r --parallel run typecheck",
+    "test": "pnpm -r run test",
+    "lint": "eslint . && prettier --check .",
+    "format": "prettier --write ."
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.1",
+    "eslint": "^9.39.1",
+    "prettier": "^3.6.2",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.46.4",
+    "vitest": "^3.2.4",
+    "wrangler": "4.169.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "KIWI_ORIGIN": {
+        "description": "Your deployment's https origin: its custom domain (`https://kiwi.example.org`) or its `workers.dev` URL. `npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin <url>` can set it later."
+      },
+      "KIWI_CORPUS_NAME": {
+        "description": "The corpus's name; keep `default` unless you serve several."
+      },
+      "KIWI_FORGE": {
+        "description": "Keep `none`: the operator CLI's `connect` command (`npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect`) switches it to `connect` once you install the [Cooly Kiwi](https://github.com/apps/cooly-kiwi) GitHub App."
+      },
+      "KIWI_CONNECT_URL": {
+        "description": "Kiwi Connect, the Kiwi project's relay to GitHub. Keep the default."
+      },
+      "KIWI_REPOSITORY": {
+        "description": "Your knowledge repository, `owner/name`; `kiwi connect` asks for it."
+      },
+      "KIWI_BRANCH": {
+        "description": "The branch Kiwi serves."
+      },
+      "KIWI_EMBEDDER": {
+        "description": "`off` (Kiwi answers lexically and sends no text to a model) or `workers-ai` (dense search with Workers AI's embeddings, billed to your account)."
+      },
+      "KIWI_RERANKER": {
+        "description": "`off` (the fused order stands) or `workers-ai` (Workers AI reranks the close calls, billed to your account)."
+      },
+      "KIWI_LOCATION_HINT": {
+        "description": "Where Kiwi's Durable Objects are created, near the people who read your knowledge base: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `oc`, `afr` or `me`; empty for wherever the first request comes from. Choose it now: objects never move later. Create the R2 bucket in the same location first (docs/deploy.md, \"Choose where data lives\")."
+      },
+      "KIWI_BLOBS": {
+        "description": "The R2 bucket for segments, manifests and the telemetry archive."
+      },
+      "KIWI_OAUTH_KV": {
+        "description": "OAuth grants and tokens."
+      }
+    }
+  }
+}
