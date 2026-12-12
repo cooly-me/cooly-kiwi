@@ -13,7 +13,9 @@ import {
   BuildSignalRouter,
   BuildContext,
   FETCH_BLOCK,
+  SettingsError,
   readConfig,
+  readSettings,
   recordCorpora,
   recordPathAllowed,
   type BuildDeps,
@@ -167,15 +169,12 @@ describe("signals", () => {
 describe("record corpora", () => {
   it("reads [records] and keeps paths under the prefixes", () => {
     const corpora = recordCorpora(
-      {
-        tickets: { prefixes: ["tickets/"], max_rows: 10 },
-        kb: { prefixes: ["x/"] },
-        broken: { prefixes: [] },
-        "bad name!": { prefixes: ["y/"] },
-      },
+      readSettings(
+        '[records.tickets]\nprefixes = ["tickets/"]\nmax_rows = 10\n[records.notes]\nprefixes = ["x/"]\n',
+      ).records,
       "kb",
     );
-    expect([...corpora.keys()]).toEqual(["tickets"]);
+    expect([...corpora.keys()]).toEqual(["notes", "tickets"]);
     const tickets = corpora.get("tickets");
     expect(tickets).toEqual({ name: "tickets", prefixes: ["tickets/"], maxRows: 10 });
     if (tickets !== undefined) {
@@ -185,5 +184,17 @@ describe("record corpora", () => {
       expect(recordPathAllowed(tickets, "tickets/.hidden/x.md")).toBe(false);
       expect(recordPathAllowed(tickets, "other/1.md")).toBe(false);
     }
+  });
+
+  it("refuses an invalid record corpus, or one named as the served corpus, never dropping it", () => {
+    for (const toml of [
+      "[records.tickets]\nprefixes = []\n",
+      '[records."bad name!"]\nprefixes = ["y/"]\n',
+      '[[records]]\nname = "tickets"\n',
+    ]) {
+      expect(() => readSettings(toml)).toThrow(SettingsError);
+    }
+    const named = readSettings('[records.kb]\nprefixes = ["x/"]\n').records;
+    expect(() => recordCorpora(named, "kb")).toThrow(SettingsError);
   });
 });

@@ -16,10 +16,27 @@ export interface Secrets {
   require(name: string): Promise<string>;
 }
 
-const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
+/** The longest secret name, in characters: every platform and adapter keeps this limit. */
+export const SECRET_NAME_MAX = 64;
+
+/** A secret's name: 1 to {@link SECRET_NAME_MAX} characters of `A-Z 0-9 _`, from a letter. */
+export const SECRET_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+
+/**
+ * Secrets governance names start with this prefix, which no platform or adapter secret
+ * uses: a reviewed `kiwi.toml` can point a destination at a secret, never at the
+ * deployment's own keys (the Connect key, an App's private key, S3 credentials).
+ */
+export const GOVERNANCE_SECRET_PREFIX = "KIWI_USER_";
+
+/**
+ * A secret governance may name: the prefix, then `A-Z 0-9 _`, within
+ * {@link SECRET_NAME_MAX} characters in all (the engine's `server_tables` keeps the same).
+ */
+export const GOVERNANCE_SECRET_PATTERN = /^KIWI_USER_[A-Z0-9_]{1,54}$/;
 
 export function assertSecretName(name: string): void {
-  check(SECRET_NAME.test(name), `invalid secret name: ${JSON.stringify(name)}`);
+  check(SECRET_NAME_PATTERN.test(name), `invalid secret name: ${JSON.stringify(name)}`);
 }
 
 /** `require` in terms of `get`, for adapters. */
@@ -79,47 +96,3 @@ export type OAuthKVListResult<M> =
 
 /** Workers KV refuses TTLs below a minute; the Node adapter keeps the same rule. */
 export const OAUTH_KV_MIN_TTL_SECONDS = 60;
-
-// ---------------------------------------------------------------------------------------
-// ForgeCredentials (interface only; implemented by the Kiwi Connect client and by a
-// deployment's own GitHub App).
-// ---------------------------------------------------------------------------------------
-
-export interface InstallationTokenRequest {
-  readonly installationId: number;
-  /** Repository names to limit the token to; all of the installation's by default. */
-  readonly repositories?: readonly string[];
-  /** Permissions to narrow to, e.g. `{ contents: "read" }`. */
-  readonly permissions?: Readonly<Record<string, "read" | "write">>;
-}
-
-export interface InstallationToken {
-  readonly token: string;
-  /** Milliseconds since the epoch; at most an hour after issue. */
-  readonly expiresAt: number;
-}
-
-export interface SignInIdentity {
-  readonly provider: "github" | "oidc";
-  /** GitHub's numeric user id, or the OIDC subject. */
-  readonly subject: string;
-  readonly email: string | null;
-  readonly emailVerified: boolean;
-  /** The deployment the assertion was minted for. */
-  readonly audience: string;
-  readonly expiresAt: number;
-}
-
-/**
- * Short-lived credentials towards the forge (GitHub): installation tokens to read trees and
- * open pull requests, and verification of sign-in assertions.
- */
-export interface ForgeCredentials {
-  /** A token valid for at most an hour, limited to the installation's grant. */
-  installationToken(request: InstallationTokenRequest): Promise<InstallationToken>;
-  /**
-   * Verifies a sign-in assertion (signature, audience, expiry) and returns who signed in.
-   * Fails with `invalid_argument` for any assertion it cannot verify.
-   */
-  verifySignIn(assertion: string): Promise<SignInIdentity>;
-}

@@ -41,6 +41,7 @@ import {
   type ReplayGuard,
   type SignInOptions,
   type SignInSession,
+  type SignalStart,
   type SignInStart,
   type TokenRequest,
   type VerifiedIdentity,
@@ -331,7 +332,7 @@ export class ConnectForgeCredentials implements ForgeCredentials {
     return parseOk(response, auditResponseSchema, "the audit");
   }
 
-  async verifySignal(request: Request): Promise<ForgeSignal> {
+  async verifySignal(request: Request, start?: SignalStart): Promise<ForgeSignal> {
     if (request.method !== "POST") throw new ConnectError("invalid_request", "a signal is a POST");
     const body = new TextDecoder().decode(await readBodyLimited(request.body, SIGNAL_MAX_BYTES));
     const payload = await this.keys.verify(body.trim(), {
@@ -345,6 +346,9 @@ export class ConnectForgeCredentials implements ForgeCredentials {
     if (signal.installationId !== this.options.installationId || jti !== signal.delivery) {
       throw new ConnectError("forbidden", "the signal is for another installation");
     }
+    // Claimed only once its work is started: Connect redelivers a signal the deployment
+    // failed to take, and that redelivery must not be refused as a replay.
+    await start?.(signal);
     if (!(await this.options.replayGuard.claim(`signal:${jti}`, exp + CLOCK_SKEW_SECONDS))) {
       throw new ConnectError("replay", "the signal was already received");
     }

@@ -778,6 +778,8 @@ pub fn assemble(input: AssembleInput<'_>) -> Result<Assembled> {
     let stored: u64 = manifest.segments.iter().map(|s| u64::from(s.atoms)).sum();
     let dead: u64 = manifest.segments.iter().map(|s| s.tombstones.len()).sum();
     let deltas = manifest.segments.iter().filter(|s| s.tier == Tier::Delta).count() as u64;
+    // One delta over the policy's most: the build merges, so no published snapshot holds
+    // more than `max_deltas` deltas.
     let merge_due = deltas > u64::from(manifest.merge.max_deltas)
         || dead * 1000 > u64::from(manifest.merge.max_dead_permille) * stored;
 

@@ -371,13 +371,16 @@ a client only when its entry says `admin: true`, and only through a loopback red
 **Kiwi tokens** (`kiwi_<id>_<secret>`) are shown once, stored hashed in the corpus
 coordinator, scoped, expiring, and revocable at once. A person's own token keeps the client
 that issued it, so the client's grant still narrows it, and never holds more than the
-credential that issued it ([configuration.md](configuration.md#credentials-and-scopes) has the
+credential that issued it nor outlives it; an agent's token is bounded the same way by the
+admin who issues it ([configuration.md](configuration.md#credentials-and-scopes) has the
 rules). Tokens from any other issuer are never accepted.
 
 **Refreshes are checked again.** A refresh re-checks the person and the client against the
 served governance and the deny-list. A person or client gone from governance ends the grant;
-a deny, which is temporary, refuses the refresh and keeps the grant. A deny-list (a
-principal, a client, a token or one OAuth grant) is checked on every request.
+a deny, which is temporary, refuses the refresh and keeps the grant. However often it is
+refreshed, a grant ends `[signin] grant_days` after the sign-in that made it, and nothing it
+issues outlives that end. A deny-list (a principal, a client, a token or one OAuth grant) is
+checked on every request.
 
 **Stdio** keeps an agent inside its user's view on that user's machine; it is not
 authentication, and that user can read the data directory anyway, so a policy should trust
@@ -639,7 +642,9 @@ subjects a change can affect; `review-overdue` rescans the `review_by` dates at 
 snapshot. Lint never blocks publishing; `kiwi lint` and `kiwi check` exit with 1 on errors.
 
 **Feedback and knowledge gaps.** `kiwi_feedback` records `useful`, `wrong` or `missing` with
-the query, the ids and the snapshot. `missing` and `wrong` verdicts, and ranked searches
+the query, the ids of the atoms it names that the caller may read (an id naming nothing, or
+hidden content, is dropped) and the snapshot; feedback is never an empty answer in the
+metrics. `missing` and `wrong` verdicts, and ranked searches
 that no word, id or term matched, become **knowledge gaps**: one per query, counted by kind,
 so writers see where agents found nothing. A query tells what its asker was reading, so each
 gap keeps the union of its askers' views, and an admin sees a gap only when they may read

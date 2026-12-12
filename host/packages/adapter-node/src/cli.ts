@@ -243,6 +243,14 @@ async function loadComponents(env: NodeEnv): Promise<NodeComponents> {
   return (module.default as (env: NodeEnv) => NodeComponents | Promise<NodeComponents>)(env);
 }
 
+/** A `--port`: a whole number from 0 (any free port) to 65535, in decimal. */
+export function parsePort(value: string): number {
+  if (!/^\d{1,5}$/.test(value) || Number(value) > 65_535) {
+    throw new UsageError(`--port ${value} is not a port (0 to 65535)`);
+  }
+  return Number(value);
+}
+
 export interface RunningNode {
   /** Resolves when the process should exit (stdin closed, or a signal). */
   readonly done: Promise<void>;
@@ -276,6 +284,7 @@ export async function runKiwiNode(argv: readonly string[], baseEnv: NodeEnv): Pr
   } catch (error) {
     throw new UsageError(error instanceof Error ? error.message : String(error));
   }
+  const port = parsePort(values.port ?? "8787");
   const dataDir = required(baseEnv, "KIWI_DATA_DIR");
   const secretsDir = join(dataDir, "secrets");
   checkSecretFiles(secretsDir);
@@ -314,9 +323,8 @@ export async function runKiwiNode(argv: readonly string[], baseEnv: NodeEnv): Pr
     process.stdin.once("end", () => void stop());
     return { done };
   }
-  const port = Number(values.port);
   const host = values.host ?? "127.0.0.1";
-  const listening = await node.listen(Number.isInteger(port) ? port : 8787, host);
+  const listening = await node.listen(port, host);
   process.stderr.write(`kiwi listening on ${host}:${listening.port} as ${node.config.origin}\n`);
   return { done };
 }

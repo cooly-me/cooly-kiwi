@@ -175,6 +175,8 @@ export class FakeConnect {
   readonly deployment: string;
   readonly #key: DeploymentKey;
   user: FakeGitHubUser | null = null;
+  /** While true, Connect's JWKS answers 503, as an outage would. */
+  keysDown = false;
   readonly seen: string[] = [];
 
   private constructor(
@@ -210,6 +212,9 @@ export class FakeConnect {
     }
     this.seen.push(url.pathname);
     if (url.pathname === "/.well-known/jwks.json") {
+      if (this.keysDown) {
+        return Response.json({ error: "unavailable" }, { status: 503 });
+      }
       return Response.json({ keys: [this.#key.publicJwk] });
     }
     if (url.pathname === "/login") {

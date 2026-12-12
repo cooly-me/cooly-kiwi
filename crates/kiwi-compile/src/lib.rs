@@ -17,6 +17,7 @@ pub mod doc;
 pub mod error;
 #[cfg(feature = "compile")]
 pub mod parse;
+pub mod server_tables;
 
 #[cfg(feature = "compile")]
 pub use compile::{SectionInfo, compile, compile_doc, compile_with_outline, count_tokens};

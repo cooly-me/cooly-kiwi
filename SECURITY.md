@@ -67,10 +67,13 @@ Kiwi trusts:
   and `kiwi:admin` reaches a client only when its entry says `admin: true`, through a
   loopback redirect.
 - **Credentials are narrow and short-lived.** Access tokens live an hour and are bound to
-  `<origin>/mcp`; a grant ends when it goes seven days without a refresh, and every refresh
-  checks the person and the client again. Every Kiwi token expires (a person's within 90 days,
-  an agent's within 365); a person's token holds at most the scopes of the credential that
-  issued it, keeps its client and never outlives the issuing token. `kiwi_admin` `revoke_token`
+  `<origin>/mcp`; a grant ends when it goes seven days without a refresh, and `[signin]
+  grant_days` (30 by default) after the sign-in that made it however often it is refreshed,
+  and every refresh checks the person and the client again. Every Kiwi token expires (a
+  person's within 90 days, an agent's within `[tokens] agent_max_days`, 90 by default) and
+  holds at most the scopes of the credential that issued it, from a listed client, never
+  outliving that credential: a person's token keeps its client, and an agent's token is
+  bounded by the admin who issues it. `kiwi_admin` `revoke_token`
   and `deny` take effect at once, through a deny-list checked on every request and refresh.
 - **Cursors and citations cannot cross views.** A cursor is sealed with the principal, the
   client and the snapshot it was read from; a pinned citation is judged by the current

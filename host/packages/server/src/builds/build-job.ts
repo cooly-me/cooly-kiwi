@@ -9,6 +9,7 @@ import {
 } from "@kiwi/ports";
 import { z } from "zod";
 import { BLOB_LAYOUT } from "../snapshots.js";
+import { checkGovernance } from "./records.js";
 import { scheduleRewrites } from "./rewrite.js";
 import { BlockCache } from "./blocks.js";
 import { JOB_KINDS, type BuildContext, type Heartbeat } from "./deps.js";
@@ -233,7 +234,7 @@ async function runBuild(context: BuildContext, input: JsonValue, job: JobContext
         }
         const { tree, governance } = await readTree(context, commit);
         try {
-          engine.governance(governance);
+          checkGovernance(engine, governance, context.corpus);
         } catch (error) {
           throw new NonRetryableError(
             `invalid governance: ${error instanceof Error ? error.message : String(error)}`,

@@ -73,5 +73,11 @@ describe("the Connect keys of a Node deployment", () => {
     writeFileSync(join(secrets, "KIWI_CONNECT_KEY_NEXT"), JSON.stringify(next.privateJwk));
     expect(await provenWith(node, next)).toBe(true);
     expect(await provenWith(node, current)).toBe(false);
+    // Promoted: a NEXT left equal to the registered key is no registration under way.
+    writeFileSync(
+      join(secrets, "KIWI_CONNECT_KEY"),
+      `${JSON.stringify(next.privateJwk, null, 2)}\n`,
+    );
+    expect(await provenWith(node, next)).toBe(true);
   });
 });

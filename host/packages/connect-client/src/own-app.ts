@@ -7,7 +7,6 @@ import {
   createInstallationToken,
   exchangeOAuthCode,
   readVerifiedUser,
-  revokeUserToken,
   type GitHubEndpoints,
 } from "./github.js";
 import { importRsaPrivateKey } from "./pem.js";
@@ -25,6 +24,7 @@ import {
   type ReplayGuard,
   type SignInOptions,
   type SignInSession,
+  type SignalStart,
   type SignInStart,
   type TokenRequest,
   type VerifiedIdentity,
@@ -96,7 +96,7 @@ export class GitHubAppForgeCredentials implements ForgeCredentials {
     return token;
   }
 
-  async verifySignal(request: Request): Promise<ForgeSignal | null> {
+  async verifySignal(request: Request, start?: SignalStart): Promise<ForgeSignal | null> {
     if (request.method !== "POST") throw new ConnectError("invalid_request", "a webhook is a POST");
     if (
       !(SIGNAL_KINDS as readonly string[]).includes(request.headers.get("x-github-event") ?? "")
@@ -124,6 +124,9 @@ export class GitHubAppForgeCredentials implements ForgeCredentials {
     }
     const signal = signalFromWebhook(event, delivery.data, payload);
     if (signal === null || signal.installationId !== this.options.installationId) return null;
+    // Claimed only once its work is started, so GitHub's redelivery of a webhook the
+    // deployment failed to take is accepted.
+    await start?.(signal);
     const expires = Math.floor(this.clock.now() / 1000) + DELIVERY_MEMORY_SECONDS;
     if (!(await this.options.replayGuard.claim(`signal:${delivery.data}`, expires))) {
       throw new ConnectError("replay", "the delivery was already received");
@@ -164,16 +167,9 @@ export class GitHubAppForgeCredentials implements ForgeCredentials {
       redirectUri: session.redirectUri,
       codeVerifier: session.verifier,
     });
-    try {
-      return await readVerifiedUser(this.fetch, this.endpoints, userToken);
-    } finally {
-      await revokeUserToken(
-        this.fetch,
-        this.endpoints,
-        this.options.clientId,
-        this.options.clientSecret,
-        userToken,
-      ).catch(() => false);
-    }
+    // Read once and never kept; the token expires on its own. It is not revoked: revoking
+    // the person's last token of the App ends their authorization, and GitHub would ask
+    // them to authorize the App again on every sign-in.
+    return readVerifiedUser(this.fetch, this.endpoints, userToken);
   }
 }

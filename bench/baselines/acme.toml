@@ -32,7 +32,8 @@ recall_at_10 = 0.913
 mrr = 0.727
 p95_ms = 2.1
 
-# The heap a shard (with its coordinator) holds above an open shard: the budget is 24 MB.
+# The heap a shard (with its coordinator) holds above an open shard: the budget is 20 MiB,
+# the engine's SHARD_MEMORY_BUDGET.
 [scale."100000"]
 exact_p95_ms = 0.15
 search_lexical_p95_ms = 17.3
@@ -41,7 +42,7 @@ read_p95_ms = 0.5
 map_p95_ms = 0.11
 trace_p95_ms = 0.08
 literal_p95_ms = 110.0
-peak_shard_mb = 24.0
+peak_shard_mb = 20.0
 
 [scale."250000"]
 exact_p95_ms = 0.12
@@ -51,4 +52,4 @@ read_p95_ms = 0.5
 map_p95_ms = 0.12
 trace_p95_ms = 0.08
 literal_p95_ms = 110.0
-peak_shard_mb = 24.0
+peak_shard_mb = 20.0

@@ -30,6 +30,7 @@
   "devDependencies": {
     "@kiwi/adapter-node": "workspace:*",
     "@kiwi/connect-client": "workspace:*",
+    "@kiwi/ports": "workspace:*",
     "@kiwi/server": "workspace:*",
     "@types/node": "^22.19.0",
     "esbuild": "0.25.12",

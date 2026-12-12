@@ -1,6 +1,6 @@
 //! A snapshot read through its manifest and segments: live documents and atoms only.
 //!
-//! Lookups go to every segment by range (the key FST, the reverse-edge table, single
+//! Lookups go to every segment by range (the keyed tables, the reverse-edge table, single
 //! document and atom records) and drop what the segment's tombstones mark dead, so
 //! reading one document or one key costs the same whatever the corpus's size.
 

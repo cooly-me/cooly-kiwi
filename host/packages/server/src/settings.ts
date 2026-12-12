@@ -1,3 +1,4 @@
+import { GOVERNANCE_SECRET_PATTERN, GOVERNANCE_SECRET_PREFIX, SECRET_NAME_MAX } from "@kiwi/ports";
 import { parse as parseToml } from "smol-toml";
 import { z } from "zod";
 
@@ -10,6 +11,7 @@ import { z } from "zod";
  * ```toml
  * [signin]
  * provider = "github"            # or "oidc"
+ * grant_days = 30                # a sign-in ends this many days after it was made
  *
  * [signin.oidc]
  * issuer = "https://accounts.google.com"
@@ -29,23 +31,24 @@ import { z } from "zod";
  * secret = "KIWI_USER_SIEM"      # a Standard Webhooks secret (`whsec_…`)
  * events = ["kiwi.audit", "kiwi.build.*"]
  * batch = 50
+ *
+ * [tokens]
+ * agent_max_days = 90            # the longest an agent's token lives
  * ```
  *
  * `[retrieval]` holds the query engine's answer settings, checked here and passed to the
- * engine as written; `[records]` belongs to the record component, which validates it. Any
- * other table is an error.
+ * engine as written; `[records]` declares the record corpora. Any other table is an error.
+ * The engine checks these tables with the same rules (its `server_tables`), so `kiwi
+ * check` and a pull request's check refuse what this would; the cases of
+ * `fixtures/kiwi-toml/server-tables.toml` hold both to it.
  */
-
-/**
- * Secrets governance names start with this prefix, which no platform or adapter secret
- * uses: a reviewed `kiwi.toml` can point a destination at a secret, never at the
- * deployment's own keys (the Connect key, an App's private key, S3 credentials).
- */
-export const GOVERNANCE_SECRET_PREFIX = "KIWI_USER_";
 
 const secretName = z
   .string()
-  .regex(/^KIWI_USER_[A-Z0-9_]{1,54}$/, "a secret's name: KIWI_USER_ then A-Z, 0-9, _");
+  .regex(
+    GOVERNANCE_SECRET_PATTERN,
+    `a secret's name: ${GOVERNANCE_SECRET_PREFIX} then A-Z, 0-9, _ (at most ${SECRET_NAME_MAX} characters in all)`,
+  );
 const httpsUrl = z.url({ protocol: /^https$/ }).max(2_048);
 const destinationName = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
 const eventPattern = z.string().regex(/^kiwi(\.[a-z_]+)*(\.\*)?$/, "an event type or `prefix.*`");
@@ -59,9 +62,22 @@ const oidcSchema = z
   })
   .strict();
 
+/** Defaults and bounds of the lifetimes governance sets, in days. */
+export const LIFETIMES = Object.freeze({
+  /** How long a sign-in (an OAuth grant) lasts from when it was made, however it is used. */
+  grantDays: 30,
+  /** The longest an agent's Kiwi token lives. */
+  agentTokenDays: 90,
+  /** The most either may be set to. */
+  maxDays: 365,
+});
+
+const days = z.number().int().min(1).max(LIFETIMES.maxDays);
+
 const signinSchema = z
   .object({
     provider: z.enum(["github", "oidc"]).optional(),
+    grant_days: days.optional(),
     oidc: oidcSchema.optional(),
   })
   .strict()
@@ -90,6 +106,8 @@ const telemetrySchema = z
   })
   .strict();
 
+const tokensSchema = z.object({ agent_max_days: days.optional() }).strict();
+
 const budget = z.number().int().min(50).max(32_000);
 const weight = z.number().min(0).max(1_000);
 
@@ -111,14 +129,29 @@ const retrievalSchema = z
   })
   .strict();
 
+/** `[records.<corpus>]`: a record corpus fed through the ingest API. */
+const recordCorpusSchema = z
+  .object({
+    prefixes: z
+      .array(z.string().regex(/^[A-Za-z0-9._-][A-Za-z0-9._/-]{0,199}\/$/, "a prefix ends with /"))
+      .min(1)
+      .max(64),
+    max_rows: z.number().int().min(1).max(10_000_000).optional(),
+  })
+  .strict();
+
+/** A record corpus's name, as every corpus's (`assertCorpusName`). */
+const corpusName = z.string().regex(/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/, "a corpus name");
+
 const tomlSchema = z
   .object({
     corpus: z.unknown().optional(),
     atoms: z.unknown().optional(),
     retrieval: retrievalSchema.optional(),
-    records: z.unknown().optional(),
+    records: z.record(corpusName, recordCorpusSchema).optional(),
     signin: signinSchema.optional(),
     telemetry: telemetrySchema.optional(),
+    tokens: tokensSchema.optional(),
   })
   .strict();
 
@@ -143,7 +176,16 @@ export interface OtlpDestination {
 }
 
 export interface ServerSettings {
-  readonly signin: { readonly provider: "github" | "oidc"; readonly oidc: OidcSettings | null };
+  readonly signin: {
+    readonly provider: "github" | "oidc";
+    readonly oidc: OidcSettings | null;
+    /** How many days a sign-in lasts from when it was made. */
+    readonly grantDays: number;
+  };
+  readonly tokens: {
+    /** The longest an agent's token lives, in days. */
+    readonly agentMaxDays: number;
+  };
   readonly telemetry: {
     readonly recordRequests: boolean;
     readonly archive: boolean;
@@ -152,8 +194,13 @@ export interface ServerSettings {
   };
   /** `[retrieval]` as written (checked), for the query engine; `null` when absent. */
   readonly retrieval: Readonly<Record<string, number | string>> | null;
-  /** `[records]` as written; the record component validates it. */
-  readonly records: unknown;
+  /** `[records]`: each record corpus by name, checked. */
+  readonly records: Readonly<Record<string, RecordCorpusSettings>>;
+}
+
+export interface RecordCorpusSettings {
+  readonly prefixes: readonly string[];
+  readonly max_rows?: number | undefined;
 }
 
 export class SettingsError extends Error {
@@ -172,11 +219,12 @@ export function readSettings(kiwiToml: string): ServerSettings {
   if (!parsed.success) {
     throw new SettingsError(`kiwi.toml: ${z.prettifyError(parsed.error)}`);
   }
-  const { signin, telemetry, records, retrieval } = parsed.data;
+  const { signin, telemetry, tokens, records, retrieval } = parsed.data;
   const oidc = signin?.oidc;
   return {
     signin: {
       provider: signin?.provider ?? "github",
+      grantDays: signin?.grant_days ?? LIFETIMES.grantDays,
       oidc:
         oidc === undefined
           ? null
@@ -187,6 +235,7 @@ export function readSettings(kiwiToml: string): ServerSettings {
               scopes: oidc.scopes ?? ["openid", "email"],
             },
     },
+    tokens: { agentMaxDays: tokens?.agent_max_days ?? LIFETIMES.agentTokenDays },
     telemetry: {
       recordRequests: telemetry?.record_requests ?? false,
       archive: telemetry?.archive ?? true,
@@ -215,7 +264,7 @@ export function readSettings(kiwiToml: string): ServerSettings {
               value === undefined ? [] : [[key, value]],
             ),
           ),
-    records: records ?? null,
+    records: records ?? {},
   };
 }
 

@@ -97,7 +97,8 @@ pub enum Tier {
 /// When deltas are merged into a new base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MergePolicy {
-    /// At most this many deltas (default 8).
+    /// A snapshot holds at most this many deltas (default 8): the build that would add one
+    /// more merges every segment into a new base instead.
     pub max_deltas: u32,
     /// Merge once dead atoms exceed this share of all stored atoms, in thousandths
     /// (default 300, 30 %).

@@ -182,6 +182,9 @@ importers:
       '@kiwi/connect-client':
         specifier: workspace:*
         version: link:../connect-client
+      '@kiwi/ports':
+        specifier: workspace:*
+        version: link:../ports
       '@kiwi/server':
         specifier: workspace:*
         version: link:../server

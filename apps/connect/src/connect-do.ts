@@ -631,6 +631,10 @@ export class ConnectDO extends DurableObject<Env> {
           : "server_error",
       );
     }
+    // The user token is read once here and never kept; with the App's user-token expiration
+    // on (as for Cooly Kiwi), GitHub ends it after eight hours. It is not revoked: revoking the person's last
+    // token of the App ends their authorization, and GitHub would ask them to authorize the
+    // App again on every sign-in.
     let identity: { githubId: number; login: string; email: string };
     try {
       identity = await github.readVerifiedUser(this.gh, endpoints, userToken);
@@ -640,16 +644,6 @@ export class ConnectDO extends DurableObject<Env> {
           ? "unverified_email"
           : "server_error",
       );
-    } finally {
-      await github
-        .revokeUserToken(
-          this.gh,
-          endpoints,
-          cfg.GITHUB_CLIENT_ID,
-          cfg.GITHUB_CLIENT_SECRET,
-          userToken,
-        )
-        .catch(() => false);
     }
     const keys = await this.keys();
     const assertion = await signJwt(keys.signer, IDENTITY_TYP, {

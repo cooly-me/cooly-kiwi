@@ -15,7 +15,9 @@ import {
   checkSecretFiles,
   embedderOf,
   internalHosts,
+  parsePort,
   rerankerOf,
+  runKiwiNode,
   withSecretFiles,
 } from "../src/cli.js";
 import { EnvSecrets } from "../src/platform.js";
@@ -120,6 +122,16 @@ describe("the Node deployment's environment", () => {
     expect(() => parseAllowedHost("host:99999")).toThrow();
     expect(() => internalHosts({ KIWI_INTERNAL_HOSTS: "a:b:c" })).toThrow(UsageError);
     expect(blobsOf({ KIWI_S3_BUCKET: "" })).toEqual({ kind: "fs" });
+  });
+
+  it("refuses a --port that is not a port, before anything starts", async () => {
+    expect(parsePort("8787")).toBe(8787);
+    expect(parsePort("0")).toBe(0);
+    for (const port of ["", "abc", "80.5", "-1", "65536", "1e3", " 80"]) {
+      expect(() => parsePort(port)).toThrow(UsageError);
+    }
+    // Refused before the data directory is even read.
+    await expect(runKiwiNode(["--port", "http"], {})).rejects.toThrow("--port http is not a port");
   });
 
   it("gives each configured client a fetch that reaches its own endpoint only", async () => {

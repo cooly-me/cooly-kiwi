@@ -247,7 +247,12 @@ It:
    from your machine);
 6. registers the origin and the public key with Connect, which asks `/connect/verify` the
    same question, so nobody can register a site they do not run;
-7. only then sets the new key as `KIWI_CONNECT_KEY`.
+7. only then sets the new key as `KIWI_CONNECT_KEY`, and deletes `KIWI_CONNECT_KEY_NEXT`
+   (`wrangler secret delete`), so no second copy of the private key stays on the Worker.
+
+The origin is your own: a name RFC 2606 reserves for examples (`example.com`, `.org` and
+`.net`, `.example`, `.test`, `.invalid`, `.localhost`), as in these instructions and the
+templates, is refused.
 
 Run it again to replace the key: until the registration succeeds, requests to Connect keep
 the key Connect knows. If it stops before the registration (the wait ran out, Connect refused),

@@ -13,6 +13,7 @@ import { compiledDocs, readTree } from "./build-job.js";
 import { JOB_KINDS, type BuildContext } from "./deps.js";
 import type { CheckAnnotation, CheckRun } from "./forge.js";
 import { manifestBytes, readJson, stepJson, writeJson } from "./publish.js";
+import { checkGovernance } from "./records.js";
 
 /**
  * PR checks: a pull request into the served branch is checked as the corpus it would make,
@@ -73,7 +74,7 @@ async function check(
   const failures: string[] = [];
   const annotations: CheckAnnotation[] = [];
   try {
-    engine.governance(governance);
+    checkGovernance(engine, governance, context.corpus);
   } catch (error) {
     return {
       conclusion: "failure",

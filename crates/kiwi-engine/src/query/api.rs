@@ -26,18 +26,23 @@ pub enum Level {
 pub struct Filters {
     /// Document types to keep (`vision`, `prd`, `rfc`, `adr`, `runbook`, `standard`,
     /// `glossary`, or a corpus's own type); any of them.
-    #[serde(rename = "type")]
+    #[serde(rename = "type", skip_serializing_if = "Vec::is_empty")]
     pub doc_type: Vec<String>,
     /// Statuses to keep (`approved`, `draft`…); any of them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub status: Vec<String>,
     /// Owners to keep (`@team-payments`); any of them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub owner: Vec<String>,
     /// Tags to keep; any of them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// Keep only atoms whose document path starts with this prefix.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// Corpora to search, by namespace, on a server that federates several; any of
     /// them (default: every corpus).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub namespace: Vec<String>,
 }
 
@@ -68,22 +73,27 @@ pub struct MapRequest {
     pub budget: Option<u32>,
 }
 
-/// `kiwi_search` input.
+/// `kiwi_search` input. It serialises with only the fields set, so a literal page's
+/// `next` is valid `kiwi_search` arguments as they are.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SearchRequest {
     /// Queries written by the agent, several in one call: keywords, synonyms, ids or a
     /// one-line hypothetical answer. Results of all queries are fused, and every query
     /// that matches anything has at least one result.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub queries: Vec<String>,
     /// Structural filters.
+    #[serde(skip_serializing_if = "Filters::is_empty")]
     pub filters: Filters,
     /// Token budget for each query; the answer gets this times the number of queries
     /// (the default and the maximum are in the tool's description). Raise it for more
     /// abstracts and results.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<u32>,
     /// Results for each query before the budget cut (the default and the maximum are
     /// in the tool's description).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
     /// Instead of `queries`: an exact string, found on one line of a section's text.
     /// The answer is every section line that contains it, in corpus order, not a
@@ -514,4 +524,38 @@ pub struct ResourceResponse {
     pub uri: String,
     /// The atom's own L2 text at the pinned snapshot.
     pub text: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_request_serialises_with_only_what_is_set() {
+        // A literal page's `next` is the request again with `after`: valid arguments as is.
+        let next = SearchRequest {
+            literal: Some("Step".into()),
+            budget: Some(50),
+            after: Some("kc1.x".into()),
+            ..SearchRequest::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&next).unwrap(),
+            r#"{"budget":50,"literal":"Step","after":"kc1.x"}"#
+        );
+        let filtered = SearchRequest {
+            queries: vec!["q".into()],
+            filters: Filters {
+                tags: vec!["t".into()],
+                ..Filters::default()
+            },
+            ..SearchRequest::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&filtered).unwrap(),
+            r#"{"queries":["q"],"filters":{"tags":["t"]}}"#
+        );
+        let back: SearchRequest = serde_json::from_str(&serde_json::to_string(&next).unwrap()).unwrap();
+        assert_eq!(back, next);
+    }
 }

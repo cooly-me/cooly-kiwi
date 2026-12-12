@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { parse as parseToml } from "smol-toml";
 import { describe, expect, it } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { NoopTelemetry } from "@kiwi/ports";
@@ -5,6 +8,7 @@ import { ManualClock } from "@kiwi/ports/testing";
 import { FakeEngine } from "@kiwi/engine/testing";
 import {
   ConfigError,
+  LIFETIMES,
   adminRedirectRefused,
   isLoopbackRedirect,
   OidcSignIn,
@@ -18,6 +22,7 @@ import {
   readConfig,
   readLabels,
   readSettings,
+  recordCorpora,
   ServerTimings,
   TimingTelemetry,
   scopesSupported,
@@ -108,6 +113,40 @@ describe("configuration", () => {
     ).toThrow(SettingsError);
     expect(eventMatches(["kiwi.build.*"], "kiwi.build.published")).toBe(true);
     expect(eventMatches(["kiwi.build.*"], "kiwi.audit")).toBe(false);
+  });
+});
+
+describe("the server's kiwi.toml tables", () => {
+  it("agree with the engine's check on every shared case", () => {
+    const file = readFileSync(
+      fileURLToPath(new URL("../../../../fixtures/kiwi-toml/server-tables.toml", import.meta.url)),
+      "utf8",
+    );
+    const { case: cases } = parseToml(file) as {
+      case: { name: string; valid: boolean; toml: string }[];
+    };
+    expect(cases.length).toBeGreaterThan(20);
+    for (const entry of cases) {
+      let valid = true;
+      try {
+        recordCorpora(readSettings(entry.toml).records, "default");
+      } catch (error) {
+        expect(error).toBeInstanceOf(SettingsError);
+        valid = false;
+      }
+      expect({ name: entry.name, valid }).toEqual({ name: entry.name, valid: entry.valid });
+    }
+  });
+
+  it("default a sign-in to thirty days and an agent's token to ninety", () => {
+    expect(readSettings("")).toMatchObject({
+      signin: { grantDays: LIFETIMES.grantDays },
+      tokens: { agentMaxDays: LIFETIMES.agentTokenDays },
+    });
+    expect([LIFETIMES.grantDays, LIFETIMES.agentTokenDays]).toEqual([30, 90]);
+    expect(readSettings("[signin]\ngrant_days = 7\n[tokens]\nagent_max_days = 14\n")).toMatchObject(
+      { signin: { grantDays: 7 }, tokens: { agentMaxDays: 14 } },
+    );
   });
 });
 

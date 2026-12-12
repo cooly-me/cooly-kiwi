@@ -20,6 +20,9 @@ import type { Runtime } from "../runtime.js";
 import type { ServedSnapshot } from "../snapshots.js";
 import type { CallRecord, CallStatus, EventRecord } from "../telemetry/audit.js";
 
+/** The tool that records feedback on an answer. */
+export const FEEDBACK_TOOL = "kiwi_feedback";
+
 /** A refusal the caller can act on: answered as a tool error and audited as `refused`. */
 export class ToolRefusal extends Error {
   override readonly name = "ToolRefusal";
@@ -257,7 +260,8 @@ export async function runCall(
   const facts = outcome?.facts;
   context.telemetry.count(METRICS.toolCalls, 1, { "kiwi.tool": tool, "kiwi.status": status });
   context.telemetry.record(METRICS.toolLatency, latency, { "kiwi.tool": tool });
-  if (facts !== undefined && facts.results === 0) {
+  // Feedback is about an earlier answer: its ids are no results, so it is never an empty one.
+  if (facts !== undefined && facts.results === 0 && tool !== FEEDBACK_TOOL) {
     context.telemetry.count(METRICS.emptyResults, 1, { "kiwi.tool": tool });
   }
   if (facts?.degraded === true) {

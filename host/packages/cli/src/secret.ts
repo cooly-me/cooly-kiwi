@@ -1,9 +1,7 @@
+import { GOVERNANCE_SECRET_PATTERN, GOVERNANCE_SECRET_PREFIX, SECRET_NAME_MAX } from "@kiwi/ports";
 import { parse } from "./args.js";
 import { UsageError, dataDirOrNull, resolveTarget, secretPath, setSecret } from "./deployment.js";
 import type { Io } from "./io.js";
-
-/** The prefix of every secret `.kiwi/kiwi.toml` names. */
-export const GOVERNANCE_PREFIX = "KIWI_USER_";
 
 /**
  * The deployment's own secrets this command may set besides governance's: an own GitHub
@@ -26,9 +24,10 @@ and never prints it. On Cloudflare it becomes a Worker secret (through wrangler)
 is written verbatim to <data dir>/secrets/<NAME>, mode 600, owned by the user that owns the
 data directory (the user Kiwi runs as; run as that user or with sudo).
 
-NAME is a secret .kiwi/kiwi.toml names (${GOVERNANCE_PREFIX}…), or one of your own GitHub
-App's (KIWI_GITHUB_APP_KEY, KIWI_GITHUB_CLIENT_SECRET, KIWI_GITHUB_WEBHOOK_SECRET), and on
-Node KIWI_S3_SECRET_ACCESS_KEY, KIWI_EMBED_API_KEY or KIWI_RERANK_API_KEY.
+NAME is a secret .kiwi/kiwi.toml names (${GOVERNANCE_SECRET_PREFIX}…, at most ${SECRET_NAME_MAX}
+characters), or one of your own GitHub App's (KIWI_GITHUB_APP_KEY, KIWI_GITHUB_CLIENT_SECRET,
+KIWI_GITHUB_WEBHOOK_SECRET), and on Node KIWI_S3_SECRET_ACCESS_KEY, KIWI_EMBED_API_KEY or
+KIWI_RERANK_API_KEY.
 
 Options:
   --platform <name>   cloudflare or node (default: from --env-file or wrangler.jsonc)
@@ -36,11 +35,9 @@ Options:
   --env-file <path>   Node: the environment file the process reads
   --data-dir <dir>    Node: the data directory (default: KIWI_DATA_DIR in the file)`;
 
-const GOVERNANCE_NAME = /^KIWI_USER_[A-Z0-9_]{1,100}$/;
-
 function allowed(name: string, platform: "cloudflare" | "node"): boolean {
   return (
-    GOVERNANCE_NAME.test(name) ||
+    GOVERNANCE_SECRET_PATTERN.test(name) ||
     DEPLOYMENT_SECRETS.both.includes(name) ||
     (platform === "node" && DEPLOYMENT_SECRETS.node.includes(name))
   );
@@ -67,7 +64,7 @@ export async function secret(io: Io, args: readonly string[]): Promise<number> {
   }
   if (!allowed(name, target.kind)) {
     throw new UsageError(
-      `${name} is not a secret this command sets: governance secrets start with ${GOVERNANCE_PREFIX}`,
+      `${name} is not a secret this command sets: governance secrets are ${GOVERNANCE_SECRET_PREFIX} then A-Z, 0-9 or _, at most ${SECRET_NAME_MAX} characters`,
     );
   }
   const raw = io.interactive ? await io.askSecret(`${name}: `) : await io.readStdin();

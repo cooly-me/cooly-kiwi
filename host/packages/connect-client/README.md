@@ -9,7 +9,7 @@ signals and sign-in through GitHub. It runs on Workers and on Node 22, using Web
 interface ForgeCredentials {
   readonly kind: "connect" | "github-app";
   installationToken(request?: { repositories?: string[]; permissions?: Permissions }): Promise<InstallationToken>;
-  verifySignal(request: Request): Promise<ForgeSignal | null>; // null: a verified event Kiwi does not use
+  verifySignal(request: Request, start?: (signal: ForgeSignal) => Promise<void>): Promise<ForgeSignal | null>; // null: a verified event Kiwi does not use
   beginSignIn(redirectUri: string, options?: { state?: string; verifier?: string }): Promise<{ url: string; session: SignInSession }>;
   completeSignIn(callbackUrl: string | URL, session: SignInSession): Promise<VerifiedIdentity>;
 }
@@ -24,12 +24,16 @@ interface ForgeCredentials {
   `clientSecret`, `webhookSecret`, `installationId` and `replayGuard`.
 
 Both refuse a signal they have seen before, and `ConnectForgeCredentials` an identity assertion
-too, through the `ReplayGuard` they are given. `MemoryReplayGuard` serves a single process. A deployment spread over many isolates backs
+too, through the `ReplayGuard` they are given. A signal is marked seen only after `start` (the
+work it asks for, made durable; idempotent per delivery) resolves, so a delivery whose work
+failed is taken when it is delivered again. Connect's keys out of reach are an `upstream`
+error, never a bad signature. `MemoryReplayGuard` serves a single process. A deployment spread over many isolates backs
 the guard with its coordinator.
 
 **Signals and sign-in.**
 
-- Serve `POST /connect/signal` (`SIGNAL_PATH`) and pass the request to `verifySignal`.
+- Serve `POST /connect/signal` (`SIGNAL_PATH`) and pass the request to `verifySignal`, with the
+  function that starts its work; answer `upstream` as retryable (503).
 - Keep the `session` from `beginSignIn` in the person's session, for example an encrypted
   `HttpOnly` cookie. Then pass it, with the URL the person returns to, to `completeSignIn`.
   A caller whose OAuth library already binds a random `state` to the browser passes that

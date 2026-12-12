@@ -26,6 +26,7 @@ import {
   type JsonValue,
   type EventConsumer,
   type CorpusClient,
+  type JobStatus,
   type ScheduledTask,
   type Session,
   type Telemetry,
@@ -54,6 +55,7 @@ import { SignInFailed } from "./identity/signin.js";
 import type { CallContext } from "./mcp/calls.js";
 import { buildMcpServer } from "./mcp/server.js";
 import { Runtime, type ServerDeps } from "./runtime.js";
+import { LIFETIMES, type ServerSettings } from "./settings.js";
 import type { ServedSnapshot } from "./snapshots.js";
 import { ServerTimings, TimingTelemetry } from "./telemetry/timing.js";
 import { WebhookConsumer } from "./telemetry/webhooks.js";
@@ -81,12 +83,24 @@ export const TOKEN_EXPIRY_NOTICE_MS = 7 * 86_400_000;
 /** Where the server keeps how far it has read Kiwi Connect's audit. */
 const CONNECT_CURSOR = "state/connect-audit-cursor";
 
-/** Lifetimes of OAuth credentials: an access token an hour; a grant idles out after a week. */
+/**
+ * Lifetimes of OAuth credentials: an access token an hour; a grant idles out after a week
+ * and ends `[signin] grant_days` after the sign-in that made it (`grantEnd`).
+ */
 export const OAUTH_LIFETIMES = Object.freeze({
   accessTokenSeconds: 3_600,
   refreshTokenSeconds: 30 * 86_400,
   refreshIdleSeconds: 7 * 86_400,
 });
+
+/** The library's shortest grant lifetime: a grant with less left than this has ended. */
+const GRANT_MIN_SECONDS = 60;
+
+/** When a grant ends (ms): `[signin] grant_days` after its sign-in, however it is refreshed. */
+export function grantEnd(props: GrantProps, settings: ServerSettings | null): number {
+  const days = settings?.signin.grantDays ?? LIFETIMES.grantDays;
+  return props.signedInAt + days * 86_400_000;
+}
 
 interface ProviderEnv {
   OAUTH_KV: ServerDeps["oauthKV"];
@@ -119,6 +133,20 @@ interface ApiContext extends RequestContext {
 
 function json(body: unknown, status: number, headers: Record<string, string> = {}): Response {
   return Response.json(body, { status, headers: { "cache-control": "no-store", ...headers } });
+}
+
+/** Whether two private JWKs (as secrets hold them) are the same key. */
+function sameKey(a: string, b: string | null): boolean {
+  if (b === null) {
+    return false;
+  }
+  try {
+    const left = JSON.parse(a) as JWK;
+    const right = JSON.parse(b) as JWK;
+    return left.d !== undefined && left.d === right.d && left.x === right.x && left.y === right.y;
+  } catch {
+    return a === b;
+  }
 }
 
 function localError(error: AuthorizationError | string): Response {
@@ -329,6 +357,10 @@ export class KiwiServer {
   }
 
   /**
+   * Every exchange keeps the grant within `grant_days` of its sign-in: the code exchange
+   * caps the grant's first lifetime, and each refresh its idle lifetime, by what is left,
+   * and a grant past its end is refused (`invalid_grant`).
+   *
    * A refresh re-checks the person, the client and the deny-list. A person or client gone
    * from governance ends the grant (`invalid_grant`); a deny is temporary, so it refuses
    * this refresh (`access_denied`) and keeps the grant; without a served snapshot nothing
@@ -337,10 +369,32 @@ export class KiwiServer {
   async #onTokenExchange(
     options: TokenExchangeCallbackOptions<ProviderEnv>,
   ): Promise<TokenExchangeCallbackResult | undefined> {
-    if (options.grantType !== GrantType.REFRESH_TOKEN) {
+    if (
+      options.grantType !== GrantType.REFRESH_TOKEN &&
+      options.grantType !== GrantType.AUTHORIZATION_CODE
+    ) {
       return undefined;
     }
     const snapshot = await this.runtime.snapshots.current(this.runtime.config.corpus);
+    const grant = grantPropsSchema.safeParse(options.props);
+    // Whatever refreshes it, a grant ends `grant_days` after its sign-in: the library's
+    // idle lifetime moves with each refresh, so each one is capped by what is left.
+    const left = grant.success
+      ? Math.floor(
+          (grantEnd(grant.data, snapshot?.settings ?? null) - this.#deps.clock.now()) / 1000,
+        )
+      : 0;
+    if (left < GRANT_MIN_SECONDS) {
+      throw new OAuthError("invalid_grant", {
+        description: "The sign-in has ended; sign in again.",
+      });
+    }
+    if (options.grantType === GrantType.AUTHORIZATION_CODE) {
+      return {
+        accessTokenTTL: Math.min(OAUTH_LIFETIMES.accessTokenSeconds, left),
+        refreshTokenTTL: Math.min(OAUTH_LIFETIMES.refreshTokenSeconds, left),
+      };
+    }
     if (snapshot === null) {
       throw new OAuthError("temporarily_unavailable", {
         description: "The knowledge base is not served yet.",
@@ -348,8 +402,7 @@ export class KiwiServer {
       });
     }
     const { directory } = snapshot.governance;
-    const props = grantPropsSchema.safeParse(options.props);
-    const person = props.success ? personOf(directory, props.data) : null;
+    const person = grant.success ? personOf(directory, grant.data) : null;
     if (person === null || listedClient(directory, options.clientId) === null) {
       throw new OAuthError("invalid_grant", {
         description: "The person or client may no longer sign in.",
@@ -364,9 +417,13 @@ export class KiwiServer {
         statusCode: 403,
       });
     }
+    const refreshTokenIdleTTL = Math.min(OAUTH_LIFETIMES.refreshIdleSeconds, left);
     return mayAdminister(directory, person, options.clientId)
-      ? undefined
-      : { accessTokenScope: options.requestedScope.filter((scope) => scope !== SCOPES.admin) };
+      ? { refreshTokenIdleTTL }
+      : {
+          refreshTokenIdleTTL,
+          accessTokenScope: options.requestedScope.filter((scope) => scope !== SCOPES.admin),
+        };
   }
 
   // --- MCP. -------------------------------------------------------------------------------
@@ -387,6 +444,14 @@ export class KiwiServer {
     }
     // A Kiwi token carries its scopes in its props; an OAuth token's are the grant's.
     const token = tokenPropsSchema.safeParse(ctx.props);
+    const grant = grantPropsSchema.safeParse(ctx.props);
+    // A grant past its end (`grant_days` lowered below its age) is refused at once, not
+    // when its access token expires; the client's refresh then ends it.
+    if (grant.success && grantEnd(grant.data, snapshot.settings) <= this.#deps.clock.now()) {
+      return json({ error: "invalid_token", reason: "grant_ended" }, 401, {
+        "www-authenticate": `Bearer error="invalid_token", error_description="the sign-in has ended"`,
+      });
+    }
     let caller: Caller;
     try {
       caller = await trace.telemetry.span("kiwi.caller", {}, () =>
@@ -396,9 +461,7 @@ export class KiwiServer {
             scopes: token.success ? token.data.scopes : (ctx.auth?.scope ?? []),
             clientId: ctx.auth?.clientId ?? null,
             grantId: token.success ? null : grantIdOf(ctx.auth?.token ?? ""),
-            grantEndsAt: token.success
-              ? null
-              : this.#deps.clock.now() + OAUTH_LIFETIMES.refreshTokenSeconds * 1000,
+            grantEndsAt: grant.success ? grantEnd(grant.data, snapshot.settings) : null,
           },
           snapshot.governance.directory,
           deniedBy(session, this.runtime.coordinator),
@@ -625,6 +688,7 @@ export class KiwiServer {
       subject: identity.subject,
       email: identity.email,
       principal: person.id,
+      signedInAt: this.#deps.clock.now(),
     };
     const { redirectTo } = await oauth.completeAuthorization({
       request: authRequest,
@@ -691,33 +755,49 @@ export class KiwiServer {
     if (forge === null) {
       return json({ error: "not_found" }, 404);
     }
+    const router = this.#deps.components.signals;
+    const started: { jobs: JobStatus[] | null } = { jobs: null };
     let signal;
     try {
-      signal = await forge.verifySignal(request);
+      // The delivery is claimed only after its jobs are durable (`jobs.start` is idempotent
+      // by id), so Connect's redelivery after a failure here starts them.
+      signal = await forge.verifySignal(request, async (verified) => {
+        started.jobs =
+          router === null
+            ? null
+            : await Promise.all(
+                router
+                  .route(verified)
+                  .map((job) => this.#deps.jobs.start(job.kind, job.id, job.input)),
+              );
+      });
     } catch (error) {
       if (error instanceof ConnectError) {
+        // Connect's keys could not be read: nothing is wrong with the signal, so it is
+        // answered as retryable and Connect delivers it again.
+        if (error.code === "upstream") {
+          return json({ error: error.code }, 503, { "retry-after": "30" });
+        }
         const status = error.code === "replay" ? 409 : error.code === "invalid_request" ? 400 : 401;
         return json({ error: error.code }, status);
       }
       throw error;
     }
-    const router = this.#deps.components.signals;
-    if (signal === null || router === null) {
+    const { jobs } = started;
+    if (signal === null || jobs === null) {
       return json({ accepted: false }, 202);
     }
-    const jobs = router.route(signal);
-    const started = await Promise.all(
-      jobs.map((job) => this.#deps.jobs.start(job.kind, job.id, job.input)),
-    );
     return json(
-      { accepted: true, jobs: started.map((status) => ({ id: status.id, state: status.state })) },
+      { accepted: true, jobs: jobs.map((status) => ({ id: status.id, state: status.state })) },
       202,
     );
   }
 
   /**
    * `/connect/verify`: proves to Kiwi Connect that this origin holds the key being registered:
-   * `KIWI_CONNECT_KEY_NEXT` while a registration is under way, else the registered key.
+   * `KIWI_CONNECT_KEY_NEXT` while a registration is under way, else the registered key. A
+   * `KIWI_CONNECT_KEY_NEXT` that is the registered key (left after a registration
+   * completed) is no registration under way.
    */
   async #verify(request: Request): Promise<Response> {
     const forge = this.runtime.config.forge;
@@ -725,8 +805,10 @@ export class KiwiServer {
       return json({ error: "not_found" }, 404);
     }
     const next = await this.#deps.secrets.get(FORGE_SECRETS.connectKeyNext);
+    const current = await this.#deps.secrets.get(FORGE_SECRETS.connectKey);
+    const pending = next === null || sameKey(next, current) ? null : next;
     const key = JSON.parse(
-      next ?? (await this.#deps.secrets.require(FORGE_SECRETS.connectKey)),
+      pending ?? current ?? (await this.#deps.secrets.require(FORGE_SECRETS.connectKey)),
     ) as JWK;
     return answerVerification(request, {
       connectUrl: forge.connectUrl,

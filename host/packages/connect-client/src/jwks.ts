@@ -32,7 +32,14 @@ export class ConnectKeys {
       const age = now - this.fetchedAt;
       if (age < REFETCH_COOLDOWN_MS || (!force && age < CACHE_MS)) return this.keys;
     }
-    const response = await this.fetch(this.jwksUri, { headers: { accept: "application/json" } });
+    // Any failure to read the keys is Connect's (`upstream`), never the token's: the caller
+    // answers it as retryable, so a signal is redelivered rather than refused.
+    let response: Response;
+    try {
+      response = await this.fetch(this.jwksUri, { headers: { accept: "application/json" } });
+    } catch {
+      throw new ConnectError("upstream", "Connect's JWKS could not be fetched");
+    }
     if (!response.ok) {
       throw new ConnectError(
         "upstream",
@@ -40,7 +47,13 @@ export class ConnectKeys {
         response.status,
       );
     }
-    const parsed = jwksSchema.safeParse(await response.json());
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      throw new ConnectError("upstream", "Connect's JWKS is not JSON");
+    }
+    const parsed = jwksSchema.safeParse(body);
     if (!parsed.success) throw new ConnectError("upstream", "Connect's JWKS is malformed");
     this.keys = parsed.data as JSONWebKeySet;
     this.fetchedAt = now;

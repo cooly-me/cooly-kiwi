@@ -357,6 +357,21 @@ describe("the wasm engine", async () => {
     expect(idle.instances).toBe(1);
     expect(stats(a)).toEqual(first);
     expect(idle.instances).toBe(2);
+    // And on its own timer, when no shard is used again.
+    const pending: (() => void)[] = [];
+    const timed = new WasmShardEngines(queryModule, {
+      idleMs: 1_000,
+      now: () => now,
+      schedule: (fn) => pending.push(fn),
+    });
+    stats(await timed.open(context(0)));
+    expect(timed.instances).toBe(1);
+    expect(pending).toHaveLength(1);
+    now += 2_000;
+    pending.shift()?.();
+    expect(timed.instances).toBe(0);
+    // Nothing is left to sweep, so nothing more is scheduled.
+    expect(pending).toHaveLength(0);
   });
 });
 

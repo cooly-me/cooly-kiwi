@@ -82,6 +82,9 @@ fn one_changed_document_is_one_delta_and_merges_restore_a_fresh_layout() {
         let built = store.build(&repo, &format!("c{round}"), "2026-12-01").unwrap();
         assert_eq!(built.counts.compiled, 1);
         assert_eq!(built.counts.merged, round == 3, "round {round}");
+        // A published snapshot holds at most `max_deltas` deltas, besides its base.
+        let deltas = store.manifest.as_ref().unwrap().segments.len() - 1;
+        assert!(deltas <= 2, "round {round}: {deltas} deltas");
     }
     let manifest = store.manifest.as_ref().unwrap();
     assert_eq!(manifest.segments.len(), 1, "merged into one base");

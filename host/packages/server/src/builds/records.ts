@@ -1,6 +1,6 @@
-import { PortError, assertCorpusName, sha256Hex, toArrayBuffer } from "@kiwi/ports";
-import { z } from "zod";
-import { readSettings } from "../settings.js";
+import type { KiwiEngine } from "@kiwi/engine";
+import { PortError, sha256Hex, toArrayBuffer } from "@kiwi/ports";
+import { SettingsError, readSettings, type ServerSettings } from "../settings.js";
 import { BLOB_LAYOUT, governanceFiles } from "../snapshots.js";
 import type { BuildContext } from "./deps.js";
 
@@ -16,16 +16,6 @@ import type { BuildContext } from "./deps.js";
  */
 
 export const DEFAULT_MAX_ROWS = 100_000;
-
-const corpusSchema = z
-  .object({
-    prefixes: z
-      .array(z.string().regex(/^[A-Za-z0-9._-][A-Za-z0-9._/-]{0,199}\/$/, "a prefix ends with /"))
-      .min(1)
-      .max(64),
-    max_rows: z.number().int().min(1).max(10_000_000).optional(),
-  })
-  .strict();
 
 export interface RecordCorpus {
   readonly name: string;
@@ -89,32 +79,45 @@ export async function compileRecord(
   return { doc, key };
 }
 
-/** Reads `[records]`; a table that does not validate declares no record corpus. */
+/**
+ * The record corpora `[records]` declares (`readSettings` checked each). A record corpus
+ * named as the deployment's primary corpus is an error, never dropped: the build and the
+ * pull-request check refuse the governance that declares one.
+ */
 export function recordCorpora(
-  records: unknown,
+  records: ServerSettings["records"],
   primary: string,
 ): ReadonlyMap<string, RecordCorpus> {
   const out = new Map<string, RecordCorpus>();
-  if (typeof records !== "object" || records === null) {
-    return out;
-  }
-  for (const [name, value] of Object.entries(records)) {
-    const parsed = corpusSchema.safeParse(value);
-    try {
-      assertCorpusName(name);
-    } catch {
-      continue;
-    }
-    if (!parsed.success || name === primary) {
-      continue;
+  for (const [name, corpus] of Object.entries(records).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  )) {
+    if (name === primary) {
+      throw new SettingsError(
+        `kiwi.toml: [records.${name}] has the name of the corpus this deployment serves`,
+      );
     }
     out.set(name, {
       name,
-      prefixes: parsed.data.prefixes,
-      maxRows: parsed.data.max_rows ?? DEFAULT_MAX_ROWS,
+      prefixes: corpus.prefixes,
+      maxRows: corpus.max_rows ?? DEFAULT_MAX_ROWS,
     });
   }
   return out;
+}
+
+/**
+ * Checks a commit's governance files as a build or a pull request's check does: the engine
+ * parses them (the server's `kiwi.toml` tables included), and no record corpus takes the
+ * name of the corpus this deployment serves. Throws what is wrong.
+ */
+export function checkGovernance(
+  engine: KiwiEngine,
+  governance: Readonly<Record<string, string>>,
+  primary: string,
+): void {
+  engine.governance(governance);
+  recordCorpora(readSettings(governance[".kiwi/kiwi.toml"] ?? "").records, primary);
 }
 
 /** The governance served for the primary corpus, which its record corpora use too. */
@@ -130,12 +133,10 @@ export async function servedGovernance(context: BuildContext): Promise<ServedGov
     return null;
   }
   const files = await governanceFiles(context.deps.blobs, context.deps.engine, head);
-  let records: ReadonlyMap<string, RecordCorpus>;
-  try {
-    records = recordCorpora(readSettings(files[".kiwi/kiwi.toml"] ?? "").records, context.corpus);
-  } catch {
-    records = new Map();
-  }
+  const records = recordCorpora(
+    readSettings(files[".kiwi/kiwi.toml"] ?? "").records,
+    context.corpus,
+  );
   return { manifest: head.manifest, files, records };
 }
 
