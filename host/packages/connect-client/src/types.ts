@@ -142,7 +142,7 @@ export interface ReplayGuard {
 }
 
 /**
- * The `ForgeCredentials` port (docs/architecture.md): short-lived installation tokens,
+ * The `ForgeCredentials` port (docs/design.md, "Ports and adapters"): short-lived installation tokens,
  * verified forge signals and sign-in through GitHub. Kiwi Connect and a deployment's own
  * GitHub App both implement it.
  */
