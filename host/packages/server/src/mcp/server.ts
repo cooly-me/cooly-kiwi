@@ -43,7 +43,7 @@ export const INSTRUCTIONS =
   "snapshot; cite kiwi://atom/{id}@{snapshot}, the id percent-encoded (a read's `cite`). " +
   "Report gaps with " +
   "kiwi_feedback; change knowledge only through kiwi_propose (it opens a branch and a pull " +
-  "request). kiwi_token issues your own tokens for clients without OAuth.";
+  "request). kiwi_token issues your own tokens for clients without OAuth, and rotates an agent's.";
 
 /** The tools every caller sees, in a fixed order; `kiwi_admin` is listed for admins only. */
 export const TOOL_NAMES = Object.freeze([
@@ -383,11 +383,13 @@ function build(session: McpSession, follows: boolean): SessionServer {
   server.registerTool(
     "kiwi_token",
     {
-      title: "Personal tokens",
+      title: "Kiwi tokens",
       description:
         "Your own Kiwi tokens, for a client without OAuth: `issue` (scopes within your own, " +
         "expires_in_days 1 to 90 and never beyond your own credential; it keeps your client; the token is " +
-        "shown once), `list`, `revoke` (by id).",
+        "shown once), `list`, `revoke` (by id). An agent calling with its Kiwi token `rotate`s it: a new " +
+        "token for the same agent, client and scopes, living the deployment's agent token lifetime; the " +
+        "one presented stops a day later and never rotates again.",
       inputSchema: tokenSchema,
       annotations: WRITE,
     },
@@ -402,8 +404,9 @@ function build(session: McpSession, follows: boolean): SessionServer {
         title: "Administration",
         description:
           "Administer this deployment: `status`; agent tokens (`issue_token` with agent, scopes " +
-          "within your own, expires_in_days up to the deployment's limit and never beyond your own " +
-          "credential, and client, by default yours; `list_tokens`; `revoke_token`); the deny-list (`deny` subject for " +
+          "within your own, expires_in_days up to the deployment's limit, and client, by default " +
+          "yours; the token answers to you as its issuer while you are an admin; `list_tokens`; " +
+          "`revoke_token`, with every token rotated from it); the deny-list (`deny` subject for " +
           "minutes, `allow`); telemetry destinations (`telemetry` pause|resume|replay with " +
           "destination, from_seq; a pause expires after 24 hours); `register_client` (a " +
           "pre-registered OAuth client, to list in principals.yaml); `connect_audit` (Kiwi Connect's token mints); " +

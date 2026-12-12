@@ -505,9 +505,23 @@ whose client has no OAuth issues a personal token with `kiwi_token`. From a term
 
 ```sh
 kiwi token create --agent release-bot --scopes kiwi:read,kiwi:propose --days 90
+kiwi token create --agent release-bot,docs-bot --scopes kiwi:read --days 90   # one sign-in, "<agent> <token>" lines
 kiwi token list [--owner release-bot] [--json]
 kiwi token revoke <id>
 ```
+
+An agent's token answers to the admin who issued it: it stops once that person is no longer
+an admin. It needs no person to renew: the agent, or the machine that holds its token,
+rotates it before it ends, and installs the new one in its place:
+
+```sh
+kiwi token rotate --origin https://kiwi.example.org < old-token > new-token
+```
+
+The new token lives `[tokens] agent_max_days` from then; the old one keeps working for a
+day, then is refused (`token_retired`); never present it to rotate again once the new one
+is in use (that revokes both, as a suspected theft).
+A sign-in is needed only for an agent's first token, or after a revocation.
 
 The commands sign the admin in through the browser with the CLI's own OAuth client, a
 loopback redirect and PKCE; list that client once:

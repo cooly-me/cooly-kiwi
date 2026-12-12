@@ -31,9 +31,12 @@ import {
   type Session,
   type Telemetry,
   type TokenRecord,
+  type TokenRetired,
 } from "@kiwi/ports";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import type { JWK } from "jose";
+import { z } from "zod";
+import { auditReuse, rotateRetired } from "./admin.js";
 import { FORGE_SECRETS, resourceOf } from "./config.js";
 import {
   CallerRefused,
@@ -82,6 +85,8 @@ export const PATHS = Object.freeze({
   verify: VERIFY_PATH,
 });
 
+/** How often a retired token still presented is noted (`kiwi.token.retired_presented`). */
+const RETIRED_NOTICE_MS = 86_400_000;
 /** How long before a Kiwi token expires its `kiwi.token.expiring` event is emitted. */
 export const TOKEN_EXPIRY_NOTICE_MS = 7 * 86_400_000;
 
@@ -252,6 +257,14 @@ export class KiwiServer {
       url.pathname === PATHS.mcp
         ? await trace.telemetry.span("kiwi.session", {}, () => this.#session(request))
         : null;
+    // A rotated token that has stopped is refused like an expired one, saying why; one
+    // presented to rotate is judged for a reuse first, and a superseded one is a theft.
+    if (session !== null) {
+      const stop = await this.#stopped(session.session, request);
+      if (stop !== null) {
+        return stoppedAnswer(stop);
+      }
+    }
     const snapshot = await trace.telemetry.span("kiwi.snapshot", {}, () =>
       session === null
         ? this.runtime.snapshots.current(corpus, trace.telemetry)
@@ -281,6 +294,68 @@ export class KiwiServer {
       parsed === null ? null : { id: parsed.id, secretHash: parsed.secretHash },
     );
     return { bearer: parsed === null ? null : (bearer ?? null), session };
+  }
+
+  /**
+   * Why a session's presented token stopped, when it is a rotated or superseded one:
+   * - superseded: its holder never received it, so it is a theft; the coordinator revoked
+   *   the family, and this audits it (`token_reused`);
+   * - retired, presented to rotate (`request` is a `kiwi_token rotate` call): judged for a
+   *   reuse, which revokes and audits the family once its chain went on (`token_reused`);
+   * - retired otherwise: refused and noted (`token_retired`).
+   */
+  async #stopped(
+    session: Session,
+    request: Request | null,
+  ): Promise<"token_retired" | "token_reused" | null> {
+    const superseded = session.superseded ?? null;
+    if (superseded !== null) {
+      await auditReuse(this.runtime, "kiwi.token.superseded_presented", superseded).catch(
+        (error: unknown) => this.#backgroundFailed(error),
+      );
+      return "token_reused";
+    }
+    const retired = session.retired ?? null;
+    if (retired === null) {
+      return null;
+    }
+    await this.#noteRetired(retired);
+    if (request !== null && (await isRotateCall(request)) && retired.successorUsed) {
+      return (await rotateRetired(this.runtime, retired.token)) ? "token_reused" : "token_retired";
+    }
+    return "token_retired";
+  }
+
+  /**
+   * Audits a rotated token presented after it stopped, once a day for each token: something
+   * still holds it, a session that outlived the overlap, say. It is no theft, so nothing more
+   * is revoked; the holder needs the token that replaced it. A warning when a later token of
+   * its chain has been used (the chain went on without this holder), else a notice.
+   */
+  async #noteRetired(retired: TokenRetired | null): Promise<void> {
+    if (retired === null) {
+      return;
+    }
+    try {
+      if (
+        await this.runtime.coordinator.claim(
+          `retired:${retired.token}`,
+          this.#deps.clock.now() + RETIRED_NOTICE_MS,
+        )
+      ) {
+        await this.runtime.emit("kiwi.token.retired_presented", {
+          token: retired.token,
+          owner: retired.owner,
+          family: retired.family,
+          replaced_by: retired.successor,
+          rotated_at: new Date(retired.rotatedAt).toISOString(),
+          successor_used: retired.successorUsed,
+          severity: retired.successorUsed ? "warning" : "notice",
+        });
+      }
+    } catch (error) {
+      this.#backgroundFailed(error);
+    }
   }
 
   #providerOptions(
@@ -316,9 +391,10 @@ export class KiwiServer {
           // The session verified this very token already.
           return session.session.token === null ? null : this.#tokenResult(session.session.token);
         }
-        return trace === null
+        const verified = await (trace === null
           ? this.#kiwiToken(token)
-          : trace.telemetry.span("kiwi.token", {}, () => this.#kiwiToken(token));
+          : trace.telemetry.span("kiwi.token", {}, () => this.#kiwiToken(token)));
+        return verified.result;
       },
       tokenExchangeCallback: (options) => this.#onTokenExchange(options),
       onError: ({ code, status, internal }) => {
@@ -337,14 +413,28 @@ export class KiwiServer {
 
   // --- Credentials. -----------------------------------------------------------------------
 
-  /** A Kiwi token presented as a bearer token: accepted only when this deployment issued it. */
-  async #kiwiToken(token: string): Promise<ResolveExternalTokenResult | null> {
+  /**
+   * A Kiwi token presented as a bearer token: accepted only when this deployment issued it;
+   * `stopped` says why a rotated or superseded one is refused.
+   */
+  async #kiwiToken(token: string): Promise<{
+    readonly result: ResolveExternalTokenResult | null;
+    readonly stopped: "token_retired" | "token_reused" | null;
+  }> {
     const parsed = parseToken(token);
     if (parsed === null) {
-      return null;
+      return { result: null, stopped: null };
     }
-    const record = await this.runtime.coordinator.verifyToken(parsed.id, parsed.secretHash);
-    return record === null ? null : this.#tokenResult(record);
+    // A session verifies the token as `verifyToken` does and also says when it is a rotated
+    // or superseded token that has stopped.
+    const session = await this.runtime.coordinator.session({
+      id: parsed.id,
+      secretHash: parsed.secretHash,
+    });
+    return {
+      result: session.token === null ? null : this.#tokenResult(session.token),
+      stopped: await this.#stopped(session, null),
+    };
   }
 
   /** What the OAuth library takes of a verified Kiwi token. */
@@ -357,6 +447,8 @@ export class KiwiServer {
       principal: record.owner,
       scopes: [...record.scopes],
       expiresAt: record.expiresAt,
+      issuer: record.issuer ?? null,
+      issuedVia: record.issuedVia ?? null,
     };
     return { props, audience: resourceOf(this.runtime.config) };
   }
@@ -753,7 +845,11 @@ export class KiwiServer {
     }
     const challenge = { "www-authenticate": 'Bearer realm="kiwi"' };
     const bearer = /^Bearer[\t ]+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
-    const resolved = bearer === undefined ? null : await this.#kiwiToken(bearer);
+    const verified = bearer === undefined ? null : await this.#kiwiToken(bearer);
+    const resolved = verified?.result ?? null;
+    if ((verified?.stopped ?? null) !== null) {
+      return stoppedAnswer(verified?.stopped ?? "token_retired");
+    }
     if (resolved === null) {
       return json({ error: "invalid_token" }, 401, challenge);
     }
@@ -901,9 +997,11 @@ export class KiwiServer {
     const now = this.#deps.clock.now();
     for (const token of await coordinator.listTokens(null)) {
       const soon = token.expiresAt > now && token.expiresAt - now <= TOKEN_EXPIRY_NOTICE_MS;
+      // A rotated token ends because it has a successor: nothing to renew.
       if (
         soon &&
         token.revokedAt === null &&
+        (token.rotatedAt ?? null) === null &&
         (await coordinator.claim(`expiring:${token.id}`, token.expiresAt))
       ) {
         await this.runtime.emit("kiwi.token.expiring", {
@@ -968,6 +1066,35 @@ export class KiwiServer {
 }
 
 /** The grant id of an access token this library issued (`<user>:<grant>:<secret>`). */
+/**
+ * The answer to a rotated token presented after it stopped: a 401 like an expired token's,
+ * whose reason tells the holder to use the token that replaced it (`token_retired`), or that
+ * its family was revoked as a suspected theft (`token_reused`).
+ */
+function stoppedAnswer(reason: "token_retired" | "token_reused"): Response {
+  return json({ error: "invalid_token", reason }, 401, {
+    "www-authenticate": `Bearer error="invalid_token", error_description="${reason}"`,
+  });
+}
+
+/** Whether an MCP request is one `kiwi_token rotate` call (read from a copy of its body). */
+async function isRotateCall(request: Request): Promise<boolean> {
+  try {
+    const message: unknown = await request.clone().json();
+    return rotateCallSchema.safeParse(message).success;
+  } catch {
+    return false;
+  }
+}
+
+const rotateCallSchema = z.object({
+  method: z.literal("tools/call"),
+  params: z.object({
+    name: z.literal("kiwi_token"),
+    arguments: z.object({ action: z.literal("rotate") }),
+  }),
+});
+
 function grantIdOf(token: string): string | null {
   const parts = token.split(":");
   return parts.length === 3 && parts[1] !== undefined && parts[1] !== "" ? parts[1] : null;

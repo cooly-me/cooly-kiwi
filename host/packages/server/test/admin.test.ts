@@ -97,3 +97,82 @@ describe("the runtime's forge credentials", () => {
     expect(await runtime.forge()).toBeInstanceOf(ConnectForgeCredentials);
   });
 });
+
+describe("kiwi_admin issue_token on a coordinator that does not record issuers yet", () => {
+  const DAY = 86_400_000;
+  const scope = () => {
+    throw new Error("no orchestrated call here");
+  };
+
+  /**
+   * An older coordinator, as a deployment switching over may still run: it stores a token
+   * without its issuer and answers it without the field.
+   */
+  function olderCoordinator(stored: Map<string, Record<string, unknown>>, revoked: string[]) {
+    return {
+      putToken: async (token: { id: string; owner: string; expiresAt: number }) => {
+        stored.set(token.id, { id: token.id, owner: token.owner, expiresAt: token.expiresAt });
+        return true;
+      },
+      listTokens: async (owner: string) =>
+        [...stored.values()].filter((token) => token.owner === owner),
+      revokeToken: async (id: string) => {
+        revoked.push(id);
+        return true;
+      },
+    };
+  }
+
+  it("bounds the token by the admin's own credential, as before issuers", async () => {
+    const stored = new Map<string, Record<string, unknown>>();
+    const revoked: string[] = [];
+    let seed = 0;
+    const context = {
+      runtime: {
+        deps: {
+          clock: { now: () => 0 },
+          random: {
+            bytes: (n: number) => new Uint8Array(n).fill((seed += 1)),
+          },
+        },
+        coordinator: olderCoordinator(stored, revoked),
+        emit: async () => {},
+      },
+      caller: {
+        principal: { id: "alice", kind: "person" },
+        admin: true,
+        scopes: [SCOPES.read, SCOPES.admin],
+        clientId: "cli",
+        credential: "grant:g1",
+        issuableUntil: 29 * DAY,
+      },
+      snapshot: {
+        governance: {
+          directory: {
+            principals: [{ id: "bot", kind: "agent", owner: "alice" }],
+            clients: [{ id: "cli" }],
+          },
+        },
+        settings: { tokens: { agentMaxDays: 90 } },
+      },
+      oauth: null,
+    } as unknown as CallContext;
+    const issue = (days: number) =>
+      adminTool(
+        context,
+        { action: "issue_token", agent: "bot", scopes: [SCOPES.read], expires_in_days: days },
+        scope,
+      );
+    // Past the admin's credential, the token it stored without an issuer is revoked, and the
+    // call refused as it was before issuers were recorded.
+    const refused = await issue(90).catch((error: unknown) => error);
+    expect((refused as ToolRefusal).reason).toBe("expiry_too_long");
+    expect(revoked).toEqual([...stored.keys()]);
+    // Within it, the token stands.
+    const outcome = await issue(20);
+    const answer = outcome.answer as { id: string; expires_at: string };
+    expect(Date.parse(answer.expires_at)).toBe(20 * DAY);
+    expect(revoked).toHaveLength(1);
+    expect(revoked).not.toContain(answer.id);
+  });
+});

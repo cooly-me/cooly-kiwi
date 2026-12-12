@@ -591,6 +591,319 @@ export function describeCorpusCoordinator(
         expect(parseToken("kiwi_short_secret")).toBeNull();
       });
 
+      describe("agent tokens' issuers and rotation", () => {
+        /** An agent token of `bot`, issued by `owner` through a grant, living `days` days. */
+        const agentToken = async (
+          harness: CoordinatorHarness,
+          corpus: CorpusClient,
+          seed: number,
+          issued: { issuer?: string | null; issuedVia?: string | null } = {
+            issuer: "owner",
+            issuedVia: "grant:g1",
+          },
+        ) => {
+          const minted = mintToken(new SeededRandom(seed));
+          await corpus.putToken({
+            id: minted.id,
+            secretHash: minted.secretHash,
+            owner: "bot",
+            kind: "agent",
+            scopes: ["kiwi:client:abc", "kiwi:read"],
+            expiresAt: harness.now() + 30 * DAY,
+            ...issued,
+          });
+          return minted;
+        };
+        const rotation = (
+          id: string,
+          seed: number,
+          harness: CoordinatorHarness,
+          options: { issuer?: string | null; overlapMs?: number; intervalMs?: number } = {},
+        ) => {
+          const next = mintToken(new SeededRandom(seed));
+          return {
+            next,
+            input: {
+              id,
+              successor: {
+                id: next.id,
+                secretHash: next.secretHash,
+                expiresAt: harness.now() + 90 * DAY,
+              },
+              issuer: options.issuer ?? null,
+              overlapMs: options.overlapMs ?? DAY,
+              intervalMs: options.intervalMs ?? 0,
+            },
+          };
+        };
+
+        it("records an agent token's issuer and the credential it was issued through", async () => {
+          const { harness, corpus } = await setup();
+          const minted = await agentToken(harness, corpus, 20);
+          const [listed] = await corpus.listTokens("bot");
+          expect(listed).toMatchObject({
+            id: minted.id,
+            issuer: "owner",
+            issuedVia: "grant:g1",
+            family: minted.id,
+            rotatedAt: null,
+            successor: null,
+          });
+          expect(await corpus.verifyToken(minted.id, minted.secretHash)).toMatchObject({
+            issuer: "owner",
+            issuedVia: "grant:g1",
+          });
+          const personal = mintToken(new SeededRandom(21));
+          await expect(
+            corpus.putToken({
+              id: personal.id,
+              secretHash: personal.secretHash,
+              owner: "alice",
+              kind: "personal",
+              scopes: ["kiwi:read"],
+              expiresAt: harness.now() + DAY,
+              issuer: "owner",
+            }),
+          ).rejects.toSatisfy((e) => isPortError(e, "invalid_argument"));
+          await expect(
+            agentToken(harness, corpus, 22, { issuer: "owner", issuedVia: "somewhere" }),
+          ).rejects.toSatisfy((e) => isPortError(e, "invalid_argument"));
+        });
+
+        it("rotates a token into a successor that keeps it all, and retires the old one after the overlap", async () => {
+          const { harness, corpus } = await setup();
+          const old = await agentToken(harness, corpus, 23);
+          const { next, input } = rotation(old.id, 24, harness, { overlapMs: 300 });
+          const rotated = await corpus.rotateToken(input);
+          if (rotated.outcome !== "rotated") {
+            throw new Error(`not rotated: ${rotated.outcome}`);
+          }
+          expect(rotated.token).toMatchObject({
+            id: next.id,
+            owner: "bot",
+            kind: "agent",
+            scopes: ["kiwi:client:abc", "kiwi:read"],
+            issuer: "owner",
+            issuedVia: "grant:g1",
+            family: old.id,
+            expiresAt: input.successor.expiresAt,
+          });
+          expect(rotated.replaced).toMatchObject({ id: old.id, successor: next.id });
+          expect(rotated.replaced.expiresAt).toBeLessThanOrEqual(harness.now() + 300);
+          // In flight, the old token still works; the new one works at once.
+          expect(await corpus.verifyToken(old.id, old.secretHash)).not.toBeNull();
+          expect(await corpus.verifyToken(next.id, next.secretHash)).not.toBeNull();
+          await harness.advance(450);
+          // Presented after it stopped, the old token is refused and said to be retired; a
+          // stale holder is no theft, so its successor keeps working.
+          const session = await corpus.session({ id: old.id, secretHash: old.secretHash });
+          expect(session.token).toBeNull();
+          expect(session.retired).toEqual({
+            token: old.id,
+            owner: "bot",
+            family: old.id,
+            rotatedAt: rotated.replaced.rotatedAt,
+            successor: next.id,
+            successorUsed: true,
+          });
+          expect(await corpus.verifyToken(old.id, old.secretHash)).toBeNull();
+          expect(await corpus.verifyToken(next.id, next.secretHash)).not.toBeNull();
+          expect(await corpus.denied([`token:${next.id}`])).toEqual([]);
+          // A token merely expired, or never rotated, is no retired one.
+          expect((await corpus.session({ id: next.id, secretHash: "0".repeat(64) })).retired).toBe(
+            null,
+          );
+        });
+
+        it("revokes the family when a token is rotated again after its successor was used", async () => {
+          const { harness, corpus } = await setup();
+          const old = await agentToken(harness, corpus, 25);
+          const first = rotation(old.id, 26, harness);
+          expect((await corpus.rotateToken(first.input)).outcome).toBe("rotated");
+          expect(await corpus.verifyToken(first.next.id, first.next.secretHash)).not.toBeNull();
+          const again = await corpus.rotateToken(rotation(old.id, 27, harness).input);
+          expect(again).toEqual({
+            outcome: "reused",
+            reuse: {
+              token: old.id,
+              owner: "bot",
+              family: old.id,
+              revoked: [old.id, first.next.id].sort(),
+            },
+          });
+          expect(await corpus.verifyToken(first.next.id, first.next.secretHash)).toBeNull();
+          expect(await corpus.verifyToken(old.id, old.secretHash)).toBeNull();
+          expect((await corpus.listTokens("bot")).every((t) => t.revokedAt !== null)).toBe(true);
+        });
+
+        it("supersedes a successor never used (a lost answer); presenting it later revokes the family", async () => {
+          const { harness, corpus } = await setup();
+          const old = await agentToken(harness, corpus, 28);
+          const lost = rotation(old.id, 29, harness);
+          expect((await corpus.rotateToken(lost.input)).outcome).toBe("rotated");
+          const retried = rotation(old.id, 30, harness);
+          const answer = await corpus.rotateToken(retried.input);
+          expect(answer).toMatchObject({
+            outcome: "rotated",
+            token: { id: retried.next.id, family: old.id },
+            replaced: { id: old.id, successor: retried.next.id },
+            superseded: lost.next.id,
+          });
+          expect(await corpus.verifyToken(retried.next.id, retried.next.secretHash)).not.toBeNull();
+          // Its holder never received the superseded token: turning up, it is a theft.
+          const session = await corpus.session({
+            id: lost.next.id,
+            secretHash: lost.next.secretHash,
+          });
+          expect(session.token).toBeNull();
+          expect(session.superseded).toEqual({
+            token: lost.next.id,
+            owner: "bot",
+            family: old.id,
+            revoked: [old.id, retried.next.id].sort(),
+          });
+          expect(await corpus.verifyToken(retried.next.id, retried.next.secretHash)).toBeNull();
+          // A repeat that finds the successor already used is a reuse, not a lost answer.
+          const other = await agentToken(harness, corpus, 40);
+          const used = rotation(other.id, 41, harness);
+          await corpus.rotateToken(used.input);
+          await corpus.verifyToken(used.next.id, used.next.secretHash);
+          expect((await corpus.rotateToken(rotation(other.id, 42, harness).input)).outcome).toBe(
+            "reused",
+          );
+        });
+
+        it("revokes the family when a retired token is rotated after its overlap, once its chain was used", async () => {
+          const { harness, corpus } = await setup();
+          const old = await agentToken(harness, corpus, 43);
+          const first = rotation(old.id, 44, harness, { overlapMs: 300 });
+          await corpus.rotateToken(first.input);
+          await harness.advance(450);
+          // No later token used yet: a retired token is merely refused.
+          expect(await corpus.rotateToken(rotation(old.id, 45, harness).input)).toEqual({
+            outcome: "refused",
+            reason: "not_rotatable",
+          });
+          const plain = await corpus.session({ id: old.id, secretHash: old.secretHash });
+          expect(plain.retired?.successorUsed).toBe(false);
+          // A thief rotated first and went on with the chain: the holder's rotation trips it.
+          const second = rotation(first.next.id, 46, harness);
+          expect((await corpus.rotateToken(second.input)).outcome).toBe("rotated");
+          await corpus.verifyToken(second.next.id, second.next.secretHash);
+          expect(
+            (await corpus.session({ id: old.id, secretHash: old.secretHash })).retired,
+          ).toMatchObject({ successorUsed: true });
+          expect(await corpus.rotateToken(rotation(old.id, 47, harness).input)).toEqual({
+            outcome: "reused",
+            reuse: {
+              token: old.id,
+              owner: "bot",
+              family: old.id,
+              revoked: [first.next.id, second.next.id].sort(),
+            },
+          });
+          expect(await corpus.verifyToken(second.next.id, second.next.secretHash)).toBeNull();
+        });
+
+        it("changes nothing when a repeated rotation is refused for want of an issuer", async () => {
+          const { harness, corpus } = await setup();
+          const legacy = await agentToken(harness, corpus, 48, {});
+          const lost = rotation(legacy.id, 49, harness, { issuer: "owner" });
+          expect((await corpus.rotateToken(lost.input)).outcome).toBe("rotated");
+          // The successor recorded an issuer; the presented token did not.
+          expect(await corpus.rotateToken(rotation(legacy.id, 50, harness).input)).toEqual({
+            outcome: "refused",
+            reason: "no_issuer",
+          });
+          expect(await corpus.verifyToken(lost.next.id, lost.next.secretHash)).not.toBeNull();
+          const [listed] = (await corpus.listTokens("bot")).filter((t) => t.id === lost.next.id);
+          expect(listed).toMatchObject({ revokedAt: null, supersededAt: null });
+        });
+
+        it("refuses a personal token, a token rotated too recently, and one without an issuer unless named", async () => {
+          const { harness, corpus } = await setup();
+          const personal = mintToken(new SeededRandom(31));
+          await corpus.putToken({
+            id: personal.id,
+            secretHash: personal.secretHash,
+            owner: "alice",
+            kind: "personal",
+            scopes: ["kiwi:read"],
+            expiresAt: harness.now() + DAY,
+          });
+          expect(await corpus.rotateToken(rotation(personal.id, 32, harness).input)).toEqual({
+            outcome: "refused",
+            reason: "not_rotatable",
+          });
+          // A token issued before issuers were recorded rotates only with one named for it.
+          const legacy = await agentToken(harness, corpus, 33, {});
+          expect(await corpus.rotateToken(rotation(legacy.id, 34, harness).input)).toEqual({
+            outcome: "refused",
+            reason: "no_issuer",
+          });
+          const adopted = rotation(legacy.id, 35, harness, { issuer: "owner" });
+          const rotated = await corpus.rotateToken(adopted.input);
+          expect(rotated).toMatchObject({
+            outcome: "rotated",
+            token: { issuer: "owner", issuedVia: null, family: legacy.id },
+          });
+          // A token a rotation made waits the interval before it rotates again.
+          const soon = await corpus.rotateToken(
+            rotation(adopted.next.id, 36, harness, { intervalMs: DAY }).input,
+          );
+          expect(soon.outcome).toBe("too_soon");
+          expect(soon.outcome === "too_soon" ? soon.rotatesAt : 0).toBeGreaterThan(harness.now());
+          await expect(
+            corpus.rotateToken({ ...adopted.input, overlapMs: 8 * DAY }),
+          ).rejects.toSatisfy((e) => isPortError(e, "invalid_argument"));
+        });
+
+        it("revokes for good the agent tokens a revoked token issued, past its own expiry", async () => {
+          const { harness, corpus } = await setup();
+          const personal = mintToken(new SeededRandom(51));
+          await corpus.putToken({
+            id: personal.id,
+            secretHash: personal.secretHash,
+            owner: "owner",
+            kind: "personal",
+            scopes: ["kiwi:admin", "kiwi:read"],
+            expiresAt: harness.now() + 300,
+          });
+          const agent = await agentToken(harness, corpus, 52, {
+            issuer: "owner",
+            issuedVia: `token:${personal.id}`,
+          });
+          const { next, input } = rotation(agent.id, 53, harness);
+          expect((await corpus.rotateToken(input)).outcome).toBe("rotated");
+          const other = await agentToken(harness, corpus, 54);
+          expect(await corpus.revokeToken(personal.id)).toBe(true);
+          expect(await corpus.verifyToken(next.id, next.secretHash)).toBeNull();
+          // The admin's token has expired, and its deny entry with it: what it issued stays out.
+          await harness.advance(450);
+          expect(await corpus.denied([`token:${personal.id}`])).toEqual([]);
+          expect(await corpus.verifyToken(next.id, next.secretHash)).toBeNull();
+          expect(await corpus.verifyToken(agent.id, agent.secretHash)).toBeNull();
+          const listed = await corpus.listTokens("bot");
+          expect(listed.filter((t) => t.id !== other.id).every((t) => t.revokedAt !== null)).toBe(
+            true,
+          );
+          expect(await corpus.verifyToken(other.id, other.secretHash)).not.toBeNull();
+        });
+
+        it("revokes a whole family with any of its tokens", async () => {
+          const { harness, corpus } = await setup();
+          const old = await agentToken(harness, corpus, 37);
+          const { next, input } = rotation(old.id, 38, harness);
+          await corpus.rotateToken(input);
+          expect(await corpus.revokeToken(next.id)).toBe(true);
+          expect(await corpus.verifyToken(old.id, old.secretHash)).toBeNull();
+          expect(await corpus.denied([`token:${old.id}`, `token:${next.id}`])).toEqual([
+            `token:${old.id}`,
+            `token:${next.id}`,
+          ]);
+        });
+      });
+
       it("denies and allows subjects until a time", async () => {
         const { harness, corpus } = await setup();
         await corpus.deny("principal:mallory", harness.now() + 60 * DAY, "compromised");
@@ -609,7 +922,14 @@ export function describeCorpusCoordinator(
       it("answers a request's session in one call: pointer, token, denied caller subjects", async () => {
         const { harness, corpus } = await setup();
         const empty = await corpus.session(null);
-        expect(empty).toEqual({ pointer: null, token: null, denied: [], published: null });
+        expect(empty).toEqual({
+          pointer: null,
+          token: null,
+          retired: null,
+          superseded: null,
+          denied: [],
+          published: null,
+        });
         // Which record corpora have published is known only once every one is recorded.
         await corpus.notePublished(["tickets"], false);
         expect((await corpus.session(null)).published).toBeNull();
