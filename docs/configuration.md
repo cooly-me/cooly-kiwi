@@ -151,7 +151,7 @@ corpora's records again.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `provider` | `github` | `github` (through the deployment's forge: Kiwi Connect or its own App) or `oidc`. There is no page to choose on, so a deployment uses one. |
-| `grant_days` | `30` | How long a sign-in (an OAuth grant) lasts, 1 to 365 days from when the person signed in, however often it is refreshed; nothing it issues outlives it. Lowered below a grant's age, it ends that grant at its next refresh. |
+| `grant_days` | `30` | How long a sign-in (an OAuth grant) lasts, 1 to 365 days from when the person signed in, however often it is refreshed; nothing it issues outlives it but an agent's token, which `[tokens] agent_max_days` bounds instead. Lowered below a grant's age, it ends that grant at its next refresh. |
 | `oidc.issuer` | | The OIDC issuer, an https URL equal to the `issuer` of its discovery document (required with `oidc`). |
 | `oidc.client_id` | | The deployment's client id at that issuer, 1 to 512 characters (required with `oidc`). |
 | `oidc.client_secret` | none | The name of the secret holding its client secret. |
@@ -196,7 +196,7 @@ hours), and idempotent by event id.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `agent_max_days` | `90` | The longest an agent's Kiwi token lives, 1 to 365 days. |
+| `agent_max_days` | `90` | The longest an agent's Kiwi token lives, 1 to 365 days: when an admin issues it, and each time it rotates. |
 
 ### [records]
 
@@ -389,11 +389,26 @@ RPC through the `KiwiIngest` entrypoint, naming a principal of `principals.yaml`
     issued it (one issued from an OAuth sign-in, the grant's end).
   - An **agent token** (`kiwi_admin issue_token` or `kiwi token create`) is for a principal
     with `kind: agent`, bounded by the admin who issues it: scopes within the admin's but
-    never `kiwi:admin`, a listed client (the one the admin names, else the admin's own), 1 to
-    `[tokens] agent_max_days` days (90 by default) and never past the admin's credential.
-    Once issued, it does not depend on its issuer: it outlives the admin's role and sign-in,
-    and stops at its expiry, when it is revoked or denied, or when its agent, the agent's
-    `owner` or its client leaves `principals.yaml`.
+    never `kiwi:admin`, a listed client (the one the admin names, else the admin's own), and
+    1 to `[tokens] agent_max_days` days (90 by default), however soon the admin's own
+    sign-in ends. It records that admin as its **issuer**, and the credential it was issued
+    through, and answers to them on every use: it stops once the issuer is no longer an
+    admin of the served `principals.yaml`, when that credential is denied (`deny`
+    `credential:<grant or token id>`), at its expiry, when it is revoked or denied, or when
+    its agent, the agent's `owner` or its client leaves `principals.yaml`.
+  - An agent **rotates its own token** with no person: `kiwi_token` `action: "rotate"`
+    (`kiwi token rotate`) answers a new token for the same agent, client, scopes and issuer,
+    living `agent_max_days` from then. The token presented keeps working for a day, so what
+    holds it in flight finishes, and never rotates again: presented to rotate again once
+    its successor is in use, or for any call after its day, it revokes the whole chain of
+    tokens rotated from the same first one (its family) as a suspected theft
+    (`kiwi.token.reused`). A rotation whose answer was lost is repeated with the same token
+    while the new one is unused; that one is then superseded. A token a rotation made
+    rotates again a day later at the earliest, and revoking any token of a family revokes
+    all of it.
+  - An agent token issued before Kiwi recorded issuers keeps the rule it was issued under
+    (it does not depend on its issuer) until it expires; its rotation records the agent's
+    `owner` as the issuer while that person is an admin, and is refused otherwise.
   - Every use re-checks a token against the served `principals.yaml`: a person's token stops
     once its person is gone or no longer has `sso: true`, and any token once its client is no
     longer listed.
@@ -518,6 +533,13 @@ A person's own Kiwi tokens: `action` `issue` (`scopes`, 1 to 32, each within the
 `expires_in_days`, 1 to 90, required; `client`, which must be the caller's), `list`, or
 `revoke` (`id`, 24 hex digits). The token is shown once, in the answer to `issue`.
 
+`rotate`, called with an agent's Kiwi token (any scope it holds), answers a new token for
+the same agent, client, scopes and issuer, living `[tokens] agent_max_days` from now, with
+`replaces` and `replaced_works_until` (the presented token's end, a day on). It is refused
+for any other credential (`not_an_agent_token`), for a token a rotation made less than a day
+ago (`rotated_recently`), and for a token already rotated whose successor is in use
+(`token_reused`: the family is revoked).
+
 ### kiwi_admin
 
 Listed only for an admin whose credential carries `kiwi:admin`.
@@ -525,9 +547,9 @@ Listed only for an admin whose credential carries `kiwi:admin`.
 | `action` | Arguments | Does |
 | --- | --- | --- |
 | `status` | | The origin, the served snapshot, the forge, the telemetry destinations. |
-| `issue_token` | `agent`, `scopes` (1 to 32, within the admin's, never `kiwi:admin`), `expires_in_days` (1 to `[tokens] agent_max_days`, never past the admin's credential), `client` (a listed client; default the admin's) | Issues an agent's token. |
-| `list_tokens` | `owner` | Lists tokens, all or one owner's. |
-| `revoke_token` | `id` | Revokes a token at once. |
+| `issue_token` | `agent`, `scopes` (1 to 32, within the admin's, never `kiwi:admin`), `expires_in_days` (1 to `[tokens] agent_max_days`), `client` (a listed client; default the admin's) | Issues an agent's token, with the admin as its issuer. |
+| `list_tokens` | `owner` | Lists tokens, all or one owner's, with each one's `issuer`, `issued_via`, `rotated_at` and `replaced_by`. |
+| `revoke_token` | `id` | Revokes a token at once, with every token of its family. |
 | `deny`, `allow` | `subject` (`principal:<id>`, `client:<id>`, `token:<id>` or `credential:<grant id>`), `minutes` (1 to 525,600), `reason` | Refuses a subject on every request and refresh for that long, or lifts it. |
 | `telemetry` | `telemetry` (`pause`, `resume`, `replay`), `destination`, `reason` (pause), `from_seq` (replay) | Pauses a destination for at most 24 hours (its events wait and are retried), resumes it, or sends the archive again from a batch (at most 500 batches a call; answers `next_seq`). |
 | `register_client` | `client_name`, `redirect_uris` (1 to 10) | Registers a public OAuth client without a metadata document and answers its id, to list under `clients`. |
@@ -598,8 +620,9 @@ version. Exit codes: 0 done, 1 failed, 2 a usage error.
 | Command | Does |
 | --- | --- |
 | `kiwi connect [--origin <url>] [--installation <id>] [--repository <owner/name>] [--connect-url <url>] [--data-dir <dir>] [--deploy] [--timeout <seconds>]` | Registers the deployment with Kiwi Connect ([deploy.md](deploy.md#5-register-with-kiwi-connect)): GitHub's device flow, an installation you administer and its repository, a new key as `KIWI_CONNECT_KEY_NEXT`, the forge variables, a wait (default 900 s) until `<origin>/connect/verify` answers with that key, the registration, and only then the key as `KIWI_CONNECT_KEY`, removing `KIWI_CONNECT_KEY_NEXT` (`wrangler secret delete` on Cloudflare, its file on Node). An origin on a name RFC 2606 reserves (`example.com`, `.org`, `.net`, and the `.example`, `.test`, `.invalid` and `.localhost` names) is refused. `--deploy` runs `wrangler deploy` after writing the variables. |
-| `kiwi token create --agent <id> --scopes <a,b> --days <n> [--client <id>]` | Issues an agent's token (within your scopes, at most `[tokens] agent_max_days` days and never past your own sign-in, for `--client` or the client you sign in with); prints the token alone on standard output. |
-| `kiwi token list [--owner <id>] [--json]`, `kiwi token revoke <id>` | Lists or revokes tokens. |
+| `kiwi token create --agent <id>[,<id>…] --scopes <a,b> --days <n> [--client <id>]` | Issues a token for each agent named (comma-separated or `--agent` repeated) in one sign-in: within your scopes, at most `[tokens] agent_max_days` days, for `--client` or the client you sign in with, with you as its issuer. For one agent it prints the token alone on standard output; for several, one `<agent> <token>` line each. Nothing secret goes to standard error. |
+| `kiwi token rotate [--origin <url>]` | Rotates an agent's token, read from standard input or `KIWI_TOKEN`, with no sign-in; prints the new token alone on standard output. The token goes only to the deployment `--origin` or `KIWI_ORIGIN` names. |
+| `kiwi token list [--owner <id>] [--json]`, `kiwi token revoke <id>` | Lists or revokes tokens (a revocation takes the token's whole family). |
 | `kiwi secret set <NAME> [--data-dir <dir>]` | Sets a secret from standard input, or a prompt without echo: `KIWI_USER_*` (at most 64 characters, every secret name's limit), your own App's three, and on Node `KIWI_S3_SECRET_ACCESS_KEY`, `KIWI_EMBED_API_KEY`, `KIWI_RERANK_API_KEY`. On Node it writes `<data dir>/secrets/<NAME>`, owned by the data directory's owner. |
 | `kiwi serve [--env-file <path>] [--port 8787] [--host 127.0.0.1] [--corpus <dir>]`, `kiwi serve --stdio --principal <id> [--client cli] [--corpus <dir>]` | Runs the Node server, over HTTP or as one person's MCP session over stdio; the file's variables fill in what the environment lacks. `--corpus <dir>` serves a local Git repository with no other configuration (`KIWI_SOURCE`). `--port` is 0 to 65535; anything else is a usage error. |
 | `kiwi upgrade [--tag vX.Y.Z] [--repository <owner/name>] [--allow-unrelated-histories]` | In a clean copy of the repository: merges the release's tag (default the latest) into a new branch `kiwi-upgrade/<tag>` and prints the release's changes ([deploy.md](deploy.md#upgrades)). Never deploys. |

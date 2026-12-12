@@ -170,7 +170,7 @@ const scopeList = z.array(nonEmpty(128)).min(1).max(32);
 
 export const tokenSchema = z
   .object({
-    action: z.enum(["issue", "list", "revoke"]),
+    action: z.enum(["issue", "list", "revoke", "rotate"]),
     scopes: scopeList
       .optional()
       .describe(

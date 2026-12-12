@@ -1,6 +1,9 @@
 import { generateDeploymentKey, pkceChallenge, randomToken } from "@kiwi/connect-client";
-import { fromUtf8, type BlobStore, type CorpusClient } from "@kiwi/ports";
+import { fromUtf8, mintToken, type BlobStore, type CorpusClient } from "@kiwi/ports";
+import { SeededRandom } from "@kiwi/ports/testing";
 import { describe, expect, it } from "vitest";
+import { clientStamp } from "../identity/caller.js";
+import { SCOPES } from "../identity/scopes.js";
 import { TOOL_NAMES } from "../mcp/server.js";
 import { signWebhook } from "../telemetry/webhooks.js";
 import { fakeCommit, type FakeConnect } from "./fakes.js";
@@ -718,7 +721,7 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
         expect((await issue(4)).isError).toBe(false);
       });
 
-      it("bounds an agent's token by the admin who issues it", async () => {
+      it("bounds an agent's token by the admin who issues it, and records that admin", async () => {
         const harness = await ready();
         harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
         const admin = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
@@ -734,12 +737,232 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
         expect((await issue({ scopes: ["kiwi:propose"] })).isError).toBe(true);
         expect((await issue({ scopes: ["kiwi:admin"] })).isError).toBe(true);
         expect((await issue({ client: CIMD_UNLISTED })).isError).toBe(true);
-        // At most agent_max_days (90 by default), and never past the admin's own sign-in.
+        // At most agent_max_days (90 by default), past the admin's own thirty-day sign-in.
         expect((await issue({ expires_in_days: 91 })).isError).toBe(true);
-        expect((await issue({ expires_in_days: 31 })).isError).toBe(true);
-        const issued = await issue({ expires_in_days: 29, client: CIMD_PUBLIC });
+        const issued = await issue({ expires_in_days: 90, client: CIMD_PUBLIC });
         expect(issued.isError).toBe(false);
         expect(issued.json?.client).toBe(CIMD_PUBLIC);
+        expect(issued.json?.issuer).toBe("alice");
+        const listed = await tool(harness, admin.access_token, "kiwi_admin", {
+          action: "list_tokens",
+          owner: "release-bot",
+        });
+        expect(listed.json?.tokens).toEqual([
+          expect.objectContaining({
+            id: issued.json?.id,
+            issuer: "alice",
+            issued_via: `grant:${admin.access_token.split(":")[1] ?? ""}`,
+            rotated_at: null,
+          }),
+        ]);
+      });
+
+      it("stops an agent's token once its issuer is no longer an admin, or its grant is denied", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const admin = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
+        const issued = await tool(harness, admin.access_token, "kiwi_admin", {
+          action: "issue_token",
+          agent: "release-bot",
+          scopes: ["kiwi:read"],
+          expires_in_days: 60,
+        });
+        const token = String(issued.json?.token);
+        const status = () =>
+          rpc((r) => harness.fetch(r), harness.origin, token, "tools/list").then((a) => a.status);
+        expect(await status()).toBe(200);
+        // Alice demoted: the token answers to her, so it stops.
+        await harness.publish(fakeCommit("c2"), {
+          ...SUITE_FILES,
+          ".kiwi/principals.yaml": SUITE_PRINCIPALS.replace("admins: [alice]", "admins: [dave]"),
+        });
+        expect(await status()).toBe(403);
+        // An admin again, it works again; denying the grant it was issued through stops it.
+        await harness.publish(fakeCommit("c3"), SUITE_FILES);
+        expect(await status()).toBe(200);
+        harness.connect.user = { githubId: 1004, login: "dave", email: "dave@acme.test" };
+        await harness.publish(fakeCommit("c4"), {
+          ...SUITE_FILES,
+          ".kiwi/principals.yaml": SUITE_PRINCIPALS.replace(
+            "admins: [alice]",
+            "admins: [alice, dave]",
+          ),
+        });
+        const other = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
+        await tool(harness, other.access_token, "kiwi_admin", {
+          action: "deny",
+          subject: `credential:${admin.access_token.split(":")[1] ?? ""}`,
+          minutes: 60,
+        });
+        expect(await status()).toBe(403);
+      });
+
+      it("lets an agent rotate its own token, with no person, at most once a day", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const admin = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
+        const issued = await tool(harness, admin.access_token, "kiwi_admin", {
+          action: "issue_token",
+          agent: "release-bot",
+          scopes: ["kiwi:read"],
+          expires_in_days: 7,
+          client: CIMD_PUBLIC,
+        });
+        const old = String(issued.json?.token);
+        const rotated = await tool(harness, old, "kiwi_token", { action: "rotate" });
+        expect(rotated.isError).toBe(false);
+        expect(rotated.json).toMatchObject({
+          owner: "release-bot",
+          kind: "agent",
+          client: CIMD_PUBLIC,
+          issuer: "alice",
+          replaces: issued.json?.id,
+        });
+        expect(rotated.json?.scopes).toEqual(issued.json?.scopes);
+        const days = (Date.parse(String(rotated.json?.expires_at)) - Date.now()) / 86_400_000;
+        expect(Math.round(days)).toBe(90);
+        const fresh = String(rotated.json?.token);
+        expect(fresh).not.toBe(old);
+        const status = (token: string) =>
+          rpc((r) => harness.fetch(r), harness.origin, token, "tools/list").then((a) => a.status);
+        expect(await status(fresh)).toBe(200);
+        // The old token still works in flight, for a day.
+        expect(await status(old)).toBe(200);
+        // A token a rotation made waits a day before it rotates again.
+        const again = await tool(harness, fresh, "kiwi_token", { action: "rotate" });
+        expect(again.isError).toBe(true);
+        expect(again.text).toContain("a day later at the earliest");
+        const listed = await tool(harness, admin.access_token, "kiwi_admin", {
+          action: "list_tokens",
+          owner: "release-bot",
+        });
+        expect(listed.json?.tokens).toHaveLength(2);
+        expect(listed.json?.tokens).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ id: issued.json?.id, replaced_by: rotated.json?.id }),
+            expect.objectContaining({ id: rotated.json?.id, issuer: "alice", replaced_by: null }),
+          ]),
+        );
+      });
+
+      it("revokes the whole family when a rotated token is rotated again, as a suspected theft", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const admin = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
+        const issued = await tool(harness, admin.access_token, "kiwi_admin", {
+          action: "issue_token",
+          agent: "release-bot",
+          scopes: ["kiwi:read"],
+          expires_in_days: 7,
+        });
+        const old = String(issued.json?.token);
+        const lost = await tool(harness, old, "kiwi_token", { action: "rotate" });
+        // The answer was lost and its token never used: rotating again supersedes it.
+        const retried = await tool(harness, old, "kiwi_token", { action: "rotate" });
+        expect(retried.isError).toBe(false);
+        const fresh = String(retried.json?.token);
+        const status = (token: string) =>
+          rpc((r) => harness.fetch(r), harness.origin, token, "tools/list").then((a) => a.status);
+        expect(await status(String(lost.json?.token))).toBe(401);
+        expect(await status(fresh)).toBe(401);
+        expect(await status(old)).toBe(401);
+        // A new family, used: its old token rotated again is a second holder.
+        const second = await tool(harness, admin.access_token, "kiwi_admin", {
+          action: "issue_token",
+          agent: "release-bot",
+          scopes: ["kiwi:read"],
+          expires_in_days: 7,
+        });
+        const first = String(second.json?.token);
+        const next = await tool(harness, first, "kiwi_token", { action: "rotate" });
+        expect(await status(String(next.json?.token))).toBe(200);
+        const reused = await tool(harness, first, "kiwi_token", { action: "rotate" });
+        expect(reused.isError).toBe(true);
+        expect(reused.text).toContain("suspected theft");
+        expect(await status(String(next.json?.token))).toBe(401);
+        expect(await status(first)).toBe(401);
+        await harness.deliver();
+        const types = harness.webhooks.posts
+          .flatMap((post) => JSON.parse(post.body) as { type: string; data: { data: unknown } }[])
+          .filter((event) => event.type.startsWith("kiwi.token."))
+          .map((event) => event.type);
+        expect(types.filter((type) => type === "kiwi.token.rotated")).toHaveLength(3);
+        expect(types.filter((type) => type === "kiwi.token.reused")).toHaveLength(2);
+      });
+
+      it("stops a rotated token a day later, and takes its use after that for a theft", async () => {
+        const harness = await ready();
+        if (harness.advance === null) {
+          return;
+        }
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const admin = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
+        const issued = await tool(harness, admin.access_token, "kiwi_admin", {
+          action: "issue_token",
+          agent: "release-bot",
+          scopes: ["kiwi:read"],
+          expires_in_days: 7,
+        });
+        const old = String(issued.json?.token);
+        const rotated = await tool(harness, old, "kiwi_token", { action: "rotate" });
+        const fresh = String(rotated.json?.token);
+        const status = (token: string) =>
+          rpc((r) => harness.fetch(r), harness.origin, token, "tools/list").then((a) => a.status);
+        expect(await status(fresh)).toBe(200);
+        await harness.advance(86_400_000 + 1_000);
+        expect(await status(fresh)).toBe(200);
+        // A day on, the rotated token has stopped; turning up, it revokes the family.
+        expect(await status(old)).toBe(401);
+        expect(await status(fresh)).toBe(401);
+      });
+
+      it("rotates only an agent's token", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const session = await signIn(harness, CIMD);
+        const personal = await tool(harness, session.access_token, "kiwi_token", {
+          action: "issue",
+          scopes: ["kiwi:read"],
+          expires_in_days: 7,
+        });
+        for (const credential of [String(personal.json?.token), session.access_token]) {
+          const refused = await tool(harness, credential, "kiwi_token", { action: "rotate" });
+          expect(refused.isError).toBe(true);
+          expect(refused.text).toContain("Only an agent's Kiwi token rotates");
+        }
+      });
+
+      it("keeps a token issued before issuers were recorded, and rotates it under its agent's owner", async () => {
+        const harness = await ready();
+        const minted = mintToken(new SeededRandom(5));
+        await harness.coordinator.putToken({
+          id: minted.id,
+          secretHash: minted.secretHash,
+          owner: "release-bot",
+          kind: "agent",
+          scopes: ["kiwi:read", SCOPES.client(clientStamp(CIMD))],
+          expiresAt: Date.now() + 29 * 86_400_000,
+        });
+        expect(
+          (await rpc((r) => harness.fetch(r), harness.origin, minted.token, "tools/list")).status,
+        ).toBe(200);
+        const rotated = await tool(harness, minted.token, "kiwi_token", { action: "rotate" });
+        expect(rotated.json).toMatchObject({ issuer: "alice", client: CIMD });
+        // Alice, release-bot's owner, is no longer an admin: the new token stops.
+        await harness.publish(fakeCommit("c2"), {
+          ...SUITE_FILES,
+          ".kiwi/principals.yaml": SUITE_PRINCIPALS.replace("admins: [alice]", "admins: [dave]"),
+        });
+        expect(
+          (
+            await rpc(
+              (r) => harness.fetch(r),
+              harness.origin,
+              String(rotated.json?.token),
+              "tools/list",
+            )
+          ).status,
+        ).toBe(403);
       });
 
       it("gives an agent's token the admin's client unless named, and lets it issue nothing", async () => {

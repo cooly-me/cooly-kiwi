@@ -5,6 +5,32 @@ before 1.0, a minor version may break compatibility, and its section says how to
 
 ## [Unreleased]
 
+### Added
+
+- **Agent tokens renew themselves.** An agent rotates its own Kiwi token with no person:
+  `kiwi_token` `action: "rotate"` (`kiwi token rotate`, the token on standard input or in
+  `KIWI_TOKEN`) answers a new token for the same agent, client, scopes and issuer, living
+  `[tokens] agent_max_days` from then. The old token keeps working for a day and never
+  rotates again: presented again once its successor is in use, or for any call after its
+  day, it revokes its whole family as a suspected theft (`kiwi.token.reused`). A rotation
+  whose answer was lost can be repeated while the new token is unused. A token a rotation
+  made rotates again a day later at the earliest; `kiwi.token.rotated` audits each one.
+- **Several agents' tokens in one sign-in.** `kiwi token create --agent a,b,c` (or `--agent`
+  repeated) issues one token per agent and prints one `<agent> <token>` line each; one agent
+  still prints the token alone.
+
+### Changed
+
+- **An agent's token answers to its issuer instead of outliving it.** It records the admin
+  who issued it and the credential they issued it through, may live the full
+  `[tokens] agent_max_days` however soon that admin's sign-in ends, and stops once the
+  issuer is no longer an admin or that credential is denied (`credential:<id>`). Tokens
+  issued before keep the earlier rule until they expire; rotating one records the agent's
+  `owner` as its issuer while that person is an admin. `list_tokens` shows each token's
+  issuer and rotation, and revoking a token revokes every token rotated from the same one.
+  The coordinator's schema gains columns for this (a new migration, additive); a deployment
+  switching to this release answers `rotate` as unavailable until its coordinator runs it.
+
 ### Fixed
 
 - The MCP server tells clients its release's version; 0.3.1 answered `initialize` with

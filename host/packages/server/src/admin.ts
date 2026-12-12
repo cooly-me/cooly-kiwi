@@ -1,8 +1,15 @@
 import { ConnectForgeCredentials } from "@kiwi/connect-client";
-import { mintToken, type JsonValue, type TokenKind, type TokenRecord } from "@kiwi/ports";
+import {
+  isUnknownCoordinatorOperation,
+  mintToken,
+  type JsonValue,
+  type TokenKind,
+  type TokenRecord,
+  type TokenRotation,
+} from "@kiwi/ports";
 import { ToolRefusal, type CallContext, type CallOutcome } from "./mcp/calls.js";
 import type { AdminArgs, TokenArgs } from "./mcp/schemas.js";
-import { clientStamp } from "./identity/caller.js";
+import { clientStamp, isAdmin, type Caller } from "./identity/caller.js";
 import { SCOPES, isScope, within } from "./identity/scopes.js";
 import { resourceOf } from "./config.js";
 import { CURSOR_SECRET } from "./query/cursors.js";
@@ -19,6 +26,16 @@ const DAY_MS = 86_400_000;
 export const PERSONAL_TOKEN_MAX_DAYS = 90;
 /** A telemetry pause expires on its own. */
 export const PAUSE_MS = DAY_MS;
+/**
+ * Agent tokens' rotation: a rotated token keeps working for a day, so whatever still holds it
+ * in flight finishes, and a token a rotation made rotates again a day after at the earliest,
+ * so a family rotates at most once a day.
+ */
+export const ROTATION = Object.freeze({ overlapMs: DAY_MS, intervalMs: DAY_MS });
+
+function iso(ms: number | null | undefined): string | null {
+  return ms === null || ms === undefined ? null : new Date(ms).toISOString();
+}
 
 function tokenView(record: TokenRecord): JsonValue {
   return {
@@ -26,16 +43,25 @@ function tokenView(record: TokenRecord): JsonValue {
     owner: record.owner,
     kind: record.kind,
     scopes: [...record.scopes],
+    issuer: record.issuer ?? null,
+    issued_via: record.issuedVia ?? null,
     created_at: new Date(record.createdAt).toISOString(),
     expires_at: new Date(record.expiresAt).toISOString(),
-    last_used_at: record.lastUsedAt === null ? null : new Date(record.lastUsedAt).toISOString(),
+    last_used_at: iso(record.lastUsedAt),
     revoked: record.revokedAt !== null,
+    rotated_at: iso(record.rotatedAt),
+    replaced_by: record.successor ?? null,
   };
+}
+
+/** The credential a caller issues through, as the audit names it; `null` when unknown. */
+function issuingCredential(caller: Caller): string | null {
+  return caller.credential === "grant:unknown" ? null : caller.credential;
 }
 
 /**
  * Mints a token stamped with `client` (a listed client's id, or `null` for none), living
- * `days` days but never past `until`.
+ * `days` days but never past `until`. An agent's token records the caller as its issuer.
  */
 async function issue(
   context: CallContext,
@@ -63,6 +89,7 @@ async function issue(
     ...new Set([...scopes, ...(client === null ? [] : [SCOPES.client(clientStamp(client))])]),
   ].sort();
   const minted = mintToken(runtime.deps.random);
+  const issuer = kind === "agent" ? context.caller.principal.id : null;
   await runtime.coordinator.putToken({
     id: minted.id,
     secretHash: minted.secretHash,
@@ -70,6 +97,7 @@ async function issue(
     kind,
     scopes: all,
     expiresAt,
+    ...(issuer === null ? {} : { issuer, issuedVia: issuingCredential(context.caller) }),
   });
   return {
     answer: {
@@ -79,6 +107,7 @@ async function issue(
       kind,
       client,
       scopes: all,
+      ...(issuer === null ? {} : { issuer }),
       expires_at: new Date(expiresAt).toISOString(),
       notice: "The token is shown once; Kiwi keeps only its hash.",
     },
@@ -119,13 +148,118 @@ async function revoke(
   return { answer: { revoked: id } };
 }
 
-/** `kiwi_token`: a person's own Kiwi tokens. */
+/**
+ * `kiwi_token rotate`: an agent's token replaced by a new one for the same agent, client and
+ * scopes, living `[tokens] agent_max_days` from now, with no person involved. The issuer the
+ * presented token answers to stays the new one's; a token issued before issuers were
+ * recorded takes its agent's owner, while that person is an admin. The presented token keeps
+ * working for {@link ROTATION}'s overlap and never rotates again: presented again, it revokes
+ * its whole family as a suspected theft.
+ */
+async function rotate(context: CallContext): Promise<CallOutcome> {
+  const { caller, runtime } = context;
+  if (caller.principal.kind !== "agent" || caller.token === null) {
+    throw new ToolRefusal(
+      "not_an_agent_token",
+      "Only an agent's Kiwi token rotates; a person issues a new token instead.",
+    );
+  }
+  const directory = context.snapshot?.governance.directory ?? null;
+  const owner = caller.principal.owner;
+  // The person answerable for the agent stands as the issuer of a token that records none.
+  const adopted =
+    caller.issuer === null && owner !== null && directory !== null && isAdmin(directory, owner)
+      ? owner
+      : null;
+  const days = context.snapshot?.settings.tokens.agentMaxDays ?? LIFETIMES.agentTokenDays;
+  const minted = mintToken(runtime.deps.random);
+  let rotation: TokenRotation;
+  try {
+    rotation = await runtime.coordinator.rotateToken({
+      id: caller.token,
+      successor: {
+        id: minted.id,
+        secretHash: minted.secretHash,
+        expiresAt: runtime.deps.clock.now() + days * DAY_MS,
+      },
+      issuer: adopted,
+      ...ROTATION,
+    });
+  } catch (error) {
+    if (isUnknownCoordinatorOperation(error)) {
+      throw new ToolRefusal(
+        "rotation_unavailable",
+        "Rotation is not available while the deployment switches to a new release; try again later.",
+      );
+    }
+    throw error;
+  }
+  switch (rotation.outcome) {
+    case "rotated": {
+      const { token, replaced } = rotation;
+      await runtime.emit("kiwi.token.rotated", {
+        id: token.id,
+        replaces: replaced.id,
+        owner: token.owner,
+        issuer: token.issuer ?? null,
+        adopted_issuer: caller.issuer === null,
+        family: token.family ?? token.id,
+        expires_at: new Date(token.expiresAt).toISOString(),
+      });
+      return {
+        answer: {
+          id: token.id,
+          token: minted.token,
+          owner: token.owner,
+          kind: token.kind,
+          client: caller.clientId,
+          scopes: [...token.scopes],
+          issuer: token.issuer ?? null,
+          expires_at: new Date(token.expiresAt).toISOString(),
+          replaces: replaced.id,
+          replaced_works_until: new Date(replaced.expiresAt).toISOString(),
+          notice:
+            "The token is shown once; Kiwi keeps only its hash. Use it from now on: the token it replaces stops at replaced_works_until, and presenting that one to rotate again revokes both.",
+        },
+      };
+    }
+    case "reused":
+      await runtime.emit("kiwi.token.reused", {
+        token: rotation.reuse.token,
+        owner: rotation.reuse.owner,
+        family: rotation.reuse.family,
+        revoked: [...rotation.reuse.revoked],
+        suspected: "theft",
+      });
+      throw new ToolRefusal(
+        "token_reused",
+        "This token was rotated already and its successor is in use: it and every token rotated from it are revoked as a suspected theft. An admin issues a new one.",
+      );
+    case "too_soon":
+      throw new ToolRefusal(
+        "rotated_recently",
+        `A token a rotation made rotates again a day later at the earliest: from ${new Date(rotation.rotatesAt).toISOString()}.`,
+      );
+    case "refused":
+      throw rotation.reason === "no_issuer"
+        ? new ToolRefusal(
+            "no_issuer",
+            "This token records no issuer, and its agent's owner is no admin to answer for it: an admin issues a new one.",
+          )
+        : new ToolRefusal("not_rotatable", "This token cannot rotate: it has stopped.");
+  }
+}
+
+/** `kiwi_token`: a person's own Kiwi tokens, and an agent's token rotating itself. */
 export async function tokenTool(context: CallContext, args: TokenArgs): Promise<CallOutcome> {
   const { caller } = context;
+  if (args.action === "rotate") {
+    return rotate(context);
+  }
   if (caller.principal.kind !== "person") {
     throw new ToolRefusal(
       "not_a_person",
-      "Only a person issues personal tokens; agents get theirs from an admin.",
+      "Only a person issues personal tokens; an agent rotates its own (rotate) and gets a new one from an admin.",
     );
   }
   switch (args.action) {
@@ -316,7 +450,9 @@ export async function adminTool(
         throw new ToolRefusal("unknown_agent", "Name an agent (kind: agent) of principals.yaml.");
       }
       // An agent's token is bounded by the admin who issues it: at most `agent_max_days`,
-      // never past the admin's own credential, within the admin's scopes, from a listed client.
+      // within the admin's scopes, from a listed client. It is not bounded by the admin's
+      // own credential: it records the admin as its issuer and stops, on its next use, once
+      // that person is no longer an admin, or the credential it was issued through is denied.
       const maxDays = context.snapshot?.settings.tokens.agentMaxDays ?? LIFETIMES.agentTokenDays;
       if (args.expires_in_days === undefined) {
         throw new ToolRefusal(
@@ -347,15 +483,7 @@ export async function adminTool(
         args.scopes,
         (scope) => scope !== SCOPES.admin && within(scope, caller.scopes, caller.admin),
       );
-      return issue(
-        context,
-        agent.id,
-        "agent",
-        scopes,
-        args.expires_in_days,
-        client.id,
-        caller.issuableUntil,
-      );
+      return issue(context, agent.id, "agent", scopes, args.expires_in_days, client.id, null);
     }
     case "list_tokens":
       return {

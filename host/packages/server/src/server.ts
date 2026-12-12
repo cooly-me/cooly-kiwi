@@ -31,6 +31,7 @@ import {
   type Session,
   type Telemetry,
   type TokenRecord,
+  type TokenReuse,
 } from "@kiwi/ports";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import type { JWK } from "jose";
@@ -280,7 +281,27 @@ export class KiwiServer {
     const session = await this.runtime.coordinator.session(
       parsed === null ? null : { id: parsed.id, secretHash: parsed.secretHash },
     );
+    await this.#noteReuse(session.reused ?? null);
     return { bearer: parsed === null ? null : (bearer ?? null), session };
+  }
+
+  /**
+   * Audits a rotated token presented after it stopped: a copy of it is in someone else's
+   * hands, so the coordinator revoked its family, and this says so as a suspected theft.
+   */
+  async #noteReuse(reuse: TokenReuse | null): Promise<void> {
+    if (reuse === null) {
+      return;
+    }
+    await this.runtime
+      .emit("kiwi.token.reused", {
+        token: reuse.token,
+        owner: reuse.owner,
+        family: reuse.family,
+        revoked: [...reuse.revoked],
+        suspected: "theft",
+      })
+      .catch((error: unknown) => this.#backgroundFailed(error));
   }
 
   #providerOptions(
@@ -343,8 +364,14 @@ export class KiwiServer {
     if (parsed === null) {
       return null;
     }
-    const record = await this.runtime.coordinator.verifyToken(parsed.id, parsed.secretHash);
-    return record === null ? null : this.#tokenResult(record);
+    // A session verifies the token as `verifyToken` does and also says when presenting it
+    // revoked its family (a rotated token's reuse), which is audited.
+    const session = await this.runtime.coordinator.session({
+      id: parsed.id,
+      secretHash: parsed.secretHash,
+    });
+    await this.#noteReuse(session.reused ?? null);
+    return session.token === null ? null : this.#tokenResult(session.token);
   }
 
   /** What the OAuth library takes of a verified Kiwi token. */
@@ -357,6 +384,8 @@ export class KiwiServer {
       principal: record.owner,
       scopes: [...record.scopes],
       expiresAt: record.expiresAt,
+      issuer: record.issuer ?? null,
+      issuedVia: record.issuedVia ?? null,
     };
     return { props, audience: resourceOf(this.runtime.config) };
   }
@@ -901,9 +930,11 @@ export class KiwiServer {
     const now = this.#deps.clock.now();
     for (const token of await coordinator.listTokens(null)) {
       const soon = token.expiresAt > now && token.expiresAt - now <= TOKEN_EXPIRY_NOTICE_MS;
+      // A rotated token ends because it has a successor: nothing to renew.
       if (
         soon &&
         token.revokedAt === null &&
+        (token.rotatedAt ?? null) === null &&
         (await coordinator.claim(`expiring:${token.id}`, token.expiresAt))
       ) {
         await this.runtime.emit("kiwi.token.expiring", {

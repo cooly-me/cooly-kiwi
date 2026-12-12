@@ -80,6 +80,17 @@ export const RPC_V1_OPERATIONS = Object.freeze({
   ]),
 });
 
+/**
+ * Operations added after version 1, each with the release whose actors first answer it. A
+ * caller sends one in that same release only when an older actor's refusal of it (`unknown
+ * operation`, while a deployment switches over) is an answer the caller can give: the
+ * feature is not available yet, try again later. A test holds the actors to these too.
+ */
+export const RPC_ADDED_OPERATIONS = Object.freeze({
+  shard: Object.freeze([] as { readonly op: string; readonly release: string }[]),
+  coordinator: Object.freeze([Object.freeze({ op: "rotateToken", release: "0.3.2" })]),
+});
+
 /** The version this code writes requests in. */
 export const RPC_VERSION = 1;
 
