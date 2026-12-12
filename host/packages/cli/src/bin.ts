@@ -4,7 +4,7 @@ import { runCli } from "./main.js";
 /** The version the bundle was built at (`build.mjs` defines it). */
 declare const KIWI_CLI_VERSION: string;
 
-/** `kiwi`: the operator CLI (`npx @cooly/kiwi <command>`). */
+/** `kiwi`: the operator CLI, the `cooly-kiwi` package each release attaches (`RELEASE_TARBALL`). */
 runCli(processIo(), process.argv.slice(2), {
   version: KIWI_CLI_VERSION,
   runNode: async (argv, env) => {

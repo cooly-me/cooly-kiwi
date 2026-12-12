@@ -2,7 +2,7 @@
 
 Thank you for helping. The principles in [docs/design.md](docs/design.md) (Markdown in
 Git is the source of truth, compile instead of serve, tokens are the unit, governance
-before retrieval, a microkernel with plugins, every answer pinned to a snapshot) decide
+before retrieval, one engine behind ports, every answer pinned to a snapshot) decide
 design arguments. For a larger change, open an issue first to agree on the approach.
 
 ## Development

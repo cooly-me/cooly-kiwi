@@ -63,6 +63,9 @@ forward anything beyond its minimal signals is a vulnerability.
   confidential, and that it then reaches every destination. Records are hash-chained in
   batches whose Merkle roots the corpus coordinator anchors, refusing gaps and forks,
   before the call is answered.
+- **Knowledge gaps keep their askers' views.** A query nothing answered tells what its
+  asker was reading, so `kiwi_admin gaps` shows a gap only to an admin who may read every
+  class any of its askers could read when they asked.
 - **Errors do not leak.** An internal error reaches the caller as a reference only; the
   details go to the deployment's logs.
 - **Writes go through review.** `kiwi_propose` writes a branch and a pull request, never
@@ -80,6 +83,7 @@ forward anything beyond its minimal signals is a vulnerability.
   [kiwi.cooly.me/privacy](https://kiwi.cooly.me/privacy) what Connect stores. A deployment
   that must not depend on it uses a GitHub App of its own
   ([docs/deploy.md](docs/deploy.md#use-your-own-github-app)).
-- **Embeddings** are a principal too (`plugin:<name>`): an embedding service receives only
-  the classes the policy lets it read; other content is searched lexically. Query text is
-  sent to the embedding service when the deployment uses one.
+- **Models are principals too** (`plugin:embedder`, `plugin:reranker`): an embedding or
+  rerank service receives only the classes the policy lets it read; other content is
+  searched lexically and keeps its fused rank. Query text is sent to them when the
+  deployment uses them.

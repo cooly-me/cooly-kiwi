@@ -22,6 +22,43 @@ pub const LITERAL_LINE_CHARS: usize = 240;
 /// Characters of a long line kept before its match.
 pub const LITERAL_LEAD_CHARS: usize = 80;
 
+/// An atom id as the `kiwi://atom/{id}@{rev}` URI carries it: every byte but the
+/// characters `encodeURIComponent` keeps (`A-Z a-z 0-9 - _ . ! ~ * ' ( )`) percent-encoded,
+/// so `/`, `#`, `:` and `@` never read as parts of the URI.
+pub fn encode_atom_id(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for byte in id.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// The atom id a `kiwi://atom/` URI carries: its percent-escapes decoded (an id written
+/// without them reads as itself). `None` for a malformed escape or bytes that are not UTF-8.
+pub fn decode_atom_id(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = encoded.get(i + 1..i + 3)?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// The tokens a `namespace:` prefix adds to an id: the query module has no tokenizer,
 /// so a prefix counts a token for every four bytes, at least one.
 pub fn namespace_tokens(namespace: &str) -> u32 {
@@ -230,5 +267,19 @@ mod tests {
         assert_eq!((fit.included, fit.used), (2, 25));
         assert_eq!(fit.summaries, vec![true, false]);
         assert_eq!(namespace_tokens("acme"), 2);
+    }
+
+    #[test]
+    fn atom_ids_are_percent_encoded_in_uris() {
+        let id = "acme:guide/thanh toán#a(b)~@1";
+        let encoded = encode_atom_id(id);
+        assert_eq!(encoded, "acme%3Aguide%2Fthanh%20to%C3%A1n%23a(b)~%401");
+        assert_eq!(decode_atom_id(&encoded).as_deref(), Some(id));
+        // An id written without escapes reads as itself; a broken escape is no id.
+        assert_eq!(decode_atom_id("guide/a#b").as_deref(), Some("guide/a#b"));
+        assert_eq!(decode_atom_id("a%2"), None);
+        assert_eq!(decode_atom_id("a%zz"), None);
+        assert_eq!(decode_atom_id("a%+1"), None);
+        assert_eq!(decode_atom_id("%C3"), None);
     }
 }

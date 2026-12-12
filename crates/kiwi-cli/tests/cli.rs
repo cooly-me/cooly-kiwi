@@ -181,7 +181,7 @@ fn policy_tests_pass_and_catch_a_bad_policy() {
     let corpus = Corpus::copy();
     let out = corpus.kiwi(&["policy", "test", "."]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("23 passed, 0 failed"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("27 passed, 0 failed"));
     let policy = corpus.root.join(".kiwi/policy.cedar");
     let mut text = std::fs::read_to_string(&policy).unwrap();
     text.push_str("\npermit (principal, action == Kiwi::Action::\"read\", resource);\n");

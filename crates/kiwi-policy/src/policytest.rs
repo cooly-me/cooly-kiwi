@@ -5,17 +5,22 @@
 //!   - name: contractors only read public content
 //!     principal: carl
 //!     client: claude-code     # optional: without it, the policy alone is tested
-//!     channel: http           # stdio | http (default stdio)
+//!     channel: oauth          # oauth | token | stdio (default stdio)
 //!     action: read            # read | propose | merge (default read)
 //!     label: internal
 //!     groups: []
 //!     expect: deny
+//!   - name: the embedder is sent public content
+//!     principal: plugin:embedder   # a plugin: asked through the client `plugin`
+//!     channel: network        # network | local
+//!     label: public
+//!     expect: allow
 //! ```
 
 use kiwi_core::model::AccessDecl;
 use serde::Deserialize;
 
-use crate::directory::Identity;
+use crate::directory::{Identity, PLUGIN_PREFIX};
 use crate::gate::{Action, PolicyError, PolicyGate};
 
 /// One policy test case.
@@ -29,7 +34,7 @@ pub struct PolicyCase {
     /// The client id; with one, its grant in the directory applies too.
     #[serde(default)]
     pub client: Option<String>,
-    /// `stdio` or `http`.
+    /// The channel Cedar sees: `oauth`, `token` or `stdio`; for a plugin, `network` or `local`.
     #[serde(default = "default_channel")]
     pub channel: String,
     /// `read`, `propose` or `merge`.
@@ -91,22 +96,48 @@ pub fn run(gate: &PolicyGate, tests: &PolicyTests) -> Result<Vec<CaseResult>, Po
             "merge" => Action::Merge,
             other => return Err(PolicyError::Request(format!("unknown action `{other}`"))),
         };
-        let client = case.client.as_deref().unwrap_or(NO_CLIENT);
-        let identity = Identity::new(case.principal.clone(), client, case.channel.clone());
         let decl = AccessDecl::new(case.label.clone(), case.groups.clone());
         let chain = std::slice::from_ref(&decl);
+        if let Some(name) = case.principal.strip_prefix(PLUGIN_PREFIX) {
+            // A plugin is asked as the engine asks it: read only, through the client `plugin`.
+            let network = match case.channel.as_str() {
+                "network" => true,
+                "local" | "stdio" => false,
+                other => {
+                    return Err(PolicyError::Request(format!(
+                        "case `{}`: a plugin's channel is network or local, not `{other}`",
+                        case.name
+                    )));
+                }
+            };
+            if action != Action::Read || case.client.is_some() {
+                return Err(PolicyError::Request(format!(
+                    "case `{}`: a plugin only reads, through no client of its own",
+                    case.name
+                )));
+            }
+            let allowed = gate.plugin_allows(name, network, chain);
+            results.push(result(case, allowed));
+            continue;
+        }
+        let client = case.client.as_deref().unwrap_or(NO_CLIENT);
+        let identity = Identity::new(case.principal.clone(), client, case.channel.clone());
         let allowed = match (action, &case.client) {
             (_, None) => gate.user_allows(&identity, action, chain)?,
             (Action::Read, Some(_)) => gate.allows_chain(&identity, chain)?,
             (other, Some(_)) => gate.allows_write(&identity, other, chain)?,
         };
-        let actual = if allowed { "allow" } else { "deny" }.to_owned();
-        results.push(CaseResult {
-            name: case.name.clone(),
-            passed: actual == case.expect,
-            actual,
-            expected: case.expect.clone(),
-        });
+        results.push(result(case, allowed));
     }
     Ok(results)
+}
+
+fn result(case: &PolicyCase, allowed: bool) -> CaseResult {
+    let actual = if allowed { "allow" } else { "deny" }.to_owned();
+    CaseResult {
+        name: case.name.clone(),
+        passed: actual == case.expect,
+        actual,
+        expected: case.expect.clone(),
+    }
 }

@@ -1,8 +1,19 @@
-# @cooly/kiwi
+# cooly-kiwi
 
-The operator CLI of [Kiwi](https://kiwi.cooly.me): `npx @cooly/kiwi <command>` runs the
-`kiwi` command against a Kiwi deployment, on Cloudflare (from your copy of the repository,
-with its `wrangler.jsonc`) or on Node (with `--env-file`).
+The operator CLI of [Kiwi](https://kiwi.cooly.me), the `kiwi` command, run against a Kiwi
+deployment on Cloudflare (from your copy of the repository, with its `wrangler.jsonc`) or on
+Node (with `--env-file`). Every release attaches the package as `cooly-kiwi.tgz`, so npx
+runs it straight from the release:
+
+```sh
+npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz <command>
+```
+
+`kiwi` below means that command. A pre-release is run from its own tag
+(`https://github.com/cooly-me/cooly-kiwi/releases/download/v0.3.0-rc.1/cooly-kiwi.tgz`), and
+in a clone `pnpm kiwi <command>` builds and runs this package. Each release also attaches the
+same tarball under its versioned name, `cooly-kiwi-<version>.tgz`, with its SHA-256 in
+`SHA256SUMS`.
 
 | Command | Does |
 | --- | --- |
@@ -15,7 +26,7 @@ with its `wrangler.jsonc`) or on Node (with `--env-file`).
 `kiwi <command> --help` explains each one; [docs/deploy.md](../../../docs/deploy.md) and
 [docs/configuration.md](../../../docs/configuration.md) cover the whole setup. The package
 is one bundled module with the engine's wasm modules, and has no dependencies. Authoring
-(`kiwi check`, `lint`, `build`) is the Rust CLI in [crates/kiwi-cli](../../../crates/kiwi-cli),
-installed with cargo.
+(`kiwi check`, `lint`, `build`) is the native CLI in [crates/kiwi-cli](../../../crates/kiwi-cli),
+which each release also attaches for Linux and macOS.
 
 Licensed under [Apache-2.0](../../../LICENSE).

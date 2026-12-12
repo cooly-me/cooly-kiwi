@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="900" height="440" viewBox="0 0 900 440" role="img" aria-labelledby="title desc">
 <title id="title">Kiwi governance</title>
-<desc id="desc">Access is declared in Git by KIWIOWNERS path rules, frontmatter and heading attributes, and compiled into permission classes, each a Roaring bitmap of atom ids. At query time a Cedar policy decides, for the user intersected with the agent's grant and the session's scope, which classes are permitted; the OR of their bitmaps is the caller's view, and every retrieval tier runs inside it.</desc>
+<desc id="desc">Access is declared in Git by KIWIOWNERS path rules, frontmatter and heading attributes, and compiled into permission classes, one per chain of declarations, by which every snapshot partitions its postings and vectors. At query time a Cedar policy decides, for the principal intersected with the client's grant and the credential's labels, which classes are permitted; those classes are the caller's view, and every retrieval tier runs inside it.</desc>
 <style>
 text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:#1f2328}
 .mono{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace}
@@ -31,7 +31,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helveti
 <rect x="320" y="8" width="272" height="424" rx="12" class="panel"/>
 <rect x="612" y="8" width="272" height="424" rx="12" class="panel"/>
 <text x="32" y="33" class="lane">DECLARED IN GIT</text>
-<text x="336" y="33" class="lane">COMPILED INTO THE PACK</text>
+<text x="336" y="33" class="lane">COMPILED INTO THE SNAPSHOT</text>
 <text x="628" y="33" class="lane">AT QUERY TIME</text>
 <rect x="32" y="46" width="252" height="112" rx="10" class="node"/>
 <text x="46" y="69" class="t">KIWIOWNERS</text>
@@ -101,15 +101,15 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helveti
 <rect x="512" y="244" width="14" height="14" rx="3" class="off"/>
 <rect x="530" y="244" width="14" height="14" rx="3" class="off"/>
 <rect x="548" y="244" width="14" height="14" rx="3" class="c2"/>
-<text x="456" y="300" text-anchor="middle" class="s">each class is a Roaring bitmap</text>
-<text x="456" y="317" text-anchor="middle" class="s">of atom ids, stored in the pack</text>
+<text x="456" y="300" text-anchor="middle" class="s">postings and vectors are stored</text>
+<text x="456" y="317" text-anchor="middle" class="s">partitioned by class</text>
 <text x="456" y="352" text-anchor="middle" class="el">a section is readable only with</text>
 <text x="456" y="368" text-anchor="middle" class="el">its document's permission and</text>
 <text x="456" y="384" text-anchor="middle" class="el">every narrowing above it</text>
 <rect x="628" y="46" width="240" height="76" rx="10" class="node"/>
 <text x="748.0" y="70" text-anchor="middle" class="t">Who is asking</text>
-<text x="748.0" y="91" text-anchor="middle" class="s">the user ∩ the agent's grant</text>
-<text x="748.0" y="108" text-anchor="middle" class="s">∩ the session's scope</text>
+<text x="748.0" y="91" text-anchor="middle" class="s">the principal ∩ the client's grant</text>
+<text x="748.0" y="108" text-anchor="middle" class="s">∩ the credential's labels</text>
 <path d="M748 122 V140" class="edge " marker-end="url(#a)"/>
 <rect x="628" y="142" width="240" height="92" rx="10" class="gate"/>
 <text x="748.0" y="166" text-anchor="middle" class="t">Cedar policy</text>
@@ -135,6 +135,6 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helveti
 <path d="M576 160 C 600 160, 604 290, 626 290" class="edge " marker-end="url(#a)"/>
 <path d="M748 326 V344" class="edge " marker-end="url(#a)"/>
 <rect x="628" y="346" width="240" height="56" rx="10" class="node"/>
-<text x="748.0" y="369" text-anchor="middle" class="t">Every tier and plugin</text>
+<text x="748.0" y="369" text-anchor="middle" class="t">Every tier and model</text>
 <text x="748.0" y="390" text-anchor="middle" class="s">reads only the view, before ranking</text>
 </svg>

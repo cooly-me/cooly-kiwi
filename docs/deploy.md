@@ -7,6 +7,7 @@ Kiwi Connect and the shared Cooly Kiwi GitHub App, or through a GitHub App of yo
 Every variable, secret and key named here is in [configuration.md](configuration.md).
 
 - [Before you start](#before-you-start)
+- [The two command lines](#the-two-command-lines)
 - [Deploy on Cloudflare](#deploy-on-cloudflare)
 - [Self-host with Node](#self-host-with-node)
 - [Use your own GitHub App](#use-your-own-github-app)
@@ -20,9 +21,10 @@ Every variable, secret and key named here is in [configuration.md](configuration
   skill sets them up. Check the repository before the first push:
 
   ```sh
-  cargo install --path crates/kiwi-cli   # Rust 1.95 or newer
-  kiwi check /path/to/kb                 # compiles, unique ids, no lint errors, policy tests
+  kiwi check /path/to/kb    # compiles, unique ids, no lint errors, policy tests
   ```
+
+  (`kiwi` here is the authoring CLI, [below](#the-two-command-lines).)
 
   Run `kiwi check` in the repository's CI too, so a pull request that breaks the policy or
   the ids never merges.
@@ -34,6 +36,38 @@ Every variable, secret and key named here is in [configuration.md](configuration
 - **Branch protection on `main`**: require pull requests, so that the only way knowledge
   changes is a reviewed pull request, whoever (or whatever) opened it. `kiwi_propose`
   never writes to `main`; the protection is what makes review binding.
+
+## The two command lines
+
+Kiwi has two command lines, both called `kiwi`, whose commands never overlap:
+
+- **The authoring CLI** (`kiwi check`, `lint`, `build`, `policy test`, `query`, `bench`), a
+  native binary for authors and CI. Each release attaches it as
+  `kiwi-<version>-<target>.tar.gz` for `x86_64-unknown-linux-gnu`,
+  `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`, each listed in the release's
+  `SHA256SUMS`:
+
+  ```sh
+  curl -fsSLO https://github.com/cooly-me/cooly-kiwi/releases/download/v0.3.0/kiwi-0.3.0-x86_64-unknown-linux-gnu.tar.gz
+  curl -fsSLO https://github.com/cooly-me/cooly-kiwi/releases/download/v0.3.0/SHA256SUMS
+  sha256sum --check --ignore-missing SHA256SUMS
+  tar -xzf kiwi-0.3.0-x86_64-unknown-linux-gnu.tar.gz   # ./kiwi
+  ```
+
+  From a clone, `cargo install --path crates/kiwi-cli` builds it (Rust 1.95 or newer).
+
+- **The operator CLI** (`kiwi connect`, `token`, `secret`, `serve`, `upgrade`), the
+  `cooly-kiwi` package, which each release attaches as `cooly-kiwi.tgz`. npx runs it from the
+  latest release with Node 22.5 or newer:
+
+  ```sh
+  npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz <command>
+  ```
+
+  `kiwi connect`, `kiwi token`, `kiwi secret`, `kiwi serve` and `kiwi upgrade` below mean
+  that command. A pre-release is not the latest release: run its own tag's asset
+  (`…/releases/download/v0.3.0-rc.1/cooly-kiwi.tgz`). In a clone, `pnpm kiwi <command>`
+  builds and runs the package of the clone's own version.
 
 ## Deploy on Cloudflare
 
@@ -186,7 +220,7 @@ Register from your copy of the repository, signed in to Cloudflare (`npx wrangle
 ```sh
 git clone https://github.com/<you>/<your copy> && cd <your copy>
 pnpm install
-npx @cooly/kiwi connect --origin https://kiwi.example.com
+kiwi connect --origin https://kiwi.example.com
 ```
 
 (`pnpm kiwi connect …` runs the same command from the copy itself.) It:
@@ -237,7 +271,7 @@ itself uses. Set each one on the Worker; the value is read from standard input o
 for without echo, and never printed:
 
 ```sh
-npx @cooly/kiwi secret set KIWI_USER_SIEM
+kiwi secret set KIWI_USER_SIEM
 ```
 
 The command refuses any other name but your own GitHub App's secrets (below); `kiwi
@@ -254,7 +288,7 @@ the served snapshot, the forge and the telemetry destinations.
 A deployment is one Worker, so an upgrade is one deploy of the new release. In your copy:
 
 ```sh
-npx @cooly/kiwi upgrade
+kiwi upgrade
 ```
 
 fetches the latest release's tag (`--tag vX.Y.Z` for another), merges it into a new branch
@@ -309,8 +343,9 @@ Three ways to run the same server:
   Copy `dist/kiwi-node.mjs` and `wasm/` together (for example to `/opt/kiwi/`) and run
   `node /opt/kiwi/dist/kiwi-node.mjs`.
 
-- **The CLI**: `npx @cooly/kiwi serve --env-file kiwi.env` runs the same server from the
-  operator CLI's package.
+- **The operator CLI**: `kiwi serve --env-file kiwi.env` runs the same server from the
+  `cooly-kiwi` package ([the two command lines](#the-two-command-lines)), which carries the
+  bundle and the wasm modules.
 
 As on Cloudflare, `pnpm build` downloads the wasm modules a release built from the same
 sources; for unreleased engine sources, build them with Rust instead
@@ -364,12 +399,12 @@ the user that owns the data directory. It writes the key under
 you restart the process the first time:
 
 ```sh
-sudo npx @cooly/kiwi connect --env-file /etc/kiwi/kiwi.env --origin https://kiwi.example.com
+sudo npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --env-file /etc/kiwi/kiwi.env --origin https://kiwi.example.com
 sudo systemctl restart kiwi    # when it asks: the first time, and once the key is registered
 ```
 
-`sudo npx @cooly/kiwi secret set <NAME> --env-file /etc/kiwi/kiwi.env` writes a secret file
-the same way (`KIWI_USER_*`, your own App's, and `KIWI_S3_SECRET_ACCESS_KEY`,
+The same command's `secret set <NAME> --env-file /etc/kiwi/kiwi.env`, run with `sudo`,
+writes a secret file the same way (`KIWI_USER_*`, your own App's, and `KIWI_S3_SECRET_ACCESS_KEY`,
 `KIWI_EMBED_API_KEY`, `KIWI_RERANK_API_KEY`); `--data-dir` names the data directory when the
 file does not.
 
@@ -378,8 +413,8 @@ file does not.
 ```sh
 node dist/kiwi-node.mjs --port 8787 --host 127.0.0.1    # HTTP, the defaults
 node dist/kiwi-node.mjs --stdio --principal alice       # one person's MCP session over stdio
-npx @cooly/kiwi serve --env-file kiwi.env [--port 8787] [--host 127.0.0.1]
-npx @cooly/kiwi serve --env-file kiwi.env --stdio --principal alice
+kiwi serve --env-file kiwi.env [--port 8787] [--host 127.0.0.1]
+kiwi serve --env-file kiwi.env --stdio --principal alice
 ```
 
 Over stdio, the person is the one `--principal` names and the client is `--client`
@@ -413,7 +448,7 @@ and continue after the restart.
 
 Stop the process, replace `dist/kiwi-node.mjs` and `wasm/` (or rebuild the image), start
 it. The SQLite files and blobs stay; the engine reads the previous segment format and
-re-encodes in the background. In a clone, `npx @cooly/kiwi upgrade` merges the latest
+re-encodes in the background. In a clone, `kiwi upgrade` merges the latest
 release into a branch first.
 
 ## Use your own GitHub App
@@ -451,7 +486,7 @@ App's private key, client secret and webhook secret, and talks to GitHub alone.
    | `KIWI_GITHUB_CLIENT_SECRET`  | the client secret                      |
    | `KIWI_GITHUB_WEBHOOK_SECRET` | the webhook secret                     |
 
-   Set each secret with `npx @cooly/kiwi secret set KIWI_GITHUB_APP_KEY < app.private-key.pem`
+   Set each secret with `kiwi secret set KIWI_GITHUB_APP_KEY < app.private-key.pem`
    (on Node, add `--env-file <path>`), and the same for the other two; on Cloudflare,
    `npx wrangler secret put` works too.
 
@@ -502,9 +537,9 @@ principal, a client or one OAuth grant).
 An admin issues, lists and revokes agents' tokens from a terminal too:
 
 ```sh
-npx @cooly/kiwi token create --agent release-bot --scopes kiwi:read,kiwi:propose --days 90
-npx @cooly/kiwi token list [--owner release-bot] [--json]
-npx @cooly/kiwi token revoke <id>
+kiwi token create --agent release-bot --scopes kiwi:read,kiwi:propose --days 90
+kiwi token list [--owner release-bot] [--json]
+kiwi token revoke <id>
 ```
 
 The commands call `kiwi_admin` on `<origin>/mcp` (`--origin`, or `KIWI_ORIGIN`, or the

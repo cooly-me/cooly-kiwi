@@ -10,7 +10,7 @@
 // checked against host/packages/engine-wasm/wasm.lock, so a build needs Node and pnpm only.
 // KiwiEnv in host/packages/adapter-cloudflare/src/env.ts lists the bindings.
 //
-// Variables (`npx @cooly/kiwi connect` sets the forge's):
+// Variables (the operator CLI's `kiwi connect` sets the forge's; docs/deploy.md, "The two command lines"):
 //   KIWI_ORIGIN           the deployment's https origin (its custom domain or workers.dev URL)
 //   KIWI_CORPUS_NAME      the knowledge repository's corpus (default "default")
 //   KIWI_FORGE            "connect" (Kiwi Connect), "github-app" (an App of your own) or "none"
@@ -26,7 +26,7 @@
 //                         KIWI_JOBS Workflow. Every coordinator records it and refuses to serve
 //                         if it changes later (docs/deploy.md, "Choose where data lives").
 //
-// Secrets (`npx @cooly/kiwi secret set NAME`, or `wrangler secret put NAME`):
+// Secrets (`kiwi secret set NAME`, or `wrangler secret put NAME`):
 //   KIWI_CONNECT_KEY      the deployment's ES256 private JWK (with "connect"; `kiwi connect`
 //                         generates it, sets it as KIWI_CONNECT_KEY_NEXT, and makes it
 //                         KIWI_CONNECT_KEY once Connect has registered it)

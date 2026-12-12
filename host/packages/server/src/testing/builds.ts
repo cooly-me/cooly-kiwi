@@ -594,9 +594,10 @@ export function describeBuilds(name: string, make: () => Promise<BuildHarness>):
       expect(text).toContain("Rewritten by Bob.");
       expect(text).toContain("## Money {label=restricted}\n\nSecret numbers.");
       expect(harness.github.commits.get(branchHead)?.message).toContain("Proposed-by: Bob <bob>");
-      // The same call again finds what it opened.
+      // The same call again finds what it opened, with the section id qualified as a
+      // federated answer gives it.
       await propose(harness, "bob", call, {
-        changes: [{ section: "guide/a#public", content: "Rewritten by Bob." }],
+        changes: [{ section: "default:guide/a#public", content: "Rewritten by Bob." }],
         rationale: "Clearer wording.",
       });
       expect(harness.github.pulls.size).toBe(1);

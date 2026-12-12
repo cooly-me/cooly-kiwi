@@ -325,9 +325,10 @@
               <li>
                 <h3>Connect the deployment</h3>
                 <p>
-                  In your copy of the repository, <code>npx @cooly/kiwi connect</code> signs you in
-                  to GitHub with a device code, gives the Worker its key, waits until it serves the
-                  key, and registers your deployment with Kiwi Connect.
+                  In your copy of the repository, <code>kiwi connect</code> (the operator CLI each
+                  release attaches, run with npx) signs you in to GitHub with a device code, gives
+                  the Worker its key, waits until it serves the key, and registers your deployment
+                  with Kiwi Connect.
                 </p>
               </li>
               <li>
@@ -345,9 +346,10 @@
               <figure class="panel console">
                 <figcaption class="panel-head"><span>Register the deployment</span></figcaption>
                 <pre
-                  data-copy="npx @cooly/kiwi connect --origin https://kiwi.example.com"
-                ><span class="p">$ </span>npx @cooly/kiwi connect \
-    --origin https://kiwi.example.com</pre>
+                  data-copy="npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin https://kiwi.example.com"
+                ><span class="p">$ </span>npx \
+    https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz \
+    connect --origin https://kiwi.example.com</pre>
               </figure>
               <figure class="panel console">
                 <figcaption class="panel-head"><span>Claude Code</span></figcaption>
@@ -405,7 +407,9 @@ admins: [alice]</pre>
           <figure class="panel console">
             <figcaption class="panel-head"><span>One process</span></figcaption>
             <pre><span class="c"># variables: deploy/node/kiwi.env.example</span>
-<span class="p">$ </span>npx @cooly/kiwi serve --env-file kiwi.env
+<span class="p">$ </span>npx \
+    https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz \
+    serve --env-file kiwi.env
 <span class="c"># or the container</span>
 <span class="p">$ </span>docker build -t kiwi .
 <span class="p">$ </span>docker run -p 8787:8787 -v kiwi-data:/data \

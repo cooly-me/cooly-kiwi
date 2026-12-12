@@ -40,17 +40,36 @@ safe: whoever sees a section may see the headings above it.
 
 ## The policy
 
-`.kiwi/policy.cedar` is a Cedar policy. Kiwi asks one question per distinct access
-declaration: may principal `Kiwi::User::"<id>"` do `Kiwi::Action::"read"` on resource
-`Kiwi::Content` with attributes `label` (string) and `groups` (set of strings)?
+`.kiwi/policy.cedar` is a Cedar policy, validated in strict mode against Kiwi's schema
+when a snapshot is built; one that names any other attribute, action or entity type is
+refused, so a condition can never fail open:
 
-- The principal has attribute `groups` and is a member of `Kiwi::Group::"<group>"`.
-- The context has `agent` (the MCP client id) and `channel` (`stdio` or `http`).
-- `Kiwi::Action::"propose"` and `Kiwi::Action::"merge"` decide who may propose changes
-  and who may merge without review.
-- Plugins are asked about as `Kiwi::User::"plugin:<name>"` with `context.agent ==
-  "plugin"` and `context.channel` `local` or `network` (when the plugin declares
-  network access).
+```cedar
+namespace Kiwi {
+  entity Group;
+  entity User in [Group] { groups: Set<String>, kind: String };
+  entity Content { label: String, groups: Set<String> };
+  action read, propose, merge appliesTo {
+    principal: [User],
+    resource: [Content],
+    context: { client: String, channel: String }
+  };
+}
+```
+
+- Kiwi asks once per access chain: may `Kiwi::User::"<id>"` do `read` (or `propose`,
+  `merge`) on a `Kiwi::Content` with that `label` and `groups`?
+- The principal is a member of `Kiwi::Group::"<group>"` for each of its groups, and has
+  `kind`: `person`, `agent`, or `unknown` for an id `principals.yaml` does not list.
+- `context.client` is the client's id (its CIMD URL or registered id); `context.channel`
+  is `oauth` (a person's sign-in), `token` (a Kiwi token) or `stdio` (a local session,
+  whose user is asserted by whoever started it, not proven).
+- `propose` decides who may propose a change to a section; `merge` who may merge it
+  without review.
+- The embedder and reranker are asked about as `Kiwi::User::"plugin:embedder"` and
+  `"plugin:reranker"` with `context.client == "plugin"` and `context.channel` `network`
+  (or `local` for one on the same machine). Only what they may read is sent to them;
+  the rest is searched lexically.
 
 Example:
 
@@ -64,10 +83,65 @@ when { resource.label == "internal" &&
 
 permit (principal, action == Kiwi::Action::"read", resource)
 when { resource.label == "confidential" && principal.groups.containsAny(resource.groups) };
+
+permit (principal in Kiwi::Group::"exec", action == Kiwi::Action::"read", resource)
+when { resource.label == "restricted" && context.channel == "oauth" };
+
+permit (principal in Kiwi::Group::"staff", action == Kiwi::Action::"propose", resource);
+
+permit (principal, action == Kiwi::Action::"read", resource)
+when { context.client == "plugin" && context.channel == "network" &&
+       resource.label == "public" };
 ```
 
-## Agents and sessions
+## Tests
 
-`principals.yaml` can limit an agent's grant (`labels: [public, internal]`); an OAuth
-token can limit a session with `kiwi:label:<label>` scopes. The effective permission is
-the intersection of the user's, the agent's and the session's.
+`.kiwi/policy.tests.yaml` holds cases that `kiwi policy test` and `kiwi check` run:
+
+```yaml
+tests:
+  - { name: anyone reads public, principal: carl, label: public, expect: allow }
+  - { name: exec reads restricted after signing in, principal: erin, channel: oauth,
+      label: restricted, groups: [exec], expect: allow }
+  - { name: untrusted clients read public only, principal: erin, client: untrusted-bot,
+      label: internal, expect: deny }
+```
+
+Each case names `principal`, `label` and `expect` (`allow` or `deny`), and optionally
+`groups`, `client` (its grant in `principals.yaml` then applies too), `channel` (default
+`stdio`) and `action` (`read`, `propose` or `merge`; default `read`). A case whose principal
+is `plugin:embedder` or `plugin:reranker` asks what that model may be sent, on the channel
+`network` or `local`:
+
+```yaml
+  - { name: the embedder is sent public content, principal: "plugin:embedder",
+      channel: network, label: public, expect: allow }
+```
+
+## Principals, clients and grants
+
+```yaml
+principals:
+  - id: alice
+    groups: [eng, staff]
+    sso: true                 # may sign in
+    github: 583231            # GitHub's numeric user id, or:
+    emails: [alice@acme.test] # verified e-mails
+  - id: release-bot
+    kind: agent               # holds an agent token an admin issues; never signs in
+    owner: alice              # the person answerable for it (required)
+    groups: [eng]
+clients:                      # the only clients that sign anyone in
+  - id: https://claude.ai/oauth/claude-code-client-metadata
+    admin: true               # may carry kiwi:admin for an admin
+  - id: summarizer
+    labels: [public, internal]  # the most this client reads for anyone
+default_client:
+  labels: []                  # a credential naming no listed client
+admins: [alice]
+```
+
+What a caller reads is the intersection of what the policy permits the principal, the
+labels its client's grant covers (no `labels`: no limit), and the `kiwi:label:<label>`
+scopes of its token. An agent never sees more than its grant, and a person's agent never
+more than the person.

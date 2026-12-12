@@ -1,11 +1,10 @@
 # Kiwi 0.3 architecture
 
-This document is the contract Kiwi 0.3 is built to. It describes the system as it will
-be once 0.3 ships: one engine, a platform-neutral server, and adapters for the platform
-it runs on, with Cloudflare the primary platform and a self-hosted Node server the
-second. [design.md](design.md) keeps the principles and the retrieval design; where the
-two disagree for 0.3, this document wins and design.md is rewritten to match before the
-release.
+This document is the contract Kiwi 0.3 is built to: one engine, a platform-neutral
+server, and adapters for the platform it runs on, with Cloudflare the primary platform
+and a self-hosted Node server the second. [design.md](design.md) explains the principles,
+the snapshot format, governance and retrieval; [configuration.md](configuration.md)
+lists every file, key, variable and command.
 
 ## Contents
 
@@ -28,7 +27,7 @@ release.
 ## Goals and bar
 
 - **Easy to host.** On Cloudflare: the Deploy button, install the Kiwi GitHub App on the
-  knowledge repository, `npx @cooly/kiwi connect`. Self-hosted: one Node process (or container)
+  knowledge repository, `kiwi connect` (the operator CLI). Self-hosted: one Node process (or container)
   with a data directory or an S3 bucket. No web console; governance is code.
 - **Correct.** An incrementally built snapshot answers every tool byte-for-byte like a
   fresh build of the same commit, for every principal, whatever the shard layout, within
@@ -39,7 +38,8 @@ release.
   record is searchable p95 < 5 s.
 - **Cheap.** Idle costs nothing beyond the platform's base plan. A change costs work in
   proportion to what changed, never to the corpus.
-- **Accurate.** Beats Kiwi 0.2 on Kiwi-Bench (BM25 recall@5 0.848, MRR 0.677).
+- **Accurate.** At least Kiwi 0.2's quality on Kiwi-Bench (BM25 recall@5 0.848, MRR
+  0.677); 0.3 scores 0.848 and 0.678 ([design.md](design.md#results)).
 - **Portable by construction.** Everything platform-specific sits behind a port with a
   conformance suite that every adapter passes.
 
@@ -69,9 +69,12 @@ release.
 - **The server** is TypeScript and knows nothing about Cloudflare or Node; it talks to
   ports.
 - **The CLI** (`kiwi`, native Rust) is for authors and CI: `build`, `lint`, `check`,
-  `query`, `bench` on a directory or a commit. The operator CLI (TypeScript, the `kiwi`
-  command of the `@cooly/kiwi` package, `npx @cooly/kiwi`) operates a deployment:
-  `connect`, `token`, `secret`, `serve` (Node, HTTP or stdio), `upgrade`.
+  `query`, `bench` on a directory or a commit; each release attaches it for Linux and macOS.
+  The operator CLI (TypeScript, the `kiwi` command of the `cooly-kiwi` package, which each
+  release attaches as `cooly-kiwi.tgz`: `npx
+  https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz <command>`)
+  operates a deployment: `connect`, `token`, `secret`, `serve` (Node, HTTP or stdio),
+  `upgrade`. `kiwi connect` and the other operator commands below mean that command.
 
 ## Repository layout
 
@@ -94,7 +97,7 @@ host/                      pnpm workspace
   packages/server          the platform-neutral server, and the suite every adapter runs it with
   packages/adapter-cloudflare   Worker entry, ShardDO, CorpusDO, Workflow, Queue consumers
   packages/adapter-node    Node entry: HTTP and stdio
-  packages/cli             the operator CLI, `npx @cooly/kiwi`
+  packages/cli             the operator CLI, the `cooly-kiwi` package
 apps/
   connect                  Kiwi Connect (a Cloudflare Worker run by the Kiwi project)
   site                     the landing page (static)
@@ -486,7 +489,7 @@ complete when it passes every suite.
 | --- | --- | --- | --- |
 | `BlobStore` | immutable content-addressed objects (verified per key family: BLAKE3 or SHA-256); range reads; conditional put; list by prefix; delete for GC | R2 | filesystem or S3 |
 | `ShardHost` | addressable single-threaded shard actors per `(corpus, shard)`: query phases, hydrate, memtable ingest, audit batch append | Durable Object `ShardDO` (SQLite) | in-process actors, one SQLite file per shard |
-| `CorpusCoordinator` | write lease, pointer CAS with lineage (naming the governance's hash), commit → manifest, lint state, feedback, token hashes, deny-list, single-use claims (replay guards), audit anchors, audit notes | Durable Object `CorpusDO` | SQLite |
+| `CorpusCoordinator` | write lease, pointer CAS with lineage (naming the governance's hash), commit → manifest, lint state, feedback and knowledge gaps, token hashes, deny-list, single-use claims (replay guards), audit anchors, audit notes | Durable Object `CorpusDO` | SQLite |
 | `JobRunner` | durable, idempotent jobs by id with retried steps; step outputs are hashes and keys | Workflows | SQLite job table and a worker loop |
 | `EventBus` | at-least-once topics with one consumer per destination | Queues | SQLite outbox |
 | `Scheduler` | periodic ticks | cron triggers | intervals |
@@ -503,7 +506,7 @@ How the ports are built:
   (`SqlStore`) that both platforms provide natively (a Durable Object's `ctx.storage.sql`,
   Node's `node:sqlite`): the shard actor (hydration into 64 KiB blocks, the `BlockSource`,
   the memtable, the audit chain), the corpus coordinator (lease with fencing tokens,
-  pointer compare-and-set with lineage, commit → manifest, lint state, feedback, token
+  pointer compare-and-set with lineage, commit → manifest, lint state, feedback and knowledge gaps, token
   hashes, deny-list, audit anchors), the job table, the outbox, the tick dispatcher, the AI
   lanes and the OpenAI-compatible transports. Adapters provide storage and transport only.
 - **Actors speak one versioned call.** The shard and corpus actors take a request envelope
@@ -655,7 +658,7 @@ Two kinds of principal, three credentials, one access token on the wire.
   coordinator, scoped (`kiwi:read`, `kiwi:propose`, `kiwi:ingest:<corpus>`,
   `kiwi:label:<l>`, `kiwi:admin`), expiring (required; personal tokens at most 90 days),
   owned, last use recorded, revocable at once. Issued through MCP (`kiwi_token` for a
-  person's own, `kiwi_admin` for agents) or `npx @cooly/kiwi token`. Accepted on `/mcp` and the
+  person's own, `kiwi_admin` for agents) or `kiwi token`. Accepted on `/mcp` and the
   ingest API through `resolveExternalToken` (the ingest API takes Kiwi tokens only). A token
   never holds more than the credential that issued it: its scopes are within the issuer's,
   it keeps the issuing credential's client (`kiwi:client:<stamp>`, a hash of the listed
@@ -666,7 +669,7 @@ Two kinds of principal, three credentials, one access token on the wire.
   is refused. Tokens from any other issuer are never accepted.
 - **Every request** resolves the principal again against the current manifest; the audit
   records the principal, the client (actor) and the credential id. `scopes_supported` lists
-  the corpus's real labels. `kiwi_admin revoke` takes effect at once through a deny-list
+  the corpus's real labels. `kiwi_admin` `revoke_token` and `deny` take effect at once through a deny-list
   checked on every request and every refresh: a principal, a client, a Kiwi token, or one
   OAuth grant (`credential:<grant id>`).
 - **Later, when asked for**: workload identity federation (GitHub Actions OIDC), client
@@ -696,7 +699,7 @@ Builds, checks and proposals honour GitHub's rate limits: a short wait (`retry-a
 until `x-ratelimit-reset`, with a margin that grows per attempt) is sat out in the request,
 a longer one fails the step, which the job retries later.
 
-Registration has no web page: `npx @cooly/kiwi connect` runs GitHub's device flow to prove the
+Registration has no web page: `kiwi connect` runs GitHub's device flow to prove the
 person administers the installation, then registers the deployment's URL and public key.
 Every token Connect mints is audited and visible to the deployment through `kiwi_admin`.
 If Connect is down, builds, proposals and new sign-ins pause and queries keep working; the
@@ -752,7 +755,7 @@ Three streams, three open standards, never mixed:
   `kiwi.lint.findings`, `kiwi.ingest.rejected`, `kiwi.reconcile.done`, `kiwi.ai.degraded`,
   `kiwi.token.expiring`, `kiwi.token.revoked`, `kiwi.connect.token_minted`.
 - **Turning it on remotely**: destinations live in `kiwi.toml` (reviewed, applied with the
-  next snapshot, no redeploy); their secrets are platform secrets set with `npx @cooly/kiwi secret
+  next snapshot, no redeploy); their secrets are platform secrets set with `kiwi secret
   set`. `kiwi_admin telemetry pause|resume <destination>` is an audited kill switch that
   expires after 24 hours. Paused means "later": the destination's events stay on the bus,
   retried with backoff (`TELEMETRY_DELIVERY`: twelve attempts over about 27 hours, so they
@@ -804,13 +807,16 @@ OpenAI-compatible embedding endpoint inside the air gap, or runs lexical-only.
 - **Equivalence property test**: for random commit sequences, an incrementally built
   snapshot answers all tools byte-identically to a fresh build, for every principal, under
   random shard layouts.
-- **Leak suites** (`leak`, `federation`) on the engine and on both adapters, plus a canary
-  test (byte-identical with and without a never-readable section) and a statistical timing
-  test.
+- **Leak suites** (`leak`, `federation`) on the engine, over random layouts of a base,
+  deltas, shards and a memtable, with a canary (every answer byte-identical with and
+  without a section nobody may read); the server's read-tool suite runs on both adapters
+  over the real engine, hiding from each principal what it may not read.
 - **Port conformance suites** for every adapter.
-- **OAuth and token tests**: audience binding, CIMD narrowing, replay, revocation latency,
-  Connect registration takeover attempts.
-- **Kiwi-Bench** gates in CI: quality (recall@k, MRR, nDCG on bundled and synthetic
-  corpora, per language), latency (p50/p95 per tool, warm and restarted shards), memory
-  (shard heap), wasm size and start-up, build cost per changed document at 100k atoms, and
-  estimated cost per million queries. A release publishes the numbers.
+- **OAuth and token tests**: audience binding, CIMD narrowing, replay, revocation, Connect
+  registration takeover attempts.
+- **Kiwi-Bench** (`bench/run.sh`, on every release and by hand): quality (recall@k, MRR)
+  per mode on the example corpus and a Vietnamese catalogue, leaks per principal, latency
+  per tool, bytes read and shard heap at synthetic scale points of 100,000 and 250,000
+  atoms, checked against `bench/baselines/`. `cargo bench -p kiwi-engine --bench build`
+  measures the cost of one changed document, and `pnpm --filter @kiwi/engine-wasm
+  bench:memory` (in CI) holds a shard within its memory budget.

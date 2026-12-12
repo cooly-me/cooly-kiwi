@@ -112,6 +112,11 @@ export interface QueryOrchestrator {
   trace(scope: CallScope, args: TraceArgs): Promise<ToolAnswer>;
   /** `kiwi://atom/{id}@{rev}`: the atom at a pinned snapshot, refused when not visible. */
   resource(scope: CallScope, args: ResourceArgs): Promise<ToolAnswer>;
+  /**
+   * The caller's view: every class it may read in the corpora the call reads, each judged
+   * as a query judges it, sorted.
+   */
+  viewClasses(scope: CallScope): Promise<readonly string[]>;
 }
 
 /** Who proposes, as the forge sees them. */

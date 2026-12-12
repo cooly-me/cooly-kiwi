@@ -1,10 +1,12 @@
 # Kiwi design
 
-This document describes how Kiwi works and why it is built that way. It is written
-from the code in this repository; where it names a number, the number is either a
-constant in the code or a measurement from `kiwi bench` ([Results](#results) has the
-machine and the full tables). Every
-configuration key, file format and flag is listed in [configuration.md](configuration.md).
+This document describes how Kiwi works and why it is built that way: the principles,
+the snapshot format, governance and retrieval. It is written from the code in this
+repository; where it names a number, the number is either a constant in the code or a
+measurement from `kiwi bench` ([Results](#results) has the machine and the full tables).
+[architecture.md](architecture.md) describes how the engine, the server and the platform
+adapters fit together and run, and every configuration key, file format and flag is listed
+in [configuration.md](configuration.md).
 
 ## Contents
 
@@ -18,7 +20,7 @@ configuration key, file format and flag is listed in [configuration.md](configur
 - [Budgets](#budgets)
 - [Federation](#federation)
 - [Writes through Git](#writes-through-git)
-- [The plugin model](#the-plugin-model)
+- [Embeddings and rerank](#embeddings-and-rerank)
 - [MCP tools](#mcp-tools)
 - [Defaults](#defaults)
 - [Results](#results)
@@ -31,7 +33,7 @@ These principles settle design arguments.
    are caches: delete them and they can be rebuilt from any commit.
 2. **Compile, do not serve.** Work that grows with the size of the corpus happens at
    build time. At query time Kiwi only does work that grows with the size of the
-   answer: memory-mapped reads, bitmap operations and small scans.
+   answer: range reads of a few blocks, small scans and merges of short lists.
 3. **Tokens are the unit of cost.** An agent's turn costs seconds and thousands of
    tokens. Saving a millisecond matters less than saving a few thousand tokens of
    context, so every response is cut to a token budget. A budget is sized for the work,
@@ -43,20 +45,22 @@ These principles settle design arguments.
    are small encoders (a query embedding, an optional cross-encoder).
 5. **Governance comes before retrieval.** The default is deny. Content is filtered to
    what the caller may see before anything is ranked, never after.
-6. **A microkernel.** The core is the compiler, the pack, the policy gate, the planner
-   and the MCP server. Lexical and semantic search are plugins. With every plugin off,
-   Kiwi still answers by map, read and exact lookups.
+6. **One engine, many hosts.** The engine (compiler, snapshot format, policy gate, query
+   coordinator) is Rust that does no I/O; the server and the native CLI hand it bytes.
+   Models are optional ports: without an embedder Kiwi answers lexically, and without any
+   index it still answers by map, read and exact lookups.
 7. **Every answer is pinned to a snapshot.** Responses carry the commit they were
    computed from, so they are reproducible, cacheable without invalidation, and can
    answer "what did we know then".
-8. **Idle costs nothing.** A pack is a static file and the server holds no state that
-   cannot be rebuilt, so it starts in milliseconds and can scale to zero.
+8. **Idle costs nothing.** Snapshots are immutable blobs and a shard's state is a cache
+   of them, so a shard can be dropped and opened again in milliseconds, and a deployment
+   scales to zero.
 
 ## Two phases: build and query
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/diagrams/architecture-dark.svg">
-  <img alt="Build time: a Git commit is compiled into an immutable snapshot. Query time: calls pass the policy gate, and the planner reads the snapshot's segments." src="../assets/diagrams/architecture-light.svg">
+  <img alt="Build: a Git commit's changed documents are compiled by the engine into a delta segment and a manifest in the blob store. Query: an MCP call passes identity and the Cedar view, and the coordinator scatters rounds to shards that read the snapshot's segments by range, then fuses and cuts the answer. The server reaches its platform through ports, implemented by the Cloudflare and Node adapters." src="../assets/diagrams/architecture-light.svg">
 </picture>
 
 A build turns one commit of a corpus into one **snapshot**: a manifest and the segments
@@ -111,16 +115,20 @@ policy and configuration changes) incrementally and fresh, and requires the same
 snapshot: global order, documents, atoms, bodies, postings, vectors, live statistics,
 keys, edges, lint findings and governance; a build that fails must fail the same way.
 
-The `kiwi` CLI runs the same build natively on a directory or a Git commit (read
+The server's build job runs it when a push reaches the served branch, with the blob
+store as the reader, and publishes the manifest by a compare-and-set of the corpus's
+pointer. The `kiwi` CLI runs the same build natively on a directory or a Git commit (read
 straight from the commit's tree with `gix`, without a checkout) into a local blob
 directory, `.kiwi/build`, which keeps the served snapshot (segments, manifest, compile
 cache and `HEAD`). `kiwi lint` and `kiwi check` build the same way without writing;
 `check` also fails on duplicate ids, lint errors and failing policy tests, as a
-pull-request check does.
+pull-request check does (the server runs it as a check run on every pull request).
 
 The server answers calls from the served snapshot of its corpus, pinned to its commit;
 a call takes one snapshot, with the governance that snapshot carries, and answers from
-it throughout, so no answer mixes a new index with an old policy.
+it throughout, so no answer mixes a new index with an old policy. Shards serve the
+snapshot's segments; a call's coordinator asks them in rounds, and a shard serving
+another manifest refuses, so the call runs again on what is served now.
 
 ## Snapshots: manifest and segments
 
@@ -142,13 +150,13 @@ single records, it needs:
 | paragraph hashes | the hash of each paragraph of each atom, to find a cited paragraph again at another revision |
 | keys | a keyed table from folded key (ids, aliases, paths, document ids, titles, headings, glossary terms) to atoms, each with the kinds of the key |
 | edges, reverse edges | outgoing edges by source atom, and a keyed table from target key to the edges that name it |
+| glossary | each definition: term, aliases, atom |
 
 A **keyed table** holds its entries sorted by key in blocks of 64, behind a sparse index
 of each block's first key: a lookup binary-searches the index one key at a time and reads
 one block, a few small ranges whatever the table's size. An atom's plain text is a
 function of its stored body, so every index of a document (terms, lengths, trigrams,
 paragraph hashes, passages) can be derived again from its segment alone.
-| glossary | each definition: term, aliases, atom |
 
 Edges are **symbolic**: a link, a reference or an id written in the text keeps the
 folded key it names, never a position, and resolves when it is read against the keys
@@ -311,21 +319,26 @@ identified by the hash of the chain. A corpus has few classes (the example corpu
 
 **The policy** (`.kiwi/policy.cedar`) is written in [Cedar](https://www.cedarpolicy.com/).
 Resources are `Kiwi::Content` entities with a `label` and `groups`; principals are
-`Kiwi::User` entities in their `Kiwi::Group`s; actions are `read`, `propose` and
-`merge`; the context carries the agent and the channel (`stdio`, `http`, or for plugins
-`local` / `network`). Nothing is readable unless a `permit` matches and no `forbid`
-does. Policies have unit tests in `.kiwi/policy.tests.yaml`, run by `kiwi policy test`.
+`Kiwi::User` entities in their `Kiwi::Group`s, with `groups` and `kind` (`person`,
+`agent`, or `unknown` for an id the directory does not list); actions are `read`,
+`propose` and `merge`; the context carries the `client` and the `channel` (`oauth` for a
+person's sign-in, `token` for a Kiwi token, `stdio` for a local session, and `local` or
+`network` for the embedder and reranker). The policy is validated in Cedar's strict mode
+against that schema when a snapshot is built, so a condition on an attribute that does
+not exist is refused instead of failing open. Nothing is readable unless a `permit`
+matches and no `forbid` does. Policies have unit tests in `.kiwi/policy.tests.yaml`, run
+by `kiwi policy test`.
 
-**The view.** At query time the gate (`gate.rs`) asks Cedar, once per pack and
-identity, which classes the caller may read. The effective permission is an
-intersection:
+**The view.** At query time the gate (`gate.rs`) asks Cedar, once per manifest's
+governance and identity, which classes the caller may read. The effective permission is
+an intersection:
 
-- what the policy allows the **user**;
-- the labels the **agent's** grant covers (`principals.yaml`). Agents are an
-  allow-list: an agent the directory does not list, and an HTTP token that names no
-  client, get the directory's `default_agent` grant, which is empty unless set
-  (`default_agent: { labels: [public] }`);
-- the labels the **token** was granted (OAuth scopes `kiwi:label:<label>`).
+- what the policy allows the **principal** (a person, or an agent with its owner);
+- the labels the **client's** grant covers (`principals.yaml`). Clients are an
+  allow-list: only a listed client authorizes, and a credential that names no listed
+  client (a local session, an agent token issued without one) gets the directory's
+  `default_client` grant, which is empty unless set (`default_client: { labels: [public] }`);
+- the labels the **credential** was granted (scopes `kiwi:label:<label>`).
 
 An agent never sees more than the person it acts for. The OR of the permitted classes'
 bitmaps is the caller's **view**, and every retrieval tier works inside it:
@@ -333,135 +346,93 @@ bitmaps is the caller's **view**, and every retrieval tier works inside it:
 - exact lookups drop atoms outside the view;
 - structural filters intersect with it;
 - BM25 stores its postings partitioned by permission class and reads only the
-  partitions of classes in the view. In `strict` mode (the default) the document
-  count, average field lengths and document frequencies are sums over those classes,
-  so a rare word in a hidden section can shift neither a score nor the postings a
-  query reads;
+  partitions of classes in the view. The document count, average field lengths and
+  document frequencies are sums over those classes, so a rare word in a hidden section
+  can shift neither a score nor the postings a query reads;
 - the vector scan visits only candidates in the view;
-- a plugin that sends text off the machine (an embedding API, an HTTP reranker)
-  receives only atoms the policy lets `plugin:<name>` read on the `network` channel.
+- the embedder and the reranker (`plugin:embedder`, `plugin:reranker`) receive only
+  atoms the policy lets them read on their channel.
 
 Hidden atoms are `invisible` by default: a hidden id is reported like an absent one.
-With `hidden = "stub"`, responses carry a `redacted` count and stubs that name the
-owner to ask.
+With `retrieval.hidden = "stub"`, responses carry a `redacted` count and stubs that
+name the owner to ask.
 
-**Leak tests are the contract.** `crates/kiwi-cli/tests/leak.rs` adds adversarial
-documents to the example corpus (access on a root heading, frontmatter behind a byte
-order mark or with trailing whitespace, CRLF, setext and indented headings, a bare
-directory rule, a hidden title equal to a visible id, a hidden glossary), rewrites it
-for each principal in `bench/principals.yaml` without everything that principal may not
-see, and requires every search, map, read, trace and proposal answer (lint findings and
-refusals included) to be byte-identical to the answer on the full corpus. Who may read
-each adversarial section is written down by hand, and malformed declarations must stop
-the build. Switching BM25 to whole-corpus statistics makes it fail.
+**Leak tests are the contract.** `crates/kiwi-engine/tests/leak.rs` adds adversarial
+documents to the example corpus (a hidden document whose id and title equal visible keys,
+a hidden amendment of a visible ADR, a hidden glossary, hidden sections between and under
+visible ones, a hidden document superseding a visible one), builds it again for each
+principal in `bench/principals.yaml` without everything that principal may not see, and
+requires every search, literal page, map, read (and the read that continues it) and trace
+to answer byte for byte as on the full corpus, over two shards and a random layout of a
+base and deltas, with records in a memtable, the dense tier and a reranker. A canary
+section nobody may read must change no byte of any answer to anyone. Who may read each
+section is written down by hand. `federation.rs` does the same across corpora, and
+`crates/kiwi-wasm/tests/propose.rs` plans proposals on content their authors cannot see.
 
-**Identity.** Over stdio, the user is a trusted local user: `--principal`,
-`KIWI_PRINCIPAL` or the repository's Git e-mail matched against `principals.yaml`. That
-is asserted by whoever starts the process, not proven, and that person can read the
-corpus's files anyway; stdio governance keeps an agent within what its user (and the
-agent's grant) may read, and a policy should trust the `stdio` channel no more than the
-files' own permissions (the example policy reads `restricted` content only over
-`http`). Kiwi does not map SSH public keys to users: holding a public key proves
-nothing. `--insecure-principal` (HTTP without authentication, loopback only) acts on
-the `insecure` channel, which no policy written for `http` covers. Over HTTP, Kiwi is an OAuth 2.1 resource server (`kiwi-mcp/src/http.rs`): it
-validates bearer tokens (signature, issuer, audience, expiry and not-before), requires a
-`kiwi:read` or `kiwi:label:<label>` scope (in `scope` or `scp`; `403
-insufficient_scope` otherwise), maps `sub` to the user and `client_id` (or `azp`) to
-the agent, publishes its protected-resource metadata (RFC 9728) at
-`/.well-known/oauth-protected-resource` followed by the resource's path, and answers
-`401` with a `WWW-Authenticate` challenge whose `resource_metadata` names that URL, as
-the MCP authorization specification asks. The
-`Bearer` scheme is matched in any case. Signing keys are an HS256 secret, a PEM bundle
-of RSA (RS256) or EC (ES256 / ES384) public keys, or a JWKS document whose keys are
-chosen by `kid`; a key file is read again at most every five seconds and taken again
-when its content changed (by hash, whatever its modification time says), so keys
-rotate without a restart. A missing key file keeps the keys and is reported loudly. Each key of a file is accepted on its own:
-one that does not parse is skipped and reported. A valid file with no key revokes every
-key; a broken one (unreadable, not a key file, every key refused) leaves the previous
-keys and is reported as an error on standard error at every check until it is fixed.
-At start, a key file needs at least one usable key. It does not issue tokens.
+**Identity.** Every request names its principal through a credential the server
+checks against the current governance (architecture.md, "Identity", has the details):
+
+- a person's agent holds an **OAuth 2.1** access token from the deployment itself, which
+  is both the authorization server and the MCP resource. The person signs in with GitHub
+  (through Kiwi Connect or the deployment's own App) or an OIDC provider, matched by
+  GitHub's numeric id or a verified e-mail against a principal with `sso: true`. Only
+  clients listed in `principals.yaml` authorize, there is no consent page and no dynamic
+  client registration: the list is the consent, given in review;
+- an autonomous agent (`kind: agent`, with the person answerable for it as `owner`), or a
+  client without OAuth, holds a **Kiwi token**: shown once, stored hashed, scoped,
+  expiring, revocable at once, and never more than the credential that issued it;
+- a local session over stdio (`kiwi serve --stdio --principal <id>` on Node) is the
+  principal its starter names. That is asserted, not proven, and that person can read the
+  data directory anyway, so a policy should trust the `stdio` channel no more than the
+  files' own permissions (the example policy reads `restricted` content only on `oauth`).
+
+Every request resolves the principal again, and a deny-list (a principal, a client, a
+token or one OAuth grant) is checked on every request and every refresh.
 
 **Stateless HTTP.** `/mcp` serves Streamable HTTP without sessions: every POST carries
-its token, is authenticated and answered on its own, as one `application/json` body;
-`GET` and `DELETE` answer `405`. Every tool is a request and a response, and the caller's
-identity comes from the token of each request, so a session would hold nothing Kiwi
-needs, while it would bring two failure modes long agent work hits: an idle limit (an
-agent that thinks or writes for minutes between calls finds its session gone and its
-next calls refused with `404`, which clients do not all recover from) and a cap on
-sessions held at once. Without sessions there is nothing to expire or exhaust, a
-restart breaks no connected client, and any instance behind a load balancer can answer
-any request. An `Mcp-Session-Id` header a client still sends is ignored. The audit
-records each call with its identity and needs no session id. The `initialize` handshake
-is answered (without a session) for clients that send it, and is not required before a
-call.
+its credential, is authenticated and answered on its own, as one `application/json`
+body. Every tool is a request and a response, and the caller's identity comes from the
+credential of each request, so a session would hold nothing Kiwi needs, while it would
+bring two failure modes long agent work hits: an idle limit (an agent that thinks or
+writes for minutes between calls finds its session gone) and a cap on sessions held at
+once. Without sessions there is nothing to expire or exhaust, a deploy breaks no
+connected client, and any isolate or process can answer any request. Reading on is
+stateless too: a cut answer carries a sealed cursor (below) instead of server state.
 
-**Audit.** Every tool call and resource read, answered, refused or failed, appends
-one JSON line to an append-only log: who, which agent and channel, which tool, corpus
-and snapshot; how the call ended (`status`: `ok`, `refused`, `failed` with the
-`reference` the caller was given); the atoms returned by their stable ids
-(`path#anchor`) and their documents, so a record keeps its meaning after the corpus is
-rebuilt (the pack uids beside them do not); how many items came back, how many matches
-were withheld, the tokens of the body the caller received (counted with the budget's
-tokenizer) and the budget applied; the server time. The ids and documents are only of
-atoms the caller can see; a proposal records the visible sections and documents it
-changes, never a new path. What the caller asked for (search queries, read ids, a map
-scope, a trace id, a feedback query, the sections and paths a proposal names, a
-resource URI) is recorded only when the corpus sets `audit.record_requests`: query text
-can be personal or confidential in itself, and is otherwise kept nowhere but in the
-knowledge-gap queue. Optional fields are left out when empty, so a record hashes the
-same whichever of them it carries. Each record carries the hash of
-the previous one, and its own hash covers its content and
-that link, so editing, reordering or deleting a line breaks the chain where
-`kiwi audit verify` finds it. Truncation of the tail is caught against a saved anchor
-(`--anchor`). Each append holds an exclusive lock on the log file and links to the
-record that ends the file under that lock, so several servers on one corpus write one
-chain. A last line a crash left half written (the file does not end with a newline) is
-moved to a quarantine file beside the log (`audit.log.torn-<seq>-<time>`), and the chain
-continues with a record naming that file, the bytes moved and their BLAKE3 hash;
-`kiwi audit verify` lists each such break and a torn tail not yet moved. A complete line
-that is not a valid record is tampering: the log is not extended, and the answer fails.
-`kiwi audit export --since <seq>` prints the records after a sequence number as sinks
-receive them, once the whole chain verifies (under a shared lock that holds appends
-back), for shipping a log elsewhere in batches.
-
-The local log is the source of truth; sinks ship copies of each line, hash included,
-so a receiver can follow the chain and keep the latest hash as the anchor. A record's
-`note` (why a proposal was refused or failed, its conflicts with hidden content) can
-name what the caller was not shown, so it stays in the local log: a sink receives a
-keyed BLAKE3 of it (`note_mac`) in its place, under a key kept beside the local log
-(`audit.log.key`, readable by its owner only; a server refuses to start when others may
-read it), and a quarantine record's hash and length of the torn bytes become a keyed
-BLAKE3 of that hash (`quarantined.mac`), enough to match the record against the
-local log and no way for a receiver to test a guess of the note. Sinks: `stdout` or
-`stderr` JSON lines, `http` (batches of lines POSTed as `application/x-ndjson`,
-retried with backoff) and `syslog` (RFC 5424 over UDP or a Unix socket, one record per
-datagram; a record larger than the transport takes, about 2 KB on macOS's `/dev/log`,
-is counted as dropped). Each sink has
-a bounded queue and its own thread: handing it a record never blocks or fails an
-answer, and when a sink is down and its queue full, its records are dropped, counted
-and logged (the receiver sees the gap in `seq`). Records are queued in `seq` order.
-When the server stops (end of the stdio session, Ctrl-C or SIGTERM), each sink ships
-what it holds within a bounded wait. A `stdout` sink is refused when standard output
-carries the MCP protocol.
+**Audit.** Every tool call and resource read, answered, refused or failed, is one
+record of its corpus's audit chain: who, through which client and credential, on which
+channel, which tool and snapshot; how the call ended (`ok`, `refused`, `failed` with the
+`reference` the caller was given); the stable ids and documents of the atoms returned
+(only of atoms the caller can see), how many items came back, how many matches were
+withheld, the tokens of the answer and the budget applied. What the caller asked for is
+recorded only with `[telemetry] record_requests`, since query text can itself be
+confidential. A record never holds content. The server appends the record to the
+corpus's audit shard and the coordinator anchors the batch's Merkle root, hash-chained
+to the previous batch, before the call is answered; anchored batches are archived as
+NDJSON in the blob store and delivered to the destinations `kiwi.toml` names as
+CloudEvents signed per Standard Webhooks. A refusal's or failure's cause (`note`), which
+may concern content the caller cannot see, stays with the coordinator.
 
 ## The retrieval cascade
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/diagrams/retrieval-dark.svg">
-  <img alt="The retrieval cascade inside the caller's view: exact, structural, BM25, vector, fusion, budget cut." src="../assets/diagrams/retrieval-light.svg">
+  <img alt="The retrieval cascade inside the caller's view, in rounds over the shards: exact keys, query embeddings, phase 1 statistics and dense candidates, phase 2 BM25F and int8 rescoring with the graph neighbours, fusion, an adaptive rerank, the budget cut." src="../assets/diagrams/retrieval-light.svg">
 </picture>
 
 `kiwi_search` takes up to 8 queries written by the agent (keywords, synonyms, ids, a
-hypothetical answer), optional filters, a token budget and a limit, both for each query. The planner
-(`kiwi-engine/src/query/coord/search.rs`) runs its tiers from cheap to expensive:
+hypothetical answer), optional filters, a token budget and a limit, both for each query. The
+coordinator (`kiwi-engine/src/query/coord/search.rs`) runs its tiers from cheap to
+expensive, in rounds of calls to the corpus's shards and to the `Embedder` and `Reranker`
+ports:
 
 1. **Exact.** Each whole query, and each window of up to four words in it, is looked up
-   in the FST: atom and document ids, paths, titles and glossary terms. A matched
+   in the segments' key tables: atom and document ids, paths, titles and glossary terms. A matched
    glossary term adds its term and aliases to the lexical queries. When a query names a
    document (`steps of RFC-010`), the rest of the query is also searched within that
    document.
-2. **Structural.** Filters on `type`, `status`, `owner`, `tags` and `path` intersect
-   facet bitmaps with the view. Documents one typed hop away from an exact match
+2. **Structural.** Filters on `type`, `status`, `owner`, `tags`, `path` and (across
+   corpora) `namespace` narrow the view. Documents one typed hop away from an exact match
    (through declared relations, not mentions or code links) join as a graph prior.
 3. **Lexical.** BM25F (k1 = 1.2) over title, breadcrumb, abstract and body, weighted
    3.0, 1.5, 0.25 and 1.0, with length normalisation b = 0.3, 0.3, 0.5 and 0.75: titles
@@ -484,26 +455,27 @@ hypothetical answer), optional filters, a token budget and a limit, both for eac
    product by the shards that hold them. There is no vector database and no approximate
    index; a shard scans at most 250,000 live vectors that pass the view and the filters,
    and one holding more leaves its candidates out (`degraded`) while the others' count.
-   Kiwi-Bench uses the deterministic `hash`
-   embedder, which needs no model.
-5. **Fusion.** Reciprocal rank fusion (`k = 60`) across tiers and queries, weighted by
-   tier (whole-query exact matches highest). Every list is credited to the query that
+   On Cloudflare the embedder is Workers AI's `embeddinggemma`; on Node, any
+   OpenAI-compatible endpoint. Kiwi-Bench uses the deterministic `hash` embedder, which
+   needs no model.
+5. **Fusion.** Reciprocal rank fusion (`rrf_k`, 60) across tiers and queries, weighted
+   by tier (whole-query exact matches highest), or a convex fusion of the lexical and
+   dense lists once a deployment sets `lexical_weight` from its own labels. Every list is credited to the query that
    produced it (a glossary expansion to the query that matched the term), and each
    query's own three best atoms (`QUERY_FLOOR`) are marked. Atoms of approved documents get ×1.02,
    about one place near the top (fused scores there differ by about 1.6 % a rank), so
    status breaks near ties and never outranks relevance. A
    deprecated atom is replaced by the matching section of the document that supersedes
    it, unless it was asked for by id, in which case its successor ranks just below it.
-6. **Rerank** (`kiwi-rerank`, off by default). A cross-encoder scores the agent's
-   queries against the first `top_k` fused results (10 with the local model, 20 over
-   HTTP) and reorders them; the
-   budget cut then takes the first `limit` of the new order. The model is a local ONNX
-   cross-encoder on the CPU, reading 192 tokens of query and passage (about 0.1 s per
-   passage on a laptop; one rerank at a time, and a search that would queue behind more
-   than one other keeps its fused order), or a server with the TEI or Cohere `/rerank` API. It
-   reads only atoms the policy lets it read (others keep their positions) and is
-   bounded by a timeout; on a failure or a timeout the fused order stands and the
-   response says `degraded` (tier `rerank`).
+6. **Adaptive rerank** (off by default: `rerank_top_k = 0`). The `Reranker` port (a
+   cross-encoder: Workers AI's `bge-reranker-base`, or a `/rerank` endpoint as vLLM, TEI
+   and Jina serve) scores the agent's queries against the abstracts of the first
+   `rerank_top_k` fused results and reorders them; the budget cut then takes the first
+   `limit` of the new order. It is skipped when the order is already clear (the first
+   fused score at least `rerank_margin`, 1.5, times the second's) or an exact match is on
+   top. It reads only atoms the policy lets `plugin:reranker` read (others keep their
+   positions); on a failure the fused order stands and the response says `degraded`
+   (tier `rerank`).
 7. **Budget cut.** The search keeps its `limit` for each query times the number of
    queries, in fused order, except that a query's own three best found below that cut
    take the places of the lowest kept atoms that are no query's own best: fusion
@@ -513,19 +485,15 @@ hypothetical answer), optional filters, a token budget and a limit, both for eac
    (for each query, times the number of queries) lasts. The response reports how many
    results were omitted.
 
-A retriever that fails (an embedding API that is down) does not fail the search: the
-other tiers answer, the response carries a `degraded` warning, and it is not cached.
-When nothing is in scope (an empty view, filters that match nothing) no plugin runs and
-no query is embedded.
+A tier that fails (an embedding service that is down or over quota) does not fail the
+search: the other tiers answer and the response carries a `degraded` warning. When
+nothing is in scope (an empty view, filters that match nothing) no query is embedded and
+no shard is asked.
 
-The lexical and semantic plugins run only when some query was not answered by an exact
-match, so lookups by id or term cost microseconds.
-
-**Byte-stable output.** Lists are sorted, field order is fixed and scores are rounded,
-so the same snapshot and request always produce the same bytes (with an HTTP reranker,
-as stable as its scores). The server caches
-response bytes per (pack, permitted classes, tool, request), and an agent's prompt
-cache hits when it repeats a call.
+**Byte-stable output.** Lists are sorted, field order is fixed, floats are summed in a
+fixed order and scores are rounded, so the same snapshot and request produce the same
+bytes whatever the shard layout (with a reranker, as stable as its scores), and an
+agent's prompt cache hits when it repeats a call.
 
 **Literal search lists every match.** Ranking answers "what is about this"; an audit, a
 rename or a quotation asks "where does this exact string appear", and only a complete
@@ -536,31 +504,33 @@ Unicode-aware): `{id, line, text}`, where `line` counts from 1 in the section's 
 as `kiwi_read` gives it, and `text` is the line, cut to 240 characters around the match.
 Nothing ranks or folds, and `limit` does not apply. A page is cut by the token budget (the
 read budget by default, since a page is read rather than skimmed); when it is full the
-answer carries `next`, the exact arguments of the call that lists on, with `after` naming
-the last match given (`id:line`, namespaced on a federated server). Like reading on, it is
-stateless, and an `after` that names a section the caller cannot see is refused with the
-words used for a section that does not exist. Lines are counted within sections, never in
+answer carries `next`, the exact arguments of the call that lists on, with `after` a
+sealed cursor (below) where the page stopped. A page reads at most 8,192 visible atoms, in
+the snapshot's global order, and ends with a cursor when it stops there, which bounds a
+needle of fewer than three letters (trigrams skip atoms only from three on). A cursor
+that does not open for the caller is refused with the words used for a section that does
+not exist. Lines are counted within sections, never in
 the source file: a file line would tell a caller how much hidden text precedes a visible
 section.
 
-**Navigation without an index.** With no plugin, `kiwi_map` returns the L0/L1 tree of a
-scope within a budget and `kiwi_read` opens atoms, the way a person reads a table of
-contents. This mode is the baseline every plugin is measured against.
+**Navigation without an index.** `kiwi_map` returns the L0/L1 tree of a scope within a
+budget and `kiwi_read` opens atoms, the way a person reads a table of contents. This mode,
+`navigation` in Kiwi-Bench, is the baseline every retrieval tier is measured against.
 
 ## Budgets
 
 Every answer is cut to a token budget, counted with cl100k. A request may name its own
-(`budget`, at least 50); when it names none, the corpus's `kiwi.toml` default applies,
+(`budget`, at least 50); when it names none, the corpus's `[retrieval]` default applies,
 and when that names none, the constant in `kiwi-engine/src/query/config.rs`. No answer exceeds
 `MAX_BUDGET`, 32,000 tokens. The defaults are sized for agents doing long research, and
 the tool descriptions state them, so a model knows it can ask for more:
 
 | Tool | Default | Why |
 | --- | --- | --- |
-| `kiwi_map` | 4,000 tokens (`map.budget`) | The titles of about 150 documents: one call orients in a corpus or a folder |
-| `kiwi_search` | 1,000 tokens and 10 results for each query (`search.budget`, `search.limit`) | Ten results with their abstracts per query; a search of five queries is as deep as five searches |
+| `kiwi_map` | 4,000 tokens (`map_budget`) | The titles of about 150 documents: one call orients in a corpus or a folder |
+| `kiwi_search` | 1,000 tokens and 10 results for each query (`search_budget`, `search_limit`) | Ten results with their abstracts per query; a search of five queries is as deep as five searches |
 | `kiwi_search` with `literal` | the `kiwi_read` default for each page | Every match is listed; a page holds a few hundred lines, and `next` lists on |
-| `kiwi_read` | 12,000 tokens of text (`read.budget`) | A few long documents whole, under the 25,000-token ceiling Claude Code puts on a tool's output by default |
+| `kiwi_read` | 12,000 tokens of text (`read_budget`) | A few long documents whole, under the 25,000-token ceiling Claude Code puts on a tool's output by default |
 
 **Reads are whole and never cut silently.** At L2, an id is read with everything under
 it: a document with all its sections, a section with its subsections (and the parts a
@@ -571,75 +541,77 @@ of an answer always is, whatever its size, so reading on always progresses. When
 budget runs out the answer carries `more`: how many sections and tokens were left out,
 `left_out` (the highest sections left out, each readable whole by its id, then the ids
 not reached), and `next`, the exact arguments of the `kiwi_read` that reads on (the
-same ids from the one cut, and `after`, the last section given). Reading on is
-stateless: `after` names a section, so it needs no cursor and stays valid as long as
-that section exists. An answer without `more` is whole. The `kiwi://atom` resource
-stays one atom: a citation names exactly one section.
+same ids from the one cut, and `after`, a cursor naming where it stopped). An answer
+without `more` is whole. The `kiwi://atom` resource stays one atom: a citation names
+exactly one section.
+
+**Cursors are sealed.** A cursor leaves the engine as a plain payload; the server seals
+it (AES-256-GCM under a key derived with HKDF from the deployment's cursor secret, `kc1.`
+and base64url) with the principal, the client and every corpus of the call with the
+manifest it read as additional data. A cursor that does not open (another principal,
+client, corpus set or snapshot, a changed byte, a plain payload) stands for no section,
+so the engine refuses it exactly as it refuses a cursor naming nothing: a caller can
+neither forge a position in text it cannot see nor carry one into another snapshot.
+Reading on still needs no server state.
+
+**Pinned citations.** `kiwi://atom/{id}@{rev}` needs the id to name an atom of the current
+snapshot in the caller's view, and returns the same atom's text at the pinned snapshot
+only when the caller may read the chain it had then, under the current policy, and none
+of its paragraphs (blocks between blank lines, compared by BLAKE3 through the paragraph
+index) is held now only by atoms hidden from the caller. A section narrowed or deleted
+since is not reopened by an old citation, one opened since does not reveal what it said
+while it was narrower, and text moved under a narrower declaration is not read through its
+old place. `rev` is a full commit or at least seven hex digits naming one, resolved to the
+newest snapshot published for it along the served lineage (since the last re-root, so a
+commit a force-push left is never cited); others are reported as not available.
 
 ## Federation
 
-`kiwi serve kb-a kb-b …` serves several corpora from one server. Each keeps its own
-namespace (`namespace` in its `kiwi.toml`; they must differ), pack, policy,
-principals, hidden mode, audit log and feedback. `--packs <dir>` and `--state <dir>`
-then name parent directories with one directory per namespace (`<dir>/<namespace>`),
-and with `--follow` each store is followed on its own, so each corpus can be rebuilt
-on its own schedule. In answers every id is qualified
-(`acme:adr/adr-005-idempotency-keys#decision`); inputs may be qualified or bare, and a
-bare id must name an atom the caller can see in exactly one corpus.
+A server answers its knowledge repository's corpus together with every record corpus its
+governance declares (`[records.<corpus>]`) that has published a snapshot, in one call. In
+a federated answer every id is qualified with its corpus's namespace
+(`acme:adr/adr-005-idempotency-keys#decision`; a record corpus's namespace is its name);
+inputs may be qualified or bare, and a bare id must name an atom the caller can see in
+exactly one corpus. Record corpora share the repository's governance, so one policy and
+one directory judge every corpus of the call, and a record corpus built under another
+governance stamp is not read at all.
 
-- **Search** ranks each corpus inside the caller's view of that corpus (BM25
-  statistics included), merges the rankings by fused score, reranks the merged top
-  with the first corpus's reranker (each atom only if its own corpus's policy lets the
-  reranker read it), keeps each query's own best, and cuts to one budget. The first
-  corpus's search settings apply.
-- **Map** without a scope lists one node per corpus the caller can read (`acme:`),
-  each with an equal share of the budget; `acme:` or `acme:product/` maps one corpus.
-- **Read, trace, the atom resource** resolve each id in its corpus; a trace stays
-  inside it, and a read spends one budget (the first corpus's) over every corpus. Citations name the corpus's own snapshot; responses carry `snapshot` (an
-  id over the corpora the caller can read) and `snapshots` (one per such corpus).
-- **The atom resource** (`kiwi://atom/{id}@{rev}`, one corpus or several) needs the id
-  to name an atom of the current pack in the caller's view, and returns the same atom's
-  text at the pinned snapshot only when the caller may read the chain it had then,
-  under the current policy, and none of its paragraphs (blocks between blank lines,
-  compared by BLAKE3) is held now only by atoms hidden from the caller. A section
-  narrowed or deleted since is not reopened by an old citation, one opened since does
-  not reveal what it said while it was narrower, and text moved under a narrower
-  declaration is not read through its old place. `rev` is a full snapshot id or at
-  least seven hex digits of one (after `dir:`), and only snapshots of the served
-  source's lineage are served: on a server of a commit, its ancestors, never another
-  branch or a directory snapshot; on a server of a directory, its directory snapshots.
-  Others, and snapshots whose pack was pruned, are reported as not available.
-- **Propose** names one corpus with `namespace`; **feedback** is recorded in the
-  corpus of its ids.
+- **Search** ranks every corpus inside the caller's view of it (BM25 statistics
+  included), in the same rounds, merges the rankings by fused score, keeps each query's
+  own best, and cuts to one budget; `filters.namespace` narrows the corpora. The first
+  corpus the caller can see sets the answer's settings.
+- **Map** asks every corpus's levels in the same rounds; **read, trace, literal pages and
+  the atom resource** resolve each id in its corpus, and a trace stays inside it.
+- Responses carry `snapshot` (an id over the corpora the caller can see, `fed-…`) and
+  `snapshots` (each such corpus's own); a citation names its corpus's snapshot.
+- **Propose** changes the knowledge repository only; records are written through the
+  ingest API.
 
 A corpus the caller can see nothing of contributes nothing, is not listed in
-`snapshots` or the map, and answers exactly like a namespace that does not exist.
-Every corpus a call consults appends its own audit record, with its own atoms by their
-corpus-local ids; the call's status, tokens, latency, result count and budget are the
-same on each, so a call is counted once per corpus. A call refused or failed before any
-corpus answered is recorded in every corpus. When the record of a corpus
-the caller can see nothing of cannot be written, the call is answered all the same and
-the failure goes to the operator's log: a hidden corpus's state never shows in an
-answer. Internal failures in general (I/O, a corrupt pack, a tool's output) reach an
-MCP client only as `internal error (reference <id>)`; the details, under that
-reference, go to the server's standard error. The federation leak test
-(`crates/kiwi-cli/tests/federation.rs`) rewrites both corpora without what each
+`snapshots` or the map, and answers exactly like a namespace that does not exist. The
+call's audit record carries each corpus's sections, withheld matches and `degraded`, and
+each record corpus keeps the call in its own audit chain too. Internal failures reach an
+MCP client only as `Kiwi could not answer (reference <id>)`; the details stay with the
+deployment under that reference. The federation leak test
+(`crates/kiwi-engine/tests/federation.rs`) builds both corpora again without what each
 principal may not see and requires every federated answer to stay the same.
 
 ## Writes through Git
 
-Agents never write to the main branch. `kiwi_propose` (`kiwi-compiler/src/propose.rs`)
-takes 1 to 20 changes, each one of:
+Agents never write to the main branch. `kiwi_propose` (planned by
+`kiwi-engine/src/propose.rs`, written by the server's `builds/proposals.ts`) takes 1 to 20
+changes, each one of:
 
 - a new body for one section (its heading line, anchor and attributes are kept);
 - frontmatter keys to set on a document;
 - a whole file to create or replace, or a file to delete.
 
-It commits them on a new branch on top of the commit the server serves (a server of the
-working files, `--worktree` or a `--watch` rebuild of them, takes no proposals),
-without touching the work tree, lints the proposed corpus, and opens a pull request
-(`forge = "github"`, through the `gh` CLI) or records a local proposal. The commit
-carries a `Proposed-by: <user> via <agent>` trailer.
+It needs the `kiwi:propose` scope and a deployment with a forge (Kiwi Connect or its own
+GitHub App). The engine decides the change on the served snapshot and lints the proposed
+corpus; the server then writes it through GitHub's Git Data API (blobs, a tree on the base
+commit's, a commit, a branch `kiwi/<principal>/<call>`) and opens a pull request into the
+served branch. The commit carries a `Proposed-by: <name> <principal>` trailer. A retry of
+the same call finds the branch and pull request it opened before creating anything.
 
 **What the caller is told is a function of the request and of the caller's view
 alone**: accepted or refused, every message, compile errors with their text, lint
@@ -683,26 +655,19 @@ hidden document, deletes hidden sections, clashes in case with a hidden path or 
 a hidden id, the proposal still opens exactly as answered, but its record says
 `owner_review`, its commit and pull request say that an owner must review it (with no
 hidden title, id or text, since the author may read them), and the conflict goes to
-the audit log's `note`. A file whose path runs into any entry of the base commit's
+the call's `note`, which stays with the corpus coordinator. A file whose path runs into any entry of the base commit's
 tree under the corpus that the caller's view does not hold (a hidden document, a
 directory of them, a file Kiwi does not read such as a spreadsheet, a symbolic link, a
-submodule) is left out of the commit, so it never replaces that entry. On GitHub, such
-a pull request is created as a draft with the label `kiwi:owner-review` in one
-`gh pr create` call (the label is created first if missing), so it is never open for
-merging without them. The reviews of the owners of the files in conflict (frontmatter
-`owner:`, else `KIWIOWNERS`) are then requested one by one, never in the create call,
-which `gh` would fail after making the pull request: an owner written `@user` or
-`@org/team` is that GitHub user or team, any other owner (an e-mail address) is
-recorded as not requested. After any failed create, the branch's pull request is
-looked up before anything is retried, so none is made twice. Where drafts are not
-available (a private repository on GitHub's free plan), the pull request is created
-like any other and then labelled, and owner review rests on the label and branch
-protection alone. The pull request opens whenever a plain one would, so what the
-author is told never changes; branch protection has to make the label count (see
-[configuration.md](configuration.md)).
-Finally, after the commit's tree is written, Kiwi compares it with the base: a commit
-that would change any path the plan does not name fails closed. A proposal compiles
-only the documents it changes, through the build's compile cache.
+submodule) is left out of the commit, so it never replaces that entry. Such a pull
+request is opened as a draft and labelled `kiwi:owner-review`, so it is not ready to
+merge without them. The reviews of the owners of the files in conflict (frontmatter
+`owner:`, else `KIWIOWNERS`) are then requested one by one: an owner written `@user` or
+`@org/team` is that GitHub user or team, and any other owner (an e-mail address), like a
+label or request GitHub refuses, is named in the answer's `note` as not applied. Branch
+protection has to make review count (see [configuration.md](configuration.md)). Before the
+branch is created, Kiwi compares the commit with the base: a commit that would change any
+path the plan does not name fails closed. A proposal compiles only the documents it
+changes, through the build's compile cache.
 
 Built-in lint rules (`kiwi-lint`): `broken-link`, `broken-reference`, `missing-owner`
 (no frontmatter `owner:` and no `KIWIOWNERS` `owner=`), `missing-summary`, `review-overdue`, `conflicting-decisions`,
@@ -717,69 +682,44 @@ glossary and through the findings' own keys; `review-overdue` rescans the docume
 `review_by` dates, which the manifest holds, at every snapshot. Lint never blocks
 publishing; `kiwi lint` and `kiwi check` exit with 1 on errors.
 
-`kiwi_feedback` records `useful`, `wrong` or `missing` verdicts. `missing` verdicts and
-searches that nothing answered form the knowledge-gap queue (`kiwi gaps`), so writers
-see where agents found nothing. A query tells what its asker was reading, so
-`kiwi gaps --principal <writer>` shows only the queries of callers whose view when
-they asked (each record keeps the access chains its asker could read) the writer may
-read entirely now, and counts the others; a record that kept no view is shown only to
-a writer who may read the whole pack. The feedback file is bounded: past 8 MiB its oldest
-records are dropped down to about half that.
+`kiwi_feedback` records `useful`, `wrong` or `missing` verdicts, with the query, the ids
+and the snapshot, in the corpus coordinator, once per call. `missing` and `wrong` verdicts,
+and ranked searches nothing answered, become **knowledge gaps**: one per query (folded to
+NFC, lower case and single spaces), counted by kind, so writers see where agents found
+nothing. A query tells what its asker was reading, so each gap keeps the union of its
+askers' views, and `kiwi_admin gaps` shows a gap only to an admin who may read every class
+of it, counting the others as withheld. Neither feedback nor gaps is ever sent to a
+telemetry destination.
 
-## The plugin model
+## Embeddings and rerank
 
-Plugins implement the traits in `kiwi-core/src/plugin.rs`:
+Models are optional, and each sits behind a port of the server:
 
-| Trait | Runs at | Role |
-| --- | --- | --- |
-| `Indexer` | build | Writes one pack segment keyed by atom uid; receives its previous segment to reuse work by atom hash |
-| `Retriever` | query | Ranks candidates for a query; must never return or be influenced by atoms outside the scope it is given |
-| `Reranker` | query | Scores the top results' passages against the queries; receives only atoms in the view that the policy lets it read |
-| `Enricher` | build | Derives text for an atom, such as an L1 abstract |
-| `Lint` | build / CI | Returns findings with a severity |
-| `Exporter` | on demand | Writes the visible part of a pack (`llms.txt`, JSONL) |
-| `AuditSink` | runtime | Receives every audit record as one JSON line, through a bounded queue |
+| Port | Cloudflare | Node | Without it |
+| --- | --- | --- | --- |
+| `Embedder` | Workers AI, `@cf/google/embeddinggemma-2` at 256 dimensions | an OpenAI-compatible `/embeddings` endpoint (`KIWI_EMBED_URL`) | answers are lexical |
+| `Reranker` | Workers AI, `@cf/baai/bge-reranker-base` | a `/rerank` endpoint as vLLM, TEI and Jina serve (`KIWI_RERANK_URL`) | the fused order stands |
 
-**First-party plugins** are compiled in behind cargo features of the `kiwi` binary,
-so they cost nothing at runtime when off: `bm25`, `vec` (with the `hash` embedder),
-`openai` (embeddings over HTTP), `fastembed` (local ONNX models for embeddings and
-reranking), `rerank` (cross-encoder reranking over HTTP), `wasm` and `http`; all on by
-default. Adding or removing an indexer touches only its own segment.
+**Models are principals.** The embedder is the policy's principal `plugin:embedder` and
+the reranker `plugin:reranker`, with the client `plugin` and the channel `network` (or
+`local` for a model on the same machine): an atom is sent to a model only when its whole
+access chain is one that principal may read. Atoms of other classes get no vector and
+are searched lexically; the reranker leaves them where fusion put them. Every snapshot's
+manifest records the embedder (name, model, dimensions, network) and the classes it was
+allowed, so a change of policy or model re-embeds exactly the documents it affects.
 
-Outbound HTTP (`kiwi-http`, shared by the embedder, the reranker and the audit sink)
-accepts `https` endpoints, or `http` on a loopback address only, refuses credentials
-and query strings in URLs, reads secrets from environment variables named in the
-configuration, follows no redirects, and honours `HTTPS_PROXY` / `NO_PROXY` except for
-loopback endpoints, which it always reaches directly. The configuration may name only
-variables the operator lists in `KIWI_SECRET_ENV`, and never the server's own HS256
-token secret (reserved before any corpus opens, and refused even when listed), so
-whoever can change `kiwi.toml` cannot send the server's other secrets to an endpoint of
-their choosing.
-
-**Third-party plugins** are WebAssembly components (`kiwi-wasm`) that export the
-`kiwi:plugin` world ([`wit/plugin.wit`](../crates/kiwi-wasm/wit/plugin.wit)): `name`,
-`capabilities`, `lint` and `summarize`. Each is configured as
-`{ name = "…", path = "…" }`, and that name, not the one the component reports, is the
-principal `plugin:<name>` the policy governs it as (a component cannot pick the name of
-a plugin the policy trusts more; the names of compiled-in plugins are refused). They import nothing, so they have no file
-system, clock or network. Each call runs in a fresh wasmtime store with a fuel budget
-and a 256 MB memory cap.
-
-**Capability manifests.** A plugin declares what it reads (`content`, `labels`) and
-which hosts it would reach (`network`). The policy governs the plugins that are handed
-atoms outside the caller's view: each is evaluated as the principal `plugin:<name>`,
-on the channel `network` when it declares network access and `local` otherwise, and
-receives only the atoms whose whole access chain that principal may read. That covers
-indexers that reach the network (an embeddings API: the other atoms reach it withheld,
-with no text, id or hash), rerankers, and WebAssembly enrichers and lint plugins.
-Local indexers (BM25, a local embedding model) index every atom: what they write stays
-in the pack, and every query reads it only inside the caller's view. Labels are passed
-only when declared.
+**Quota is a signal, not a failure.** Workers AI's allowance is per account: queries and
+background embedding take separate lanes, the background lane is throttled first through
+one `AiGateDO`, and a quota or capacity error makes a query answer lexically with
+`degraded` and a build count the vectors it lacks, which a later backfill supplies from
+the segments without compiling. With a data jurisdiction, Workers AI is off unless the
+deployment turns it on, so no text reaches a model outside it.
 
 ## MCP tools
 
-Kiwi serves six tools, deliberately few: every tool definition costs tokens in the
-agent's context, and fewer tools are chosen correctly more often.
+Kiwi serves seven tools to every caller and an eighth to admins, deliberately few: every
+tool definition costs tokens in the agent's context, and fewer tools are chosen correctly
+more often.
 
 | Tool | Main input | Returns |
 | --- | --- | --- |
@@ -787,81 +727,63 @@ agent's context, and fewer tools are chosen correctly more often.
 | `kiwi_search` | `queries[]`, `filters`, `budget`, `limit`; or `literal`, `ignore_case`, `filters`, `budget`, `after` | Ranked atoms at L1 or L0, why they matched, their status; every query answered. With `literal`: every line that contains the exact string, page by page |
 | `kiwi_read` | `ids[]`, `level`, `context`, `budget`, `after` | Whole documents or sections at L2 (or L0/L1), typed links, optional parent, siblings and children; `more` when the budget cut it |
 | `kiwi_trace` | `id`, `relation`, `direction`, `depth` | A walk of the typed graph |
-| `kiwi_propose` | `changes[]`, `rationale`, `title` | The branch and pull request, whether review is needed, lint findings |
-| `kiwi_feedback` | `query`, `ids`, `verdict` | Records the verdict; `missing` feeds the knowledge-gap queue |
+| `kiwi_propose` | `changes[]`, `rationale`, `title` | The pull request, whether review is needed, lint findings |
+| `kiwi_feedback` | `query`, `ids`, `verdict`, `note` | Records the verdict; `missing` and `wrong` become knowledge gaps |
+| `kiwi_token` | `action` (`issue`, `list`, `revoke`), `scopes`, `expires_in_days`, `client` | The caller's own Kiwi tokens |
+| `kiwi_admin` | `action` | Admins through a client listed with `admin: true`: status, agent tokens, deny and allow, telemetry pause, resume and replay, client registration, Connect's audit, cursor key rotation, knowledge gaps |
 
 Every response carries `snapshot`, and when relevant `warnings` (overdue review,
-unapproved, deprecated or redirected atoms) and, in stub mode, `redacted`. The resource
-template `kiwi://atom/{id}@{rev}` returns one atom at a pinned snapshot, for citations
-that do not move.
+unapproved, deprecated or redirected atoms, a degraded tier) and, in stub mode,
+`redacted`. The resource template `kiwi://atom/{id}@{rev}` returns one atom at a pinned
+snapshot, for citations that do not move.
 
 ## Defaults
 
 | Question | Default |
 | --- | --- |
-| How hidden content is shown | `invisible`; `stub` is a configuration option |
-| Corpus scope | one repository, one pack, one namespace; a server federates several |
-| BM25 statistics | `strict` (over the caller's view) |
-| L1 abstracts | frontmatter `summary`, else the first sentence; enrichers are off |
-| Reranking | off; when on, within 2 s: the top 10 locally (`jina-reranker-v2-base-multilingual`), the top 20 over HTTP |
-| Embeddings (when `vec` is on) | local `fastembed`, `multilingual-e5-small`, 384 dimensions, 1 bit per dimension, int8 re-scoring |
-| Audit | the local hash-chained log; no sink; requests not recorded (`audit.record_requests`) |
-| Agents not in `principals.yaml` | no labels (`default_agent`) |
-| Packs kept | 10, the current one included (`packs.keep`) |
+| How hidden content is shown | `invisible`; `stub` with `retrieval.hidden` |
+| Corpus scope | one knowledge repository, federated with the record corpora its governance declares |
+| BM25 statistics | over the caller's view, always |
+| L1 abstracts | frontmatter `summary`, else the first sentence |
+| Embeddings | Workers AI on Cloudflare; on Node, none unless `KIWI_EMBED_URL` names an endpoint |
+| Reranking | off (`rerank_top_k = 0`); when on, skipped on a clear margin (`rerank_margin`, 1.5) |
+| Audit | every call, archived as NDJSON in the blob store; requests not recorded (`telemetry.record_requests`); no destination until `kiwi.toml` names one |
+| Clients not in `principals.yaml` | refused at `/authorize`; a credential naming no listed client gets `default_client`, no labels unless set |
+| Shards | 1 (`KIWI_SHARDS`, up to 64) |
 | Answer budgets | map 4,000 tokens; search 1,000 tokens and 10 results for each query; read 12,000 tokens; at most 32,000 |
 | HTTP sessions | none: stateless, every request answered on its own |
 | Token counting | cl100k via `tiktoken-rs`, used to fit budgets |
 
 ## Results
 
-The benchmark suite, `bench/run.sh`, runs `kiwi bench` on fixed corpora (the example
-corpus, a 10,000-record catalogue generated with seed 7, a 100,000-atom synthetic
-corpus) and measures search quality per mode, latency percentiles of the planner call
-(in-process, without the MCP transport, the pack in the page cache), build times, pack
-sizes and reloads. It takes a few minutes, is separate from `cargo test`, and fails
-when a suite falls behind its baseline in `bench/baselines/` by more than the
-tolerances written there; CI runs it on every release and nightly. `bench/run.sh
---models` adds the runs with embedding and rerank models, which need a `kiwi` built
-with `fastembed`.
+The benchmark suite, `bench/run.sh`, runs `kiwi bench` (the native CLI) on fixed corpora:
+the example corpus, a 10,000-record catalogue generated with seed 7, and synthetic
+corpora of 100,000 and 250,000 atoms. It measures search quality per mode, leaks per
+principal, and latency, bytes read and shard memory per tool, with the coordinator and
+the shards in one process (no MCP transport, no network to the blob store). It takes a
+few minutes, is separate from `cargo test`, and fails when a suite falls behind its
+baseline in `bench/baselines/` by more than the tolerances written there; CI runs it on
+every release.
 
-Latencies and build times below were measured with `bench/run.sh` on an **AMD Ryzen 5
-5600G (6 cores, 12 threads, 27 GB), Ubuntu 22.04.5**, release build of the Linux
-feature set, while other work ran on the machine; quality figures are the same on
-every machine. *recall@k* is the share of a question's answer atoms among the first
-k results; *MRR* the mean reciprocal rank of the first answer among the first ten;
-*tokens / question* the search with its default budget (or `kiwi_map` for navigation)
-plus `kiwi_read` of the top three results at L2, each with its subsections, counted with cl100k on the exact JSON returned (for grep, the
-three files with the most query-term hits, read whole).
+The figures below were measured with `bench/run.sh` on an **Apple M1 (8 cores, 16 GB),
+macOS 26.6**, with a release build of `kiwi-cli`; quality figures are the same on every
+machine. *recall@k* is the share of a question's answer atoms among the first k results;
+*MRR* the mean reciprocal rank of the first answer among the first ten; *tokens /
+question* the search with its default budget (or `kiwi_map` for navigation) plus
+`kiwi_read` of the top three results, counted with cl100k on the exact JSON returned.
 
-**Example corpus** (`fixtures/acme-kb`): 146 atoms, 44 answerable questions and 4 whose
-answers are hidden from the asker, 7 principal and agent pairs. Vectors from the
-`hash` embedder, which needs no model and is not semantic: it is the suite's
-deterministic stand-in for a model.
+**Example corpus** (`fixtures/acme-kb`): 146 atoms, 48 questions (some of whose answers
+are hidden from the asker), 7 principal and client pairs. Vectors come from the `hash`
+embedder, which needs no model and is not semantic: it is the suite's deterministic
+stand-in for a model, so `bm25+vec` measures the dense machinery, not a model's quality.
 
 | Mode | recall@5 | recall@10 | MRR | tokens / question | p50 | p95 | p99 | leaks |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| grep + read 3 files (document level) | 0.989 | 1.000 | 0.828 | 3,722 | 0.53 ms | 0.80 ms | 0.86 ms | 5 |
-| navigation (no index) | 0.621 | 0.621 | 0.491 | 7,135 | 0.029 ms | 0.032 ms | 0.038 ms | 0 |
-| bm25 | 0.848 | 0.947 | 0.677 | 2,980 | 0.049 ms | 0.091 ms | 0.100 ms | 0 |
-| bm25 + vec (`hash`) | 0.773 | 0.856 | 0.689 | 2,987 | 0.15 ms | 0.20 ms | 0.21 ms | 0 |
+| navigation (no index) | 0.621 | 0.621 | 0.491 | 7,146 | 1.13 ms | 1.18 ms | 1.24 ms | 0 |
+| bm25 | 0.848 | 0.936 | 0.678 | 2,994 | 0.61 ms | 0.98 ms | 1.04 ms | 0 |
+| bm25 + vec (`hash`) | 0.871 | 0.913 | 0.727 | 3,093 | 1.77 ms | 2.17 ms | 2.24 ms | 0 |
 
-With models (`bench/run.sh --models`, vectors from `multilingual-e5-small`, the local
-cross-encoder `jina-reranker-v2-base-multilingual` reading 192 tokens of each passage):
-
-| Mode | recall@5 | recall@10 | MRR |
-| --- | ---: | ---: | ---: |
-| bm25 + vec | 0.917 | 0.936 | 0.743 |
-| + rerank of the top 10 (default) | 0.902 | 0.936 | 0.917 |
-| + rerank of the top 20 | 0.932 | 0.966 | 0.909 |
-
-The model modes cost what the models cost on the CPU: a query embedding takes a few
-milliseconds, and the cross-encoder about 0.1 s per passage on a laptop, which is why
-rerank is off by default and, on a GPU server, best used through the HTTP backend
-(TEI, vLLM, Infinity, or a hosted API) with a larger `top_k`. *leaks*: hidden answers
-returned to someone who may not see them (grep has no permissions); the leak suite
-checked 555 responses of every tool for the 7 pairs, with 0 violations. Builds: full
-162 ms, one file changed 52 ms (5 atoms compiled), no change 45 ms (0 compiled, pack
-not rewritten); pack 0.31 MB; reload (policy, pack and retrievers swapped in) 0.45 ms.
+*leaks*: hidden answers returned to someone who may not see them. Full build 72 ms.
 
 **Catalogue** (`bench/catalogue.py`): 10,000 one-record documents of a marketplace's
 services and proposals, in Vietnamese, each a title, a group, a status, tags, a
@@ -870,30 +792,35 @@ cluster: a record and one or two rewordings of it by other creators, searched wi
 third wording, a third of the time typed without diacritics. It measures duplicate
 detection among many short, similar records.
 
-| Mode | recall@5 | recall@10 | MRR | p50 | p95 | p99 |
+| Mode | recall@5 | recall@10 | MRR | tokens / question | p50 | p95 | p99 | leaks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| navigation | 0.254 | 0.254 | 0.411 | 9,408 | 2.23 ms | 2.39 ms | 2.48 ms | 0 |
+| bm25 | 0.530 | 0.564 | 0.753 | 1,559 | 1.10 ms | 1.65 ms | 1.93 ms | 0 |
+| bm25 + vec (`hash`) | 0.336 | 0.492 | 0.516 | 1,561 | 2.46 ms | 4.18 ms | 8.27 ms | 0 |
+
+A rewording that shares no word with the query (`làm MC` for `dẫn chương trình`) is out
+of reach of any lexical method, which bounds recall here; the `hash` embedder only adds
+noise to such records. Full build 1.8 s.
+
+**Scale**: synthetic documents of twenty sections drawn from a fixed vocabulary with a
+Zipf-like distribution, every tenth document confidential, on one shard; 50 timed calls
+per tool. *Bytes read* is what the shard read from its segments per call.
+
+| Tool | 100,000 atoms: p50 | p95 | bytes read | 250,000 atoms: p50 | p95 | bytes read |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| grep + read 3 files | 0.616 | 0.680 | 0.799 | 9.0 ms | 13.2 ms | 14.4 ms |
-| bm25 | 0.543 | 0.576 | 0.752 | 0.11 ms | 0.21 ms | 0.27 ms |
-| bm25 + vec (`hash`) | 0.364 | 0.531 | 0.491 | 0.27 ms | 0.42 ms | 0.49 ms |
+| exact lookup | 0.09 ms | 0.14 ms | 0.47 MB | 0.13 ms | 0.16 ms | 0.55 MB |
+| map | 0.09 ms | 0.10 ms | 0.08 MB | 0.09 ms | 0.10 ms | 0.07 MB |
+| read | 0.21 ms | 0.25 ms | 0.60 MB | 0.23 ms | 0.26 ms | 0.70 MB |
+| trace | 0.07 ms | 0.08 ms | 0.004 MB | 0.07 ms | 0.08 ms | 0 |
+| search (lexical) | 13.9 ms | 17.3 ms | 8.2 MB | 36.2 ms | 46.1 ms | 14.7 MB |
+| search (hybrid) | 19.2 ms | 23.2 ms | 21.1 MB | 48.5 ms | 58.5 ms | 40.4 MB |
+| literal page | 23.1 ms | 58.5 ms | 17.1 MB | 46.5 ms | 115.9 ms | 20.0 MB |
 
-A rewording that shares no word with the query (`làm MC` for `dẫn chương trình`) is
-out of reach of any lexical method, which bounds recall here; grep ranks by the count
-of query words a whole file holds, summary and tags included, which suits records of
-one line. Builds: full 1.9 s, one file changed 0.38 s, no change 0.38 s; pack 15.2 MB;
-reload 15 ms.
-
-**Scale**: 100,000 synthetic atoms (5,000 documents of 20 sections, 10 % confidential;
-the caller sees 90,000), BM25 and the `hash` embedder, 20 timed repetitions:
-
-| | p50 | p95 | p99 |
-| --- | ---: | ---: | ---: |
-| Exact lookup by id | 0.004 ms | 0.007 ms | 0.027 ms |
-| Structural filter | 0.029 ms | 0.045 ms | 0.095 ms |
-| BM25 search | 1.52 ms | 2.02 ms | 2.39 ms |
-| Vector search (`hash`) | 0.89 ms | 0.99 ms | 1.14 ms |
-
-Full build 14.4 s, rebuild after changing one file 1.7 s, cold start in-process 27 ms,
-pack 157.7 MB.
+At 100,000 atoms: segments 176.5 MB, full build 21.4 s, a shard opens in 4.1 ms, a
+cold search takes 8.7 ms, and a shard's heap peaks at 15.2 MiB; at 250,000 atoms:
+441.3 MB, 55.7 s, 12.4 ms, 23.1 ms and 17.3 MiB, within the 20 MiB a shard may hold.
+Past that size a corpus spreads over more shards (`KIWI_SHARDS`), whose answers are the
+same.
 
 **Build cost** (`cargo bench -p kiwi-engine --bench build`, Apple M1, 8 cores): a
 synthetic corpus of documents of 10 sections that link to and mention each other, one

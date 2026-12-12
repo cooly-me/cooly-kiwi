@@ -283,6 +283,27 @@ describe("kiwi upgrade", () => {
     ]);
   });
 
+  it("records a pre-release copy's own tag as its base", async () => {
+    const io = new FakeIo();
+    io.routes = [latest];
+    // A release commit carries its full version, so a copy of a pre-release's files names it.
+    io.files.set("/work/host/packages/cli/package.json", '{ "version": "0.3.0-rc.2" }');
+    git(io, {
+      "rev-parse --is-inside-work-tree": { stdout: "true\n" },
+      "merge-base HEAD": { code: 1 },
+      "rev-parse --abbrev-ref": { stdout: "main\n" },
+      "rev-parse HEAD": { stdout: "abc123\n" },
+      "log --oneline --no-merges refs/tags/v0.3.0-rc.2..refs/tags/v0.4.0": { stdout: "" },
+    });
+    expect(await cli(io, ["upgrade", "--allow-unrelated-histories"])).toBe(0);
+    const commands = io.runs.map((run) => run.args.join(" "));
+    expect(commands).toContain(
+      "fetch --no-tags https://github.com/cooly-me/cooly-kiwi.git +refs/tags/v0.3.0-rc.2:refs/tags/v0.3.0-rc.2",
+    );
+    const recorded = commands.find((command) => command.startsWith("merge -s ours"));
+    expect(recorded).toContain("refs/tags/v0.3.0-rc.2");
+  });
+
   it("goes back to the branch it started from when git cannot merge", async () => {
     const io = new FakeIo();
     git(io, {

@@ -327,10 +327,35 @@ export class ShardQueries implements QueryOrchestrator {
     return this.#answer(
       scope,
       "resource",
-      { uri: `kiwi://atom/${args.id}@${args.rev}` },
+      { uri: `kiwi://atom/${encodeURIComponent(args.id)}@${args.rev}` },
       undefined,
       { rev: args.rev, id: args.id },
     );
+  }
+
+  async viewClasses(scope: CallScope): Promise<readonly string[]> {
+    const corpora = await scope.corpora();
+    const entries: SnapshotEntry[] = [];
+    try {
+      for (const corpus of corpora) {
+        entries.push(
+          await this.#snapshots.acquire(corpus.snapshot.pointer.manifest, () =>
+            corpus.snapshot.manifest(),
+          ),
+        );
+      }
+      const classes = new Set<string>();
+      corpora.forEach((corpus, index) => {
+        for (const id of this.#prepare(scope, corpora, entries, corpus, index).view.classes) {
+          classes.add(id);
+        }
+      });
+      return [...classes].sort();
+    } finally {
+      for (const entry of entries) {
+        this.#snapshots.release(entry);
+      }
+    }
   }
 
   get #pluginsNow(): QueryPlugins {

@@ -74,7 +74,13 @@ Kiwi runs as one Cloudflare Worker, or as one Node process on a machine of your 
 2. **Install the GitHub App.** Install [Cooly Kiwi](https://github.com/apps/cooly-kiwi) on
    the repository that holds your knowledge base, and protect its `main` branch.
 3. **Connect.** In a clone of your copy (`pnpm install`, signed in with `npx wrangler
-   login`), `npx @cooly/kiwi connect --origin https://<your deployment>` proves, with
+   login`), run the operator CLI that every release attaches:
+
+   ```sh
+   npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin https://<your deployment>
+   ```
+
+   `kiwi` below means that command (`pnpm kiwi` in the clone does the same). It proves, with
    GitHub's device flow, that you administer the installation, gives the Worker its key,
    waits until the deployment serves it, and registers your deployment's origin and
    public key with [Kiwi Connect](apps/connect/README.md). Connect relays GitHub's signals
@@ -84,7 +90,7 @@ Kiwi runs as one Cloudflare Worker, or as one Node process on a machine of your 
 4. **Connect your agents** to `https://<your deployment>/mcp` ([below](#connect-an-agent)).
 
 [docs/deploy.md](docs/deploy.md) goes through each step: what the button provisions and
-what stays manual, a custom domain, data jurisdiction, upgrades (`npx @cooly/kiwi
+what stays manual, a custom domain, data jurisdiction, upgrades (`kiwi
 upgrade`), and a GitHub App of your own instead of Connect.
 
 ## Self-host with Node
@@ -95,13 +101,13 @@ bucket. Build the container, or run it from the operator CLI:
 
 ```sh
 docker build -t kiwi . && docker run -p 8787:8787 -v kiwi-data:/data --env-file kiwi.env kiwi
-npx @cooly/kiwi serve --env-file kiwi.env --port 8787
+npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz serve --env-file kiwi.env --port 8787
 ```
 
 It reads its configuration from the environment
 ([`deploy/node/kiwi.env.example`](deploy/node/kiwi.env.example) lists it: the origin, the
 data directory or S3 bucket, the forge) and its secrets from files under the data directory
-(`npx @cooly/kiwi secret set` writes them), serves HTTP behind your TLS proxy,
+(`kiwi secret set` writes them), serves HTTP behind your TLS proxy,
 or serves one person's session over stdio (`--stdio --principal <id>`). Embeddings and
 rerank go through OpenAI-compatible endpoints (`KIWI_EMBED_URL`, `KIWI_RERANK_URL`), so a
 self-hosted deployment needs no model of its own.
@@ -131,7 +137,7 @@ clients:
 For claude.ai or any other client, list its CIMD URL the same way; a client without one
 gets an id an admin registers with `kiwi_admin register_client`. The person must be
 listed too, with `sso: true`. Autonomous agents (a bot, CI, a scheduled job) use Kiwi tokens an admin
-issues (`kiwi_admin`, or `npx @cooly/kiwi token create|list|revoke` from a terminal); a
+issues (`kiwi_admin`, or `kiwi token create|list|revoke` from a terminal); a
 person can issue a token of their own for a client without OAuth.
 
 ## The tools
@@ -143,9 +149,9 @@ person can issue a token of their own for a client without OAuth.
 | `kiwi_read`     | `ids[]`, `level`, `context`, `budget`, `after`                                  | Whole documents or sections, typed links, optional parent, siblings and children; `more` when the budget cut it |
 | `kiwi_trace`    | `id`, `relation`, `direction`, `depth`                                          | A walk of the typed graph, for example PRD → ADR → code                                                         |
 | `kiwi_propose`  | `changes[]`, `rationale`, `title`                                               | The branch and pull request, whether review is needed, lint findings                                            |
-| `kiwi_feedback` | `query`, `ids`, `verdict`, `note`                                               | Records an answer as useful, wrong or missing                                                                   |
+| `kiwi_feedback` | `query`, `ids`, `verdict`, `note`                                               | Records an answer as useful, wrong or missing (a gap)                                                           |
 | `kiwi_token`    | `action` (`issue`, `list`, `revoke`), `scopes`, `expires_in_days`, `client`     | Your own Kiwi tokens: shown once, at most 90 days, never more than the credential that issued them              |
-| `kiwi_admin`    | `action`                                                                        | Admins only: status, agent tokens, deny and allow, telemetry pause, resume and replay, clients, Connect's audit |
+| `kiwi_admin`    | `action`                                                                        | Admins only: status, agent tokens, deny and allow, telemetry, clients, Connect's audit, knowledge gaps          |
 
 When a request names no budget, a map gets 4,000 tokens, a search 1,000 tokens and 10
 results for each query, and a read 12,000 tokens of text. No answer exceeds 32,000 tokens.
@@ -177,15 +183,17 @@ one stops the build, and a policy that names an attribute the Kiwi schema lacks 
 refused. A governance change takes effect with the snapshot of the commit that makes it,
 without a redeploy.
 
-The `kiwi` CLI (Rust 1.95 or newer) checks a knowledge base before it is pushed, locally
-or in CI:
+The authoring CLI, a native `kiwi` binary, checks a knowledge base before it is pushed,
+locally or in CI. Each release attaches it for Linux (x86_64, aarch64) and macOS (arm64)
+with SHA-256 sums; `cargo install --path crates/kiwi-cli` builds it from a clone (Rust 1.95
+or newer):
 
 ```sh
-cargo install --path crates/kiwi-cli
 kiwi check .         # it compiles, ids are unique, no lint errors, the policy tests pass
 kiwi lint .          # the lint findings
 kiwi policy test .   # .kiwi/policy.tests.yaml
 kiwi build .         # build the snapshot into .kiwi/build
+kiwi query . --tool search --request '{"queries":["refund policy"]}' --principal alice
 ```
 
 ## Telemetry
@@ -203,7 +211,7 @@ Three streams, each in an open standard, each sent only where your deployment sa
   and never holds the text it returned.
 
 Destinations are named in `.kiwi/kiwi.toml`, and their secrets set with
-`npx @cooly/kiwi secret set KIWI_USER_<NAME>`. No telemetry ever goes to the Kiwi project.
+`kiwi secret set KIWI_USER_<NAME>`. No telemetry ever goes to the Kiwi project.
 
 ## Skills for agents
 

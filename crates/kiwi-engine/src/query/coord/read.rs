@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use super::*;
-use crate::query::common::is_part;
+use crate::query::common::{encode_atom_id, is_part};
 use crate::query::config::MAX_READ_IDS;
 
 /// The visible atoms of one read id's text, in document order, and the hidden sections
@@ -490,7 +490,11 @@ pub(crate) fn read(ctx: &mut Ctx<'_, '_>, req: &ReadRequest) -> Flow<Answer> {
         }
         let id = ctx.qualify(c, &head_fields.id);
         items.push(ReadItem {
-            cite: format!("kiwi://atom/{id}@{}", ctx.corpus(c).snapshot.manifest.commit),
+            cite: format!(
+                "kiwi://atom/{}@{}",
+                encode_atom_id(&id),
+                ctx.corpus(c).snapshot.manifest.commit
+            ),
             id,
             title: head_fields.l0.clone(),
             level,

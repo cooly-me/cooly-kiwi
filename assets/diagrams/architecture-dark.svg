@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="462" viewBox="0 0 900 462" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="640" viewBox="0 0 900 640" role="img" aria-labelledby="title desc">
 <title id="title">Kiwi architecture</title>
-<desc id="desc">Build time: a Git commit is compiled in parallel, indexed by plugins (BM25 postings by permission class, vectors from a local model or an API) and written as one immutable Kiwi Pack per corpus. Query time: an agent calls the MCP server, which federates corpora by namespace; each corpus's policy gate computes the caller's view, and the planner answers from the memory-mapped packs with an optional rerank. Proposals become branches and pull requests; every answer is written to a hash-chained audit log and shipped to its sinks.</desc>
+<desc id="desc">Build: a push reaches the deployment as a signal; the engine plans the commit against the served snapshot, compiles only the changed documents and assembles a delta segment and a manifest, which the server stores in the blob store and publishes. Query: an agent calls the stateless MCP endpoint with an OAuth token or a Kiwi token; the server resolves the principal, computes the Cedar view and runs the engine&#x27;s coordinator, which asks the shards in rounds and fuses, reranks and cuts the answer; every call is audited. The server is platform-neutral and reaches its platform through ports, which the Cloudflare and Node adapters implement.</desc>
 <style>
 text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:#e6edf3}
 .mono{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace}
@@ -26,70 +26,101 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helveti
 .tag{font-size:10.5px;font-weight:600;letter-spacing:.04em;fill:#9198a1}
 </style>
 <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="head"/></marker></defs>
-<rect width="900" height="462" rx="12" class="bg"/>
-<rect x="36" y="8" width="848" height="164" rx="12" class="panel"/>
-<text x="56" y="33" class="lane">BUILD · ONCE PER COMMIT</text>
-<rect x="52" y="48" width="180" height="100" rx="10" class="node"/>
+<rect width="900" height="640" rx="12" class="bg"/>
+<rect x="36" y="8" width="848" height="172" rx="12" class="panel"/>
+<text x="56" y="33" class="lane">BUILD · ON EVERY PUSH</text>
+<rect x="52" y="48" width="180" height="108" rx="10" class="node"/>
 <text x="142.0" y="72" text-anchor="middle" class="t">Git commit</text>
 <text x="142.0" y="93" text-anchor="middle" class="s">Markdown + frontmatter</text>
-<text x="142.0" y="110" text-anchor="middle" class="s">KIWIOWNERS</text>
-<text x="142.0" y="127" text-anchor="middle" class="s">policy.cedar</text>
-<rect x="264" y="48" width="180" height="100" rx="10" class="node"/>
-<text x="354.0" y="72" text-anchor="middle" class="t">Compiler</text>
-<text x="354.0" y="93" text-anchor="middle" class="s">atoms split at headings</text>
-<text x="354.0" y="110" text-anchor="middle" class="s">permission classes</text>
-<text x="354.0" y="127" text-anchor="middle" class="s">graph · glossary · parallel</text>
-<rect x="476" y="48" width="180" height="100" rx="10" class="plug"/>
-<text x="566.0" y="72" text-anchor="middle" class="t">Indexer plugins</text>
-<text x="566.0" y="93" text-anchor="middle" class="s">BM25 postings by class</text>
-<text x="566.0" y="110" text-anchor="middle" class="s">vectors: local or API</text>
-<text x="566.0" y="127" text-anchor="middle" class="s">changed atoms only</text>
-<rect x="688" y="48" width="180" height="100" rx="10" class="key"/>
-<text x="778.0" y="72" text-anchor="middle" class="t">Kiwi Pack per corpus</text>
-<text x="778.0" y="93" text-anchor="middle" class="s">immutable, @commit</text>
-<text x="778.0" y="110" text-anchor="middle" class="s">rkyv archive · mmap</text>
-<text x="778.0" y="127" text-anchor="middle" class="s">content-addressed</text>
-<path d="M232 98 H262" class="edge " marker-end="url(#a)"/>
-<path d="M444 98 H474" class="edge " marker-end="url(#a)"/>
-<path d="M656 98 H686" class="edge " marker-end="url(#a)"/>
-<rect x="36" y="196" width="848" height="258" rx="12" class="panel"/>
+<text x="142.0" y="110" text-anchor="middle" class="s">KIWIOWNERS · .kiwi/</text>
+<text x="142.0" y="127" text-anchor="middle" class="s">signal via Kiwi Connect</text>
+<rect x="264" y="48" width="180" height="108" rx="10" class="node"/>
+<text x="354.0" y="72" text-anchor="middle" class="t">Plan</text>
+<text x="354.0" y="93" text-anchor="middle" class="s">compile key per document</text>
+<text x="354.0" y="110" text-anchor="middle" class="s">only changed ones compile</text>
+<text x="354.0" y="127" text-anchor="middle" class="s">removed → tombstones</text>
+<rect x="476" y="48" width="180" height="108" rx="10" class="gate"/>
+<text x="566.0" y="72" text-anchor="middle" class="t">Compile + assemble</text>
+<text x="566.0" y="93" text-anchor="middle" class="s">atoms · permission classes</text>
+<text x="566.0" y="110" text-anchor="middle" class="s">BM25F · vectors (Embedder)</text>
+<text x="566.0" y="127" text-anchor="middle" class="s">key checks · lint</text>
+<rect x="688" y="48" width="180" height="108" rx="10" class="key"/>
+<text x="778.0" y="72" text-anchor="middle" class="t">Snapshot</text>
+<text x="778.0" y="93" text-anchor="middle" class="s">manifest + delta segment</text>
+<text x="778.0" y="110" text-anchor="middle" class="s">content-addressed blobs</text>
+<text x="778.0" y="127" text-anchor="middle" class="s">pointer compare-and-set</text>
+<path d="M232 102 H262" class="edge" marker-end="url(#a)"/>
+<path d="M444 102 H474" class="edge" marker-end="url(#a)"/>
+<path d="M656 102 H686" class="edge" marker-end="url(#a)"/>
+<text x="566" y="172" text-anchor="middle" class="el">the engine: Rust compiled to wasm, no I/O</text>
+<rect x="36" y="196" width="848" height="236" rx="12" class="panel"/>
 <text x="56" y="221" class="lane">QUERY · EVERY TOOL CALL</text>
-<rect x="52" y="236" width="180" height="100" rx="10" class="node"/>
+<rect x="52" y="236" width="180" height="108" rx="10" class="node"/>
 <text x="142.0" y="260" text-anchor="middle" class="t">Agent</text>
-<text x="142.0" y="281" text-anchor="middle" class="s">any MCP client</text>
-<text x="142.0" y="298" text-anchor="middle" class="s">acting for a person</text>
-<rect x="264" y="236" width="180" height="100" rx="10" class="node"/>
-<text x="354.0" y="260" text-anchor="middle" class="t">MCP server</text>
-<text x="354.0" y="281" text-anchor="middle" class="s">6 tools · 1 resource</text>
-<text x="354.0" y="298" text-anchor="middle" class="s">corpora by namespace</text>
-<text x="354.0" y="315" text-anchor="middle" class="s">stdio · HTTP + OAuth</text>
-<rect x="476" y="236" width="180" height="100" rx="10" class="gate"/>
-<text x="566.0" y="260" text-anchor="middle" class="t">Policy gate</text>
-<text x="566.0" y="281" text-anchor="middle" class="s">user ∩ agent ∩ session</text>
-<text x="566.0" y="298" text-anchor="middle" class="s">Cedar per corpus</text>
-<text x="566.0" y="315" text-anchor="middle" class="s">view = OR of bitmaps</text>
-<rect x="688" y="236" width="180" height="100" rx="10" class="node"/>
-<text x="778.0" y="260" text-anchor="middle" class="t">Planner</text>
-<text x="778.0" y="281" text-anchor="middle" class="s">exact → structural</text>
-<text x="778.0" y="298" text-anchor="middle" class="s">→ BM25 → vector</text>
-<text x="778.0" y="315" text-anchor="middle" class="s">fusion → rerank → budget</text>
-<path d="M232 286 H262" class="edge " marker-end="url(#a)"/>
-<path d="M444 286 H474" class="edge " marker-end="url(#a)"/>
-<path d="M656 286 H686" class="edge " marker-end="url(#a)"/>
-<path d="M778 148 V234" class="edge dash" marker-end="url(#a)"/>
-<text x="788" y="188" class="el">mmap, zero-copy</text>
-<path d="M354 336 V364" class="edge " marker-end="url(#a)"/>
-<rect x="264" y="366" width="180" height="66" rx="10" class="node"/>
-<text x="354.0" y="393" text-anchor="middle" class="t mono">kiwi_propose</text>
-<text x="354.0" y="414" text-anchor="middle" class="s">branch + pull request</text>
-<path d="M566 336 V364" class="edge " marker-end="url(#a)"/>
-<rect x="476" y="366" width="180" height="66" rx="10" class="node"/>
-<text x="566.0" y="393" text-anchor="middle" class="t">Audit log</text>
-<text x="566.0" y="414" text-anchor="middle" class="s">hash-chained · sinks</text>
-<rect x="688" y="366" width="180" height="66" rx="10" class="node"/>
-<text x="778.0" y="393" text-anchor="middle" class="t">Response cache</text>
-<text x="778.0" y="414" text-anchor="middle" class="s">per pack, view, request</text>
-<path d="M778 336 V364" class="edge dash" marker-end="url(#a)"/>
-<path d="M264 399 H18 V98 H50" class="edge " marker-end="url(#a)"/>
-<text x="142" y="390" text-anchor="middle" class="el">merge → new commit → new pack</text>
+<text x="142.0" y="281" text-anchor="middle" class="s">OAuth 2.1 or a Kiwi token</text>
+<text x="142.0" y="298" text-anchor="middle" class="s">stateless /mcp</text>
+<text x="142.0" y="315" text-anchor="middle" class="s">8 tools · 1 resource</text>
+<rect x="264" y="236" width="180" height="108" rx="10" class="gate"/>
+<text x="354.0" y="260" text-anchor="middle" class="t">Server</text>
+<text x="354.0" y="281" text-anchor="middle" class="s">principal ∩ client ∩ scopes</text>
+<text x="354.0" y="298" text-anchor="middle" class="s">Cedar view per manifest</text>
+<text x="354.0" y="315" text-anchor="middle" class="s">TypeScript, platform-neutral</text>
+<rect x="476" y="236" width="180" height="108" rx="10" class="node"/>
+<text x="566.0" y="260" text-anchor="middle" class="t">Coordinator</text>
+<text x="566.0" y="281" text-anchor="middle" class="s">rounds: exact → stats</text>
+<text x="566.0" y="298" text-anchor="middle" class="s">→ score → fuse → rerank</text>
+<text x="566.0" y="315" text-anchor="middle" class="s">→ budget cut, cursor sealed</text>
+<rect x="688" y="236" width="180" height="108" rx="10" class="key"/>
+<text x="778.0" y="260" text-anchor="middle" class="t">Shards</text>
+<text x="778.0" y="281" text-anchor="middle" class="s">segments read by range</text>
+<text x="778.0" y="298" text-anchor="middle" class="s">64 KiB blocks in SQLite</text>
+<text x="778.0" y="315" text-anchor="middle" class="s">memtable of records</text>
+<path d="M232 290 H262" class="edge" marker-end="url(#a)"/>
+<path d="M444 290 H474" class="edge" marker-end="url(#a)"/>
+<path d="M656 276 H686" class="edge" marker-end="url(#a)"/>
+<path d="M688 306 H658" class="edge" marker-end="url(#a)"/>
+<path d="M778 156 V234" class="edge dash" marker-end="url(#a)"/>
+<text x="788" y="192" class="el">hydrate</text>
+<rect x="264" y="360" width="180" height="56" rx="10" class="node"/>
+<text x="354.0" y="384" text-anchor="middle" class="t mono">kiwi_propose</text>
+<text x="354.0" y="403" text-anchor="middle" class="s">branch + pull request</text>
+<path d="M354 344 V358" class="edge" marker-end="url(#a)"/>
+<rect x="476" y="360" width="180" height="56" rx="10" class="node"/>
+<text x="566.0" y="384" text-anchor="middle" class="t">Audit</text>
+<text x="566.0" y="403" text-anchor="middle" class="s">Merkle-anchored · CloudEvents</text>
+<path d="M410 344 V348 H566 V358" class="edge" marker-end="url(#a)"/>
+<path d="M264 388 H20 V102 H50" class="edge" marker-end="url(#a)"/>
+<text x="142" y="380" text-anchor="middle" class="el">merge → new commit</text>
+<rect x="36" y="448" width="848" height="184" rx="12" class="panel"/>
+<text x="56" y="473" class="lane">PORTS · ONE SERVER, TWO ADAPTERS</text>
+<rect x="56" y="486" width="85" height="22" rx="6" class="node"/>
+<text x="98.30000000000001" y="501" text-anchor="middle" class="mono code">BlobStore</text>
+<rect x="149" y="486" width="85" height="22" rx="6" class="node"/>
+<text x="191.3" y="501" text-anchor="middle" class="mono code">ShardHost</text>
+<rect x="242" y="486" width="144" height="22" rx="6" class="node"/>
+<text x="313.9" y="501" text-anchor="middle" class="mono code">CorpusCoordinator</text>
+<rect x="394" y="486" width="85" height="22" rx="6" class="node"/>
+<text x="436.3" y="501" text-anchor="middle" class="mono code">JobRunner</text>
+<rect x="487" y="486" width="77" height="22" rx="6" class="node"/>
+<text x="525.6" y="501" text-anchor="middle" class="mono code">EventBus</text>
+<rect x="572" y="486" width="85" height="22" rx="6" class="node"/>
+<text x="614.3" y="501" text-anchor="middle" class="mono code">Scheduler</text>
+<rect x="665" y="486" width="77" height="22" rx="6" class="node"/>
+<text x="703.6" y="501" text-anchor="middle" class="mono code">Embedder</text>
+<rect x="750" y="486" width="77" height="22" rx="6" class="node"/>
+<text x="788.6" y="501" text-anchor="middle" class="mono code">Reranker</text>
+<rect x="56" y="516" width="70" height="22" rx="6" class="node"/>
+<text x="90.9" y="531" text-anchor="middle" class="mono code">Secrets</text>
+<rect x="134" y="516" width="70" height="22" rx="6" class="node"/>
+<text x="168.9" y="531" text-anchor="middle" class="mono code">OAuthKV</text>
+<rect x="212" y="516" width="136" height="22" rx="6" class="node"/>
+<text x="280.2" y="531" text-anchor="middle" class="mono code">ForgeCredentials</text>
+<rect x="356" y="516" width="85" height="22" rx="6" class="node"/>
+<text x="398.3" y="531" text-anchor="middle" class="mono code">Telemetry</text>
+<rect x="52" y="552" width="396" height="64" rx="10" class="key"/>
+<text x="250" y="576" text-anchor="middle" class="t">adapter-cloudflare (primary)</text>
+<text x="250" y="596" text-anchor="middle" class="s">R2 · Durable Objects · Workflows · Queues · KV · Workers AI</text>
+<rect x="472" y="552" width="396" height="64" rx="10" class="node"/>
+<text x="670" y="576" text-anchor="middle" class="t">adapter-node (self-host)</text>
+<text x="670" y="596" text-anchor="middle" class="s">filesystem or S3 · SQLite · OpenAI-compatible AI · OTel</text>
 </svg>

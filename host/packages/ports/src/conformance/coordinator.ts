@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { GENESIS_CHAIN, sealBatch } from "../audit.js";
 import { utf8 } from "../bytes.js";
-import type { CorpusClient, CorpusCoordinator, Lease } from "../coordinator.js";
+import {
+  gapKey,
+  type CorpusClient,
+  type CorpusCoordinator,
+  type GapInput,
+  type GapKind,
+  type Lease,
+} from "../coordinator.js";
 import { isPortError } from "../errors.js";
 import { mintToken, parseToken } from "../tokens.js";
 import { SeededRandom, uniqueName } from "../testing/index.js";
@@ -416,6 +423,44 @@ export function describeCorpusCoordinator(
           ["f2", "bob", ["x", 1, null]],
         ]);
         expect((await corpus.listFeedback("f1", 10)).map((f) => f.id)).toEqual(["f2"]);
+      });
+
+      it("counts each gap occurrence once, one gap per folded query, uniting the askers' views", async () => {
+        const { corpus } = await setup();
+        const a = "a".repeat(32);
+        const b = "b".repeat(32);
+        const gap = (id: string, query: string, kind: GapKind, classes: string[]): GapInput => ({
+          id,
+          key: gapKey(query),
+          query,
+          kind,
+          classes,
+          snapshot: "c1",
+        });
+        expect(
+          await corpus.addGaps([
+            gap("call-1:0", "Refund  Policy", "no_results", [a]),
+            gap("call-1:1", "payout window", "no_results", [a]),
+          ]),
+        ).toBe(2);
+        // The same occurrence again counts nothing; another asker's view is united.
+        expect(
+          await corpus.addGaps([
+            gap("call-1:0", "Refund  Policy", "no_results", [a]),
+            gap("call-2", "refund policy", "missing", [b]),
+          ]),
+        ).toBe(1);
+        const all = await corpus.listGaps(0, 10);
+        expect(all.map((g) => [g.key, g.query, g.counts, g.classes])).toEqual([
+          ["refund policy", "refund policy", { missing: 1, wrong: 0, no_results: 1 }, [a, b]],
+          ["payout window", "payout window", { missing: 0, wrong: 0, no_results: 1 }, [a]],
+        ]);
+        expect((await corpus.listGaps(all[0]?.seq ?? 0, 10)).map((g) => g.key)).toEqual([
+          "payout window",
+        ]);
+        await expect(
+          corpus.addGaps([gap("x", "q", "no_results", ["not-a-class"])]),
+        ).rejects.toThrow();
       });
     });
 
