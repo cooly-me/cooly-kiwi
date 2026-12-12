@@ -347,3 +347,86 @@ toml = '''
 [server]
 port = 1
 '''
+
+# URLs are read as the WHATWG URL Standard reads them (the server's `new URL`, the
+# engine's `url` crate), trimmed, with the https scheme.
+
+[[case]]
+name = "URLs a browser normalises"
+valid = true
+toml = '''
+[telemetry.otlp]
+endpoint = "HTTPS://OTLP.EXAMPLE.DEV/v1"
+
+[telemetry.webhooks.idn]
+url = "https://bücher.example.dev/hook"
+secret = "KIWI_USER_A"
+
+[telemetry.webhooks.underscore]
+url = "https://my_host.example.dev/hook"
+secret = "KIWI_USER_A"
+
+[telemetry.webhooks.path-space]
+url = "https://x.example.dev/a b"
+secret = "KIWI_USER_A"
+
+[telemetry.webhooks.path-tab]
+url = "https://x.example.dev/a\tb"
+secret = "KIWI_USER_A"
+
+[telemetry.webhooks.backslash]
+url = "https:\\\\x.example.dev\\hook"
+secret = "KIWI_USER_A"
+
+[telemetry.webhooks.no-slashes]
+url = "https:x.example.dev"
+secret = "KIWI_USER_A"
+
+[telemetry.webhooks.padded]
+url = "  https://x.example.dev/hook  "
+secret = "KIWI_USER_A"
+
+[telemetry.webhooks.port-query]
+url = "https://user@x.example.dev:8443/hook?a=1#f"
+secret = "KIWI_USER_A"
+'''
+
+[[case]]
+name = "an ftp URL"
+valid = false
+toml = '''
+[telemetry.otlp]
+endpoint = "ftp://otlp.example.dev"
+'''
+
+[[case]]
+name = "an https URL without a host"
+valid = false
+toml = '''
+[telemetry.otlp]
+endpoint = "https://"
+'''
+
+[[case]]
+name = "a space inside the host"
+valid = false
+toml = '''
+[telemetry.otlp]
+endpoint = "https://otlp example.dev"
+'''
+
+[[case]]
+name = "text that is no URL"
+valid = false
+toml = '''
+[telemetry.otlp]
+endpoint = "otlp.example.dev"
+'''
+
+[[case]]
+name = "an invalid port"
+valid = false
+toml = '''
+[telemetry.otlp]
+endpoint = "https://otlp.example.dev:99999"
+'''

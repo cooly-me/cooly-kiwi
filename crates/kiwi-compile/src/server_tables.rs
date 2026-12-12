@@ -118,24 +118,16 @@ fn array<'a>(value: &'a Value, key: &str, min: usize, max: usize) -> Result<&'a 
     }
 }
 
-/// An https URL with a host, at most 2,048 characters.
+/// An https URL, at most 2,048 characters, as the server reads one: trimmed, parsed by the
+/// WHATWG URL Standard (the `url` crate, as `new URL` in the server), with the `https`
+/// scheme. The parser normalises what a browser would (case, `\\`, tabs, IDN hosts).
 fn https_url(value: &Value, key: &str) -> Result<()> {
-    let url = string(value, key, 1, 2_048)?;
-    let host = url
-        .strip_prefix("https://")
-        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""))
-        .map(|authority| authority.rsplit('@').next().unwrap_or(""))
-        .unwrap_or("");
-    let host = host.split(':').next().unwrap_or("");
-    let valid = !host.is_empty()
-        && !url.chars().any(char::is_whitespace)
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '[' || c == ']');
-    if valid {
-        Ok(())
-    } else {
-        Err(invalid(format!("`{key}` must be an https URL")))
+    let raw = string(value, key, 1, 2_048)?;
+    // JavaScript's `trim`: Unicode white space and the byte order mark.
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    match url::Url::parse(trimmed) {
+        Ok(url) if url.scheme() == "https" => Ok(()),
+        _ => Err(invalid(format!("`{key}` must be an https URL"))),
     }
 }
 

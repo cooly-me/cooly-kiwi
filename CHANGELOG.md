@@ -106,7 +106,13 @@ reaching GitHub through Kiwi Connect or a GitHub App of your own.
    and BM25 statistics are always the caller's view), `[packs]`, `[forge]`, `[plugins]` and
    `[audit]`: audit destinations are `[telemetry]`, sign-in is `[signin]`, embeddings and
    rerank are Workers AI or the Node adapter's `KIWI_EMBED_*` and `KIWI_RERANK_*` variables,
-   and a secret is named by a `KIWI_USER_…` name. Any unknown key is an error.
+   and a secret is named by a `KIWI_USER_…` name. Any unknown key is an error. The server's
+   tables are now checked when a commit is built and checked, and when a snapshot is served:
+   `[records]` is a table of record corpora (`[records.<corpus>]` with `prefixes`, not an
+   array `[[records]]`), and an invalid entry, or one named as the served corpus, is an error
+   rather than being left out. Fix such a `kiwi.toml` before upgrading, or the snapshot that
+   carries it no longer loads. `[signin] grant_days` (30) and `[tokens] agent_max_days` (90)
+   bound sign-ins and agents' tokens; a sign-in made before 0.3.0-rc.2 ends at the upgrade.
 5. **The command line.** Authors use `kiwi build`, `lint`, `check` and `policy test`.
    `kiwi query <corpus> --tool <map|search|read|trace|resource> --request '<json>' --principal
    <id>` replaces `kiwi query <corpus> kiwi_<tool> '<json>'`: `--principal` is required and
