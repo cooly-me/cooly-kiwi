@@ -1,4 +1,4 @@
-import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
+import { McpServer, ResourceTemplate, type RegisteredTool } from "@modelcontextprotocol/server";
 import type { JsonValue } from "@kiwi/ports";
 import { z } from "zod";
 import { adminTool, tokenTool } from "../admin.js";
@@ -103,6 +103,20 @@ export interface McpSession {
   context(): Promise<CallContext>;
 }
 
+/**
+ * The MCP server of a long-lived session, whose tool list follows its caller: `kiwi_admin`
+ * is listed exactly while the caller administers the deployment through this credential, as
+ * on HTTP, and the client is sent `notifications/tools/list_changed` when that changes.
+ */
+export interface SessionServer {
+  readonly server: McpServer;
+  /**
+   * Resolves the caller against the snapshot served now and updates the tool list (a call
+   * does the same); the host runs it when a snapshot may have changed.
+   */
+  refresh(): Promise<void>;
+}
+
 /** Whether the caller administers the deployment through this credential. */
 function administers(context: CallContext): boolean {
   return context.caller.admin && context.caller.scopes.includes(SCOPES.admin);
@@ -119,8 +133,28 @@ type Read = (
   telemetry: Parameters<typeof callScope>[2],
 ) => Promise<CallOutcome>;
 
-/** Builds the MCP server of a request or a session: every tool bound to its caller. */
+/** Builds the MCP server of one HTTP request: every tool bound to its caller. */
 export function buildMcpServer(session: McpSession): McpServer {
+  return build(session, false).server;
+}
+
+/** Builds the MCP server of a stdio session, whose tool list follows its caller. */
+export function buildSessionServer(session: McpSession): SessionServer {
+  return build(session, true);
+}
+
+function build(session: McpSession, follows: boolean): SessionServer {
+  let adminEntry: RegisteredTool | null = null;
+  /** Lists `kiwi_admin` or not; the SDK notifies a connected client of a change. */
+  const listAdmin = (admin: boolean): void => {
+    if (adminEntry !== null && adminEntry.enabled !== admin) {
+      if (admin) {
+        adminEntry.enable();
+      } else {
+        adminEntry.disable();
+      }
+    }
+  };
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
     { instructions: INSTRUCTIONS, capabilities: { tools: {}, resources: {} } },
@@ -134,10 +168,12 @@ export function buildMcpServer(session: McpSession): McpServer {
       context = await session.context();
     } catch (error) {
       if (error instanceof ToolRefusal) {
+        if (follows) listAdmin(false);
         return refusalResult(error);
       }
       throw error;
     }
+    if (follows) listAdmin(administers(context));
     return fn(context);
   };
   const read = (tool: string, fn: Read): Promise<ToolResult> =>
@@ -358,8 +394,8 @@ export function buildMcpServer(session: McpSession): McpServer {
       withContext((context) => runCall(context, "kiwi_token", () => tokenTool(context, args))),
   );
 
-  if (session.admin) {
-    server.registerTool(
+  if (follows || session.admin) {
+    adminEntry = server.registerTool(
       "kiwi_admin",
       {
         title: "Administration",
@@ -387,6 +423,8 @@ export function buildMcpServer(session: McpSession): McpServer {
           }),
         ),
     );
+    // Registered before the session connects, so hiding it notifies nobody.
+    listAdmin(session.admin);
   }
 
   server.registerResource(
@@ -421,7 +459,17 @@ export function buildMcpServer(session: McpSession): McpServer {
     },
   );
 
-  return server;
+  return {
+    server,
+    async refresh() {
+      try {
+        listAdmin(administers(await session.context()));
+      } catch (error) {
+        if (!(error instanceof ToolRefusal)) throw error;
+        listAdmin(false);
+      }
+    },
+  };
 }
 
 export class ResourceNotFound extends Error {

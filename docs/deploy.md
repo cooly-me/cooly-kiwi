@@ -386,7 +386,9 @@ A session opened before the first snapshot answers `initialize` and lists its to
 tool call is refused with the typed error `no_snapshot` (the tool result's
 `structuredContent.error`), which says where the first snapshot comes from, until one is
 served, and the same session then reads it. Every call reads the snapshot served at that
-moment, so a session follows each new commit.
+moment, so a session follows each new commit. Its tool list lists `kiwi_admin` while the
+principal administers through the session's client, as over HTTP; when a new snapshot
+changes that, the client is sent `notifications/tools/list_changed`.
 
 ### Serve a local repository
 

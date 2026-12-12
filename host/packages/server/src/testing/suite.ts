@@ -352,9 +352,7 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
         try {
           const init = await session.initialize();
           expect((init.result?.serverInfo as { name?: string } | undefined)?.name).toBe("kiwi");
-          const listed = await session.request("tools/list");
-          const tools = (listed.result?.tools as { name: string }[] | undefined) ?? [];
-          expect(tools.map((tool) => tool.name).sort()).toEqual([...TOOL_NAMES].sort());
+          expect((await session.tools()).sort()).toEqual([...TOOL_NAMES].sort());
           for (const [name, args] of [
             ["kiwi_search", { queries: ["budget"] }],
             ["kiwi_read", { ids: ["vision"] }],
@@ -370,6 +368,36 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
           expect(found.isError).toBe(false);
           expect(found.json?.snapshot).toBe(fakeCommit("c1"));
           expect(ids(found.json)).toContain("vision");
+        } finally {
+          await session.close();
+        }
+      });
+
+      it("lists kiwi_admin once the first snapshot makes its principal an admin, and says so", async () => {
+        const harness = await make();
+        // Alice is an admin, through a client listed with `admin: true`.
+        const session = await harness.session("alice", CIMD);
+        try {
+          await session.initialize();
+          expect(await session.tools()).not.toContain("kiwi_admin");
+          await harness.publish(fakeCommit("c1"), SUITE_FILES);
+          await session.refresh();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          expect(session.notifications).toContain("notifications/tools/list_changed");
+          expect(await session.tools()).toContain("kiwi_admin");
+          const status = await session.tool("kiwi_admin", { action: "status" });
+          expect(status.isError).toBe(false);
+          expect(status.json?.corpus).toMatchObject({ snapshot: { commit: fakeCommit("c1") } });
+          // A principal who is no admin never gets it listed, whatever is served.
+          const bob = await harness.session("bob", CIMD);
+          try {
+            await bob.initialize();
+            await bob.refresh();
+            expect(await bob.tools()).not.toContain("kiwi_admin");
+            expect(bob.notifications).not.toContain("notifications/tools/list_changed");
+          } finally {
+            await bob.close();
+          }
         } finally {
           await session.close();
         }

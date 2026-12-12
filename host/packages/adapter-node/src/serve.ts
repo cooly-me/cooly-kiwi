@@ -10,6 +10,7 @@ import {
   readConfig,
   type DeploymentConfig,
   type KiwiComponents,
+  type SessionServer,
   type OtlpTarget,
 } from "@kiwi/server";
 import {
@@ -31,6 +32,12 @@ export const SECRETS_DIR = "secrets";
 
 /** How often the checked-out commit of a served local repository is looked at. */
 export const SOURCE_POLL_MS = 1_000;
+
+/**
+ * How often open stdio sessions resolve their principal again, so a new snapshot (the
+ * first, or one that changes who administers) reaches their tool list without a call.
+ */
+export const SESSION_REFRESH_MS = 1_000;
 
 /**
  * The components of a deployment on Node, with the engine its shards open. `attach` hands
@@ -99,6 +106,8 @@ export class KiwiNode {
   readonly config: DeploymentConfig;
   readonly host: NodeHost;
   readonly server: KiwiServer;
+  readonly #sessions = new Set<SessionServer>();
+  #refreshing: NodeJS.Timeout | null = null;
   /** The local repository served (`KIWI_SOURCE`), which builds read instead of GitHub. */
   readonly source: GitRepository | null;
   readonly #scheduler: IntervalScheduler;
@@ -326,17 +335,60 @@ export class KiwiNode {
     },
   ): { close(): Promise<void> } {
     const transport = new StdioServerTransport(streams.input as never, streams.output as never);
-    return serveStdio(
-      () => this.server.stdio(principal, client, (promise) => this.#track(promise)),
+    const opened: SessionServer[] = [];
+    const handle = serveStdio(
+      async () => {
+        const session = await this.server.stdio(principal, client, (promise) =>
+          this.#track(promise),
+        );
+        opened.push(session);
+        this.#sessions.add(session);
+        this.#refreshSessions();
+        return session.server;
+      },
       {
         transport,
         onerror: (error) =>
           this.host.telemetry.log("warn", "stdio error", { "exception.message": error.message }),
       },
     );
+    return {
+      close: async () => {
+        for (const session of opened) this.#sessions.delete(session);
+        await handle.close();
+      },
+    };
+  }
+
+  /**
+   * Refreshes every open stdio session each {@link SESSION_REFRESH_MS} while there is one,
+   * so their tool lists follow the snapshot served.
+   */
+  #refreshSessions(): void {
+    if (this.#refreshing !== null || this.#sessions.size === 0) {
+      return;
+    }
+    this.#refreshing = setTimeout(() => {
+      void Promise.all([...this.#sessions].map((session) => session.refresh()))
+        .catch((error: unknown) =>
+          this.host.telemetry.log("warn", "a stdio session was not refreshed", {
+            "exception.message": errorMessage(error),
+          }),
+        )
+        .finally(() => {
+          this.#refreshing = null;
+          this.#refreshSessions();
+        });
+    }, SESSION_REFRESH_MS);
+    this.#refreshing.unref();
   }
 
   async stop(): Promise<void> {
+    this.#sessions.clear();
+    if (this.#refreshing !== null) {
+      clearTimeout(this.#refreshing);
+      this.#refreshing = null;
+    }
     this.#watched = false;
     if (this.#watching !== null) {
       clearTimeout(this.#watching);

@@ -32,7 +32,7 @@ import {
   type Telemetry,
   type TokenRecord,
 } from "@kiwi/ports";
-import { createMcpHandler, type McpServer } from "@modelcontextprotocol/server";
+import { createMcpHandler } from "@modelcontextprotocol/server";
 import type { JWK } from "jose";
 import { FORGE_SECRETS, resourceOf } from "./config.js";
 import {
@@ -53,7 +53,12 @@ import {
 import { SCOPES, grantedScopes, ingestCorpora, scopesSupported } from "./identity/scopes.js";
 import { SignInFailed } from "./identity/signin.js";
 import { ToolRefusal, noSnapshot, type CallContext } from "./mcp/calls.js";
-import { buildMcpServer, requestSession } from "./mcp/server.js";
+import {
+  buildMcpServer,
+  buildSessionServer,
+  requestSession,
+  type SessionServer,
+} from "./mcp/server.js";
 import { Runtime, type ServerDeps } from "./runtime.js";
 import { LIFETIMES, type ServerSettings } from "./settings.js";
 import type { ServedSnapshot } from "./snapshots.js";
@@ -514,15 +519,16 @@ export class KiwiServer {
    * The MCP server of a local stdio session, for a principal the operator names. The session
    * answers `initialize` and lists its tools whatever is served; each call reads the snapshot
    * served at that moment and resolves the principal in its governance again, so the session
-   * follows every new snapshot. A call before the first snapshot, or for a principal its
-   * governance does not list or denies, is refused with a typed error. Every call is audited
-   * like an HTTP one.
+   * follows every new snapshot, and its tool list lists `kiwi_admin` while the principal
+   * administers (the host calls `refresh` to push that change without a call). A call before
+   * the first snapshot, or for a principal its governance does not list or denies, is refused
+   * with a typed error. Every call is audited like an HTTP one.
    */
   async stdio(
     principal: string,
     client: string,
     waitUntil: RequestContext["waitUntil"],
-  ): Promise<McpServer> {
+  ): Promise<SessionServer> {
     const runtime = this.runtime;
     const context = async (): Promise<CallContext> => {
       const snapshot = await runtime.snapshots.current(runtime.config.corpus);
@@ -555,7 +561,8 @@ export class KiwiServer {
         oauth: null,
       };
     };
-    // `kiwi_admin` is listed when the session starts as an admin's.
+    // `kiwi_admin` is listed while the caller administers: from the start, and as each call
+    // or `refresh` resolves the caller again.
     let admin = false;
     try {
       const first = await context();
@@ -565,7 +572,7 @@ export class KiwiServer {
         throw error;
       }
     }
-    return buildMcpServer({ runtime, admin, context });
+    return buildSessionServer({ runtime, admin, context });
   }
 
   #backgroundFailed(error: unknown): void {

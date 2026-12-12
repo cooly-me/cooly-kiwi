@@ -1,4 +1,5 @@
-import { InMemoryTransport, type McpServer } from "@modelcontextprotocol/server";
+import { InMemoryTransport } from "@modelcontextprotocol/server";
+import type { SessionServer } from "../mcp/server.js";
 
 /** A JSON-RPC answer of an MCP session. */
 export interface SessionAnswer {
@@ -20,18 +21,28 @@ export interface McpTestSession {
   /** `initialize` and `notifications/initialized`; answers the server's `initialize` result. */
   initialize(): Promise<SessionAnswer>;
   tool(name: string, args: Record<string, unknown>): Promise<SessionToolAnswer>;
+  /** The names of the tools `tools/list` answers now. */
+  tools(): Promise<string[]>;
+  /** The methods of the notifications the server sent, in order. */
+  readonly notifications: readonly string[];
+  /** The session server's `refresh`, as its host runs it. */
+  refresh(): Promise<void>;
   close(): Promise<void>;
 }
 
-/** Connects a client session to `server`, as a stdio client would. */
-export async function connectSession(server: McpServer): Promise<McpTestSession> {
+/** Connects a client session to a session server, as a stdio client would. */
+export async function connectSession(session: SessionServer): Promise<McpTestSession> {
+  const { server } = session;
   const [client, side] = InMemoryTransport.createLinkedPair();
   const waiting = new Map<number, (answer: SessionAnswer) => void>();
+  const notifications: string[] = [];
   client.onmessage = (message) => {
-    const answer = message as { id?: unknown } & SessionAnswer;
+    const answer = message as { id?: unknown; method?: unknown } & SessionAnswer;
     if (typeof answer.id === "number") {
       waiting.get(answer.id)?.(answer);
       waiting.delete(answer.id);
+    } else if (typeof answer.method === "string") {
+      notifications.push(answer.method);
     }
   };
   await server.connect(side);
@@ -79,6 +90,12 @@ export async function connectSession(server: McpServer): Promise<McpTestSession>
         structured: result?.structuredContent ?? null,
       };
     },
+    async tools() {
+      const listed = await request("tools/list");
+      return ((listed.result?.tools as { name: string }[] | undefined) ?? []).map((t) => t.name);
+    },
+    notifications,
+    refresh: () => session.refresh(),
     async close() {
       await client.close();
       await server.close();

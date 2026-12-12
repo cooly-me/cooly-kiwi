@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { PassThrough } from "node:stream";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadBuildModule, loadQueryModule } from "@kiwi/engine-wasm/node";
@@ -37,6 +38,7 @@ const FILES: Readonly<Record<string, string>> = {
     "    owner: ada",
     "clients:",
     "  - id: cli",
+    "    admin: true",
     "admins: [ada]",
     "",
   ].join("\n"),
@@ -189,7 +191,40 @@ describe("a local repository as the source", () => {
     const before = await session.tool("kiwi_search", { queries: ["agents"] });
     expect(before.structured).toMatchObject({ error: "no_snapshot" });
     expect(before.text).toContain(dir);
+    // A session the node serves over stdio is told when its tool list changes: Ada
+    // administers through `cli`, which the first snapshot reveals, before she calls anything.
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const methods: string[] = [];
+    output.on("data", (chunk: Buffer) => {
+      for (const line of chunk.toString("utf8").split("\n").filter(Boolean)) {
+        const message = JSON.parse(line) as { method?: string };
+        if (message.method !== undefined) methods.push(message.method);
+      }
+    });
+    const served = node.serveStdio("ada", "cli", { input, output });
+    cleanup.push(() => served.close());
+    const send = (message: object) => input.write(`${JSON.stringify(message)}\n`);
+    send({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "t", version: "1" },
+      },
+    });
+    send({ jsonrpc: "2.0", method: "notifications/initialized" });
     node.run();
+    for (
+      let wait = 0;
+      wait < 200 && !methods.includes("notifications/tools/list_changed");
+      wait++
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(methods).toContain("notifications/tools/list_changed");
     const head = git(dir, "rev-parse", "HEAD");
     const found = await servedAt(session, head, "kiwi_search", { queries: ["citations"] });
     expect(ids(found)).toContain("vision");
@@ -263,7 +298,13 @@ describe("a local repository as the source", () => {
       `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`,
     );
     const listed = (await call("tools/list")).tools as { name: string }[];
-    expect(listed.map((tool) => tool.name).sort()).toEqual([...TOOL_NAMES].sort());
+    // Ada administers through `cli`, so kiwi_admin joins the list once a snapshot says so.
+    expect(
+      listed
+        .map((tool) => tool.name)
+        .filter((name) => name !== "kiwi_admin")
+        .sort(),
+    ).toEqual([...TOOL_NAMES].sort());
     const text = (result: Record<string, unknown>): Record<string, unknown> => {
       const raw = (result.content as { text?: string }[] | undefined)?.[0]?.text ?? "";
       try {
@@ -286,5 +327,7 @@ describe("a local repository as the source", () => {
     expect(JSON.stringify(text(read))).toContain("quoting the section it read");
     expect(JSON.stringify(text(read))).not.toContain("hosting budget");
     expect(stderr).toContain("proposals, PR checks and GitHub sign-in are off");
+    const relisted = (await call("tools/list")).tools as { name: string }[];
+    expect(relisted.map((tool) => tool.name)).toContain("kiwi_admin");
   }, 120_000);
 });

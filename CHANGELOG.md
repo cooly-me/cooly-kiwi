@@ -31,7 +31,9 @@ before 1.0, a minor version may break compatibility, and its section says how to
   call with `no_snapshot` and a message saying where the first snapshot comes from, and reads
   the snapshot once one is served. A session reads the snapshot served at each call, so it
   follows new commits, and a principal the served governance does not list is refused per
-  call (`unknown_principal`) rather than failing the session.
+  call (`unknown_principal`) rather than failing the session. Its tool list lists
+  `kiwi_admin` while the principal administers, as over HTTP, and the client is sent
+  `notifications/tools/list_changed` when a snapshot changes that.
 - **Changing the embedder of a running deployment takes effect without a commit.** The
   reconcile tick compares the embedder the served snapshot was built with to the
   deployment's (`KIWI_EMBEDDER` turned on, off or to another model) and backfills the
