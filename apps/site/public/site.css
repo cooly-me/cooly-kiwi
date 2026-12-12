@@ -1,8 +1,9 @@
 /*
  * Kiwi by Cooly: one stylesheet for every page. Colours come only from the tokens below, each
- * a light-dark() pair: Cooly's neutral ground with blue as the one interactive hue. The page
- * follows the device unless the reader picks a theme, which the head's bootstrap script puts on
- * <html data-theme> before the first paint. test/site.test.ts holds every pair to AA.
+ * a light-dark() pair: Cooly's neutral ground with blue as the one interactive hue, red and
+ * green only as the marks of the comparison. The page follows the device unless the reader
+ * picks a theme, which the head's bootstrap script puts on <html data-theme> before the first
+ * paint. test/site.test.ts holds every pair to AA.
  */
 
 @font-face {
@@ -51,6 +52,9 @@
   --primary-ink: light-dark(#ffffff, #ffffff);
   --link: light-dark(#0057d6, #5ea6ff);
   --focus: light-dark(#0068ff, #5ea6ff);
+  --pulse: light-dark(#0068ff, #5ea6ff);
+  --no: light-dark(#cf222e, #ff7b72);
+  --yes: light-dark(#1a7f37, #3fb950);
   --code-bg: light-dark(#0c1f45, #111a2c);
   --code-line: light-dark(#23365e, #26344e);
   --code-fg: light-dark(#f2f3f6, #f2f3f6);
@@ -115,8 +119,10 @@ main {
 
 h1,
 h2,
+h3,
 p,
 ul,
+ol,
 dl,
 dd,
 figure,
@@ -124,9 +130,15 @@ pre {
   margin: 0;
 }
 
-ul {
+ul,
+ol {
   padding: 0;
   list-style: none;
+}
+
+img,
+svg {
+  display: block;
 }
 
 a {
@@ -249,40 +261,35 @@ pre {
   display: block;
 }
 
-/* The first screen: the name, what it is, the two actions and one real exchange. */
+/* The first screen: the mark, the promise, the two actions. */
 
 .hero {
   display: grid;
-  gap: 40px;
-  padding-top: 24px;
-  padding-bottom: 64px;
+  gap: 28px;
+  padding-top: 16px;
+  padding-bottom: 72px;
 }
 
-.name {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  column-gap: 14px;
+.hero-mark {
+  width: 112px;
+  height: 112px;
+  border-radius: 28px;
+}
+
+.hero h1 {
+  max-width: 13em;
+  font-size: clamp(40px, 10.5vw, 80px);
   font-weight: 500;
-  font-size: clamp(72px, 22vw, 160px);
-  line-height: 1;
-  letter-spacing: -0.045em;
+  line-height: 1.04;
+  letter-spacing: -0.035em;
 }
 
-.name small {
-  font-size: clamp(18px, 4.6vw, 24px);
-  font-weight: 400;
-  letter-spacing: 0;
+.hero .lead {
+  max-width: 28em;
+  margin-top: 20px;
   color: var(--muted);
-}
-
-.what {
-  max-width: 17em;
-  margin-top: 16px;
-  font-size: clamp(24px, 6.2vw, 38px);
-  font-weight: 300;
-  line-height: 1.25;
-  letter-spacing: -0.015em;
+  font-size: clamp(18px, 4.6vw, 22px);
+  line-height: 1.5;
 }
 
 .actions {
@@ -290,6 +297,12 @@ pre {
   flex-wrap: wrap;
   gap: 12px;
   margin-top: 32px;
+}
+
+.facts {
+  margin-top: 20px;
+  color: var(--muted);
+  font-size: 15px;
 }
 
 .button {
@@ -339,7 +352,596 @@ pre {
   }
 }
 
-/* A terminal: commands and answers, wrapped inside its own width. */
+@media (min-width: 1024px) {
+  .hero {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 64px;
+    padding-top: 56px;
+    padding-bottom: 120px;
+  }
+
+  .hero-mark {
+    order: 1;
+    width: 288px;
+    height: 288px;
+    border-radius: 72px;
+  }
+}
+
+/* A band of the page: its heading and a sentence, then what it shows. */
+
+.band {
+  padding-top: 56px;
+  padding-bottom: 64px;
+  border-top: 1px solid var(--line);
+}
+
+.intro {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 40px;
+}
+
+.intro h2 {
+  max-width: 18em;
+  font-size: clamp(30px, 6.4vw, 48px);
+  font-weight: 500;
+  line-height: 1.1;
+  letter-spacing: -0.025em;
+}
+
+.intro p {
+  max-width: 36em;
+  color: var(--muted);
+  font-size: 18px;
+}
+
+/* A link in a sentence keeps its line but reaches a 44 px target. */
+.intro a {
+  display: inline-block;
+  padding: 10px 0;
+  margin: -10px 0;
+}
+
+@media (min-width: 1024px) {
+  .band {
+    padding-top: 88px;
+    padding-bottom: 96px;
+  }
+
+  .intro {
+    margin-bottom: 56px;
+  }
+}
+
+/* Many agents, one Kiwi, one repository: stacked on a phone, side by side on a wide screen. */
+
+.net {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.net-agents {
+  display: grid;
+  justify-items: center;
+  gap: 16px;
+}
+
+.net-label {
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.agents {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  max-width: 34rem;
+}
+
+.agents li {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg);
+  font-size: 15px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.agents svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: currentColor;
+}
+
+.agents .glyph {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.fan,
+.link {
+  display: none;
+}
+
+.stem {
+  width: 4px;
+  height: 48px;
+  margin: 12px 0;
+}
+
+.wire,
+.wires path {
+  fill: none;
+  stroke: var(--line-strong);
+  stroke-width: 1.25;
+}
+
+.pulse,
+.pulses path {
+  fill: none;
+  stroke: var(--pulse);
+  stroke-width: 4;
+  stroke-linecap: round;
+  stroke-dasharray: 0.5 99.5;
+  animation: flow 2.8s linear infinite;
+}
+
+.pulses path:nth-child(2) {
+  animation-delay: -0.6s;
+}
+
+.pulses path:nth-child(3) {
+  animation-delay: -1.9s;
+}
+
+.pulses path:nth-child(4) {
+  animation-delay: -1.1s;
+}
+
+.pulses path:nth-child(5) {
+  animation-delay: -2.4s;
+}
+
+.pulses path:nth-child(6) {
+  animation-delay: -0.3s;
+}
+
+.pulses path:nth-child(7) {
+  animation-delay: -1.5s;
+}
+
+.pulses path:nth-child(8) {
+  animation-delay: -2.1s;
+}
+
+.pulses path:nth-child(9) {
+  animation-delay: -0.9s;
+}
+
+/* Each dot runs from the end of its wire to the start: from the repository into Kiwi, and
+   from Kiwi out to each agent. */
+@keyframes flow {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: 100;
+  }
+}
+
+.hub {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  width: 100%;
+  max-width: 17rem;
+  padding: 24px 20px;
+  border: 1.5px solid var(--primary);
+  border-radius: 24px;
+  background: var(--bg);
+  text-align: center;
+}
+
+.hub img {
+  border-radius: 18px;
+}
+
+.hub-name {
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.hub-facts {
+  display: grid;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 15px;
+  line-height: 1.4;
+  text-align: left;
+}
+
+.hub-facts li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.hub-facts li::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--pulse);
+}
+
+.repo {
+  display: grid;
+  justify-items: center;
+  gap: 16px;
+  width: 100%;
+  max-width: 22rem;
+}
+
+.repo-card {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.repo-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+  font-weight: 600;
+  font-size: 15px;
+}
+
+.repo-head svg {
+  width: 18px;
+  height: 18px;
+  fill: currentColor;
+}
+
+.branch {
+  margin-left: auto;
+  color: var(--muted);
+  font: 400 13px var(--mono);
+}
+
+.tree {
+  display: grid;
+  gap: 2px;
+  padding: 12px 16px 14px;
+  font: 13px/1.7 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.tree .gov {
+  color: var(--muted);
+}
+
+.tree li:not(.gov) + .gov {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.net figcaption {
+  display: grid;
+  justify-items: center;
+  max-width: 40em;
+  margin-top: 32px;
+  color: var(--muted);
+  font-size: 15px;
+  text-align: center;
+}
+
+.net figcaption a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  font-weight: 500;
+}
+
+@media (min-width: 1024px) {
+  .net {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 120px auto 80px minmax(0, 1fr);
+    grid-template-rows: auto auto auto;
+    align-items: center;
+    row-gap: 16px;
+  }
+
+  .net-agents,
+  .repo {
+    display: contents;
+  }
+
+  .net-agents .net-label {
+    grid-area: 1 / 1;
+    justify-self: end;
+  }
+
+  .repo .net-label {
+    grid-area: 1 / 5;
+    justify-self: start;
+  }
+
+  .agents {
+    grid-area: 2 / 1;
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: flex-end;
+    justify-self: end;
+  }
+
+  .fan {
+    display: block;
+    grid-area: 2 / 2;
+    width: 120px;
+    height: 460px;
+  }
+
+  .stem {
+    display: none;
+  }
+
+  .hub {
+    grid-area: 2 / 3;
+    width: 288px;
+  }
+
+  .link {
+    display: block;
+    grid-area: 2 / 4;
+    width: 80px;
+    height: 4px;
+  }
+
+  .repo-card {
+    grid-area: 2 / 5;
+    justify-self: start;
+    max-width: 20rem;
+  }
+
+  .net figcaption {
+    grid-area: 3 / 1 / 4 / 6;
+    justify-self: center;
+  }
+}
+
+/* Before and after: the same four agents, apart and then joined. */
+
+.compare {
+  display: grid;
+  gap: 16px;
+}
+
+.side {
+  display: grid;
+  grid-template-rows: subgrid;
+  grid-row: span 6;
+  gap: 0;
+  align-content: start;
+  padding: 24px 20px;
+  border: 1px solid var(--line);
+  border-radius: 24px;
+}
+
+.before {
+  background: var(--surface);
+}
+
+.after {
+  border: 1.5px solid var(--primary);
+}
+
+.scene {
+  width: 100%;
+  max-width: 20rem;
+  height: auto;
+  margin: 0 auto 24px;
+}
+
+.scene .bots rect,
+.scene .docs rect,
+.scene .doc {
+  fill: var(--bg);
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}
+
+.scene .eyes circle {
+  fill: var(--fg);
+}
+
+.scene .loose path {
+  fill: none;
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+  stroke-dasharray: 3 4;
+}
+
+.scene .ne path {
+  fill: none;
+  stroke: var(--no);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.scene .joined path {
+  fill: none;
+  stroke: var(--pulse);
+  stroke-width: 1.75;
+}
+
+.scene .doc-lines {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.side-name {
+  margin-bottom: 12px;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.rows {
+  display: contents;
+}
+
+.rows li {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+
+.rows li:last-child {
+  padding-bottom: 0;
+}
+
+.mark {
+  width: 20px;
+  height: 20px;
+  margin-top: 3px;
+  fill: none;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.mark.no {
+  stroke: var(--no);
+}
+
+.mark.yes {
+  stroke: var(--yes);
+}
+
+@media (min-width: 768px) {
+  .compare {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 24px;
+  }
+
+  .side {
+    padding: 32px;
+  }
+}
+
+/* The three diagrams: each in the reader's theme, at its own size; narrower screens scroll it
+   inside its frame rather than shrink its text. */
+
+.diagram {
+  display: grid;
+  gap: 20px;
+}
+
+.diagram + .diagram {
+  margin-top: 56px;
+}
+
+.diagram h3 {
+  font-size: 24px;
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+
+.diagram-text p {
+  max-width: 34em;
+  margin-top: 8px;
+  color: var(--muted);
+}
+
+.pan {
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  justify-self: start;
+}
+
+.pan img {
+  width: 900px;
+  max-width: none;
+  height: auto;
+}
+
+.on-dark {
+  display: none;
+}
+
+:root[data-theme="dark"] .on-light {
+  display: none;
+}
+
+:root[data-theme="dark"] .on-dark {
+  display: block;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .on-light {
+    display: none;
+  }
+
+  :root:not([data-theme="light"]) .on-dark {
+    display: block;
+  }
+}
+
+.pan-hint {
+  margin-top: -8px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+@media (min-width: 968px) {
+  .pan-hint {
+    display: none;
+  }
+}
+
+@media (min-width: 1200px) {
+  .diagram {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    column-gap: 48px;
+  }
+
+  .diagram + .diagram {
+    margin-top: 72px;
+  }
+}
+
+/* A terminal: commands, wrapped inside its own width. */
 
 .term {
   min-width: 0;
@@ -370,48 +972,9 @@ pre {
   overflow-wrap: anywhere;
 }
 
-.call {
-  display: grid;
-  gap: 14px;
-  padding: 16px 18px 18px;
-  border-top: 1px solid var(--code-line);
-  font-family: var(--mono);
-  font-size: 13px;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
-}
-
-.hits {
-  display: grid;
-  gap: 12px;
-}
-
-.hits li {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 12px;
-}
-
-.hits .m {
-  display: block;
-  margin-top: 2px;
-}
-
-.term .p,
-.term .m {
-  color: var(--code-muted);
-}
-
 .term .p {
+  color: var(--code-muted);
   user-select: none;
-}
-
-.term .k {
-  color: var(--code-key);
-}
-
-.term .ok {
-  color: var(--code-ok);
 }
 
 .copy {
@@ -430,61 +993,68 @@ pre {
   background: var(--code-line);
 }
 
-/* The sections below: a heading and a sentence or two, side by side from a tablet up. */
+/* The four steps: a number, what to do, the command. */
 
-.section {
+.steps {
   display: grid;
-  gap: 12px;
-  padding-top: 36px;
-  padding-bottom: 44px;
-  border-top: 1px solid var(--line);
-}
-
-.section h2 {
-  font-size: clamp(26px, 5vw, 32px);
-  font-weight: 500;
-  line-height: 1.2;
-  letter-spacing: -0.015em;
-}
-
-.section p {
-  max-width: 34em;
-  color: var(--muted);
-  font-size: 18px;
+  gap: 32px;
+  max-width: 56rem;
+  counter-reset: step;
 }
 
 .steps li {
   display: grid;
-  gap: 4px;
-  padding: 12px 0;
-  border-bottom: 1px solid var(--line);
+  grid-template-columns: 36px minmax(0, 1fr);
+  column-gap: 16px;
+  row-gap: 12px;
+  counter-increment: step;
 }
 
-.steps li:first-child {
-  padding-top: 0;
+.steps li::before {
+  content: counter(step);
+  grid-row: span 3;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  font-weight: 600;
+  font-size: 15px;
 }
 
-.steps li:last-child {
-  border-bottom: 0;
-  padding-bottom: 0;
-}
-
-.steps li > span {
-  color: var(--muted);
+.steps li > p {
+  align-self: center;
   font-size: 18px;
 }
 
-.steps a,
-.go {
+.steps li > * {
+  grid-column: 2;
+}
+
+.step-links {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 20px;
+  margin: -8px 0 -4px;
+}
+
+.step-links a {
   display: inline-flex;
   align-items: center;
-  justify-self: start;
   min-height: 44px;
   font-weight: 500;
 }
 
-.steps .term {
-  margin-top: 8px;
+@media (max-width: 639px) {
+  .steps li::before {
+    grid-row: auto;
+  }
+
+  .steps li > .term,
+  .steps li > .step-links {
+    grid-column: 1 / -1;
+  }
 }
 
 /* A document: the privacy page and the missing page. */
@@ -571,7 +1141,7 @@ pre {
   color: var(--muted);
 }
 
-/* The foot: the name and four links. */
+/* The foot: the name and the links, and on the home page whose marks those are. */
 
 .foot {
   border-top: 1px solid var(--line);
@@ -618,42 +1188,19 @@ pre {
   color: inherit;
 }
 
-@media (min-width: 768px) {
-  .section {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
-    gap: 32px;
-    padding-top: 48px;
-    padding-bottom: 56px;
-  }
-
-  .steps li {
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: center;
-    column-gap: 24px;
-  }
-
-  .steps li:has(.term) {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-@media (min-width: 1024px) {
-  .hero {
-    grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
-    align-items: center;
-    gap: 64px;
-    padding-top: 72px;
-    padding-bottom: 112px;
-  }
-
-  .term pre,
-  .call {
-    font-size: 14px;
-  }
+.foot .owners {
+  flex-basis: 100%;
+  font-size: 13px;
 }
 
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none !important;
+  }
+
+  .pulse,
+  .pulses path {
+    animation: none;
+    stroke: none;
   }
 }

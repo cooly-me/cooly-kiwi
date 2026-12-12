@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="624" viewBox="0 0 900 624" role="img" aria-labelledby="title desc">
+<title id="title">Kiwi retrieval cascade</title>
+<desc id="desc">A search runs inside the caller&#x27;s view, as rounds of calls from the coordinator to the corpus&#x27;s shards and to the Embedder and Reranker ports: exact key lookups with glossary expansion, one embedding call for every query, phase 1 (the view&#x27;s live statistics and dense candidates by Hamming distance), phase 2 (BM25F with the global statistics, int8 rescoring and the graph neighbours), fusion with status priors, an adaptive rerank, and the token-budget cut.</desc>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:#e6edf3}
+.mono{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace}
+.t{font-size:14px;font-weight:600}
+.s{font-size:12px;fill:#9198a1}
+.b{font-size:12.5px}
+.code{font-size:11.5px}
+.lane{font-size:11px;font-weight:700;letter-spacing:.08em;fill:#9198a1}
+.el{font-size:11.5px;fill:#9198a1}
+.acc{fill:#79c0ff;font-weight:600}
+.bg{fill:#0d1117}
+.panel{fill:#151b23;stroke:#3d444d}
+.node{fill:#0d1117;stroke:#4d5560;stroke-width:1.2}
+.key{fill:#0f2647;stroke:#4493f8;stroke-width:1.6}
+.gate{fill:#2b2111;stroke:#d29922;stroke-width:1.6}
+.plug{fill:#0d1117;stroke:#7d8590;stroke-width:1.2;stroke-dasharray:5 4}
+.view{fill:none;stroke:#4493f8;stroke-width:1.4;stroke-dasharray:6 4}
+.edge{stroke:#9198a1;stroke-width:1.5;fill:none}
+.dash{stroke-dasharray:5 4}
+.head{fill:#9198a1}
+.off{fill:#262c36}
+.c0{fill:#3fb950}.c1{fill:#4493f8}.c2{fill:#f0883e}
+.tag{font-size:10.5px;font-weight:600;letter-spacing:.04em;fill:#9198a1}
+</style>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="head"/></marker></defs>
+<rect width="900" height="624" rx="12" class="bg"/>
+<rect x="230" y="10" width="440" height="44" rx="22" class="node"/>
+<text x="450" y="37" text-anchor="middle" class="mono b">kiwi_search { queries[], filters, budget, limit }</text>
+<path d="M450 54 V80" class="edge" marker-end="url(#a)"/>
+<rect x="24" y="82" width="852" height="470" rx="14" class="view"/>
+<text x="44" y="108" class="lane">INSIDE THE CALLER&#x27;S VIEW</text>
+<text x="856" y="108" text-anchor="end" class="el">hidden atoms are never matched, scored or counted</text>
+<text x="856" y="134" text-anchor="end" class="tag">WHERE IT RUNS</text>
+<rect x="96" y="146" width="168" height="44" rx="10" class="node"/>
+<text x="112" y="173" class="t">1  Exact keys</text>
+<text x="284" y="165" class="b">key tables: ids, paths, titles, headings, glossary terms</text>
+<text x="284" y="182" class="s">a matched term adds its aliases · a named document scopes the rest</text>
+<text x="856" y="173" text-anchor="end" class="tag">SHARDS</text>
+<path d="M180 190 V200" class="edge" marker-end="url(#a)"/>
+<rect x="96" y="200" width="168" height="44" rx="10" class="plug"/>
+<text x="112" y="227" class="t">2  Embed</text>
+<text x="284" y="219" class="b">every query in one call, if the deployment has an embedder</text>
+<text x="284" y="236" class="s">only classes plugin:embedder may read have vectors</text>
+<text x="856" y="227" text-anchor="end" class="tag">EMBEDDER</text>
+<path d="M180 244 V254" class="edge" marker-end="url(#a)"/>
+<rect x="96" y="254" width="168" height="44" rx="10" class="node"/>
+<text x="112" y="281" class="t">3  Phase 1</text>
+<text x="284" y="273" class="b">live document frequencies of the view&#x27;s classes, summed</text>
+<text x="284" y="290" class="s">dense candidates by Hamming distance over 256-bit codes</text>
+<text x="856" y="281" text-anchor="end" class="tag">SHARDS</text>
+<path d="M180 298 V308" class="edge" marker-end="url(#a)"/>
+<rect x="96" y="308" width="168" height="44" rx="10" class="node"/>
+<text x="112" y="335" class="t">4  Phase 2</text>
+<text x="284" y="327" class="b">BM25F with the global statistics · title ×3, breadcrumb ×1.5</text>
+<text x="284" y="344" class="s">int8 rescoring of the global nearest 200 · graph neighbours</text>
+<text x="856" y="335" text-anchor="end" class="tag">SHARDS</text>
+<path d="M180 352 V362" class="edge" marker-end="url(#a)"/>
+<rect x="96" y="362" width="168" height="44" rx="10" class="key"/>
+<text x="112" y="389" class="t">5  Fusion</text>
+<text x="284" y="381" class="b">reciprocal rank fusion (k = 60) across tiers, queries and corpora</text>
+<text x="284" y="398" class="s">approved ×1.02 · deprecated atoms redirect to their successor</text>
+<text x="856" y="389" text-anchor="end" class="tag">COORDINATOR</text>
+<path d="M180 406 V416" class="edge" marker-end="url(#a)"/>
+<rect x="96" y="416" width="168" height="44" rx="10" class="plug"/>
+<text x="112" y="443" class="t">6  Rerank</text>
+<text x="284" y="435" class="b">off by default · skipped on a clear margin or an exact top</text>
+<text x="284" y="452" class="s">reads only what plugin:reranker may · on failure the order stands</text>
+<text x="856" y="443" text-anchor="end" class="tag">RERANKER</text>
+<path d="M180 460 V470" class="edge" marker-end="url(#a)"/>
+<rect x="96" y="470" width="168" height="44" rx="10" class="key"/>
+<text x="112" y="497" class="t">7  Budget cut</text>
+<text x="284" y="489" class="b">each query keeps its own best three · L0 first, then L1</text>
+<text x="284" y="506" class="s">until the budget is spent (1,000 tokens a query by default)</text>
+<text x="856" y="497" text-anchor="end" class="tag">COORDINATOR</text>
+<text x="450" y="540" text-anchor="middle" class="el">each round&#x27;s shard answers are merged by global ordinal: the same bytes whatever the layout</text>
+<path d="M450 552 V578" class="edge" marker-end="url(#a)"/>
+<rect x="150" y="580" width="600" height="34" rx="17" class="node"/>
+<text x="450" y="602" text-anchor="middle" class="b">ranked atoms at L1 or L0 · why each matched · warnings · the snapshot</text>
+</svg>
