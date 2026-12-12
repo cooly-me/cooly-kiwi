@@ -5,6 +5,15 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const PUBLIC = join(dirname(fileURLToPath(import.meta.url)), "..", "public");
+/** The repository's diagrams, which the site serves under /diagrams. */
+const DIAGRAMS = join(
+  dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "..",
+  "..",
+  "assets",
+  "diagrams",
+);
 const read = (name: string): string => readFileSync(join(PUBLIC, name), "utf8");
 
 /** Every page, as its path under public/: the English ones at the root, the Vietnamese in vi/. */
@@ -33,6 +42,16 @@ function fileOf(path: string): string {
 /** The URL a page is served at. */
 function urlOf(page: string): string {
   return `${ORIGIN}/${page.replace(/index\.html$/, "").replace(/\.html$/, "")}`;
+}
+
+/** The text an attribute or a text node holds, with the entities these pages use decoded. */
+function text(html: string): string {
+  return html
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
 }
 
 /** The bodies of a page's inline scripts. */
@@ -90,7 +109,11 @@ const TEXT: readonly (readonly [string, string])[] = [
 const MARKS: readonly (readonly [string, string])[] = [
   ["focus", "bg"],
   ["line-strong", "bg"],
+  ["line-strong", "surface"],
   ["primary", "bg"],
+  ["pulse", "bg"],
+  ["no", "surface"],
+  ["yes", "bg"],
 ];
 
 describe("colour", () => {
@@ -129,7 +152,10 @@ describe("colour", () => {
 
 describe("layout", () => {
   it("sets no fixed width a 320 px screen could not hold", () => {
-    for (const match of read("site.css").matchAll(/(?:^|[\s;{])(?:min-)?width:\s*(\d+)px/g)) {
+    // A diagram keeps its own width inside a frame that scrolls sideways (.pan), so its text
+    // stays readable on a phone.
+    const css = read("site.css").replace(/\.pan img\s*{[^}]*}/, "");
+    for (const match of css.matchAll(/(?:^|[\s;{])(?:min-)?width:\s*(\d+)px/g)) {
       expect(Number(match[1]), match[0]).toBeLessThanOrEqual(288);
     }
   });
@@ -144,6 +170,24 @@ describe("layout", () => {
       const inTerm = [...html.matchAll(/class="term"[\s\S]*?<pre[\s>]/g)].length;
       expect(inTerm, page).toBe(blocks);
     }
+  });
+
+  it("scrolls a diagram inside its frame, which a keyboard can reach", () => {
+    const pan = /\.pan\s*{([^}]*)}/.exec(read("site.css"))?.[1] ?? "";
+    expect(pan).toContain("overflow-x: auto");
+    for (const page of PAGES) {
+      for (const frame of read(page).matchAll(/<div class="pan"[^>]*>/g)) {
+        expect(frame[0], page).toMatch(/tabindex="0"/);
+        expect(frame[0], page).toMatch(/aria-label="[^"]+"/);
+      }
+    }
+  });
+
+  it("stops the moving dots for a reader who asks for less motion", () => {
+    const reduced = /@media \(prefers-reduced-motion: reduce\)\s*{([\s\S]*)}\s*$/.exec(
+      read("site.css"),
+    )?.[1];
+    expect(reduced).toMatch(/\.pulses path\s*{[^}]*animation: none/);
   });
 
   it("loads the font's latin and vietnamese faces from this site", () => {
@@ -236,11 +280,47 @@ describe("pages", () => {
     expect(html).toMatch(/<script src="\/site\.js" defer><\/script>/);
   });
 
+  it.each(PAGES)("%s sizes every image and describes the ones that carry meaning", (page) => {
+    for (const tag of read(page).match(/<img\b[^>]*>/g) ?? []) {
+      expect(tag, page).toMatch(/\swidth="\d+"/);
+      expect(tag, page).toMatch(/\sheight="\d+"/);
+      expect(tag, page).toMatch(/\salt="[^"]*"/);
+      if (tag.includes("/diagrams/")) {
+        expect(tag, page).toMatch(/\salt="[^"]{40,}"/);
+        expect(tag, page).toContain('loading="lazy"');
+      }
+    }
+  });
+
+  it.each(PAGES)("%s shows each diagram in the light and the dark theme", (page) => {
+    const shown = [
+      ...read(page).matchAll(
+        /class="on-(light|dark)"\s+src="\/diagrams\/([a-z]+)-(light|dark)\.svg"/g,
+      ),
+    ];
+    for (const [, theme, , file] of shown) expect(file).toBe(theme);
+    const names = (theme: string): string[] =>
+      shown.filter((m) => m[1] === theme).map((m) => m[2] ?? "");
+    expect(names("dark")).toEqual(names("light"));
+  });
+
+  it("serves the repository's diagrams unchanged, one file for each theme", () => {
+    const served = readdirSync(join(PUBLIC, "diagrams")).sort();
+    expect(served).toEqual(readdirSync(DIAGRAMS).sort());
+    for (const file of served) {
+      expect(readFileSync(join(PUBLIC, "diagrams", file)), file).toEqual(
+        readFileSync(join(DIAGRAMS, file)),
+      );
+    }
+  });
+
   it.each(PAGES)("%s copies exactly the command it shows", (page) => {
     const html = read(page);
-    const copies = [...html.matchAll(/data-copy="([^"]+)"/g)].map((m) => m[1] ?? "");
-    const shown = [...html.matchAll(/<pre><span class="p">\$ <\/span>([^<]+)<\/pre>/g)].map(
-      (m) => m[1] ?? "",
+    const copies = [...html.matchAll(/data-copy=(?:"([^"]+)"|'([^']+)')/g)].map((m) =>
+      text(m[1] ?? m[2] ?? ""),
+    );
+    const shown = [...html.matchAll(/<pre><span class="p">\$ <\/span>([^<]+)<\/pre>/g)].map((m) =>
+      text(m[1] ?? ""),
     );
     expect(copies).toEqual(shown);
   });
