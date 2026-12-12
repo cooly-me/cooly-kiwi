@@ -144,7 +144,9 @@ export interface CorpusClient {
   verifyToken(id: string, secretHash: string): Promise<TokenRecord | null>;
   /**
    * Revokes at once and puts `token:<id>` on the deny-list; `false` when unknown. An agent's
-   * token is revoked with its whole family: every token rotated from the same first one.
+   * token is revoked with its whole family: every token rotated from the same first one. Every
+   * agent token issued through it (`issued_via` `token:<id>`) is revoked too, with its family,
+   * in the same transaction, so the revocation outlasts the deny entry.
    */
   revokeToken(id: string): Promise<boolean>;
   listTokens(owner: string | null): Promise<readonly TokenRecord[]>;
@@ -1469,6 +1471,15 @@ export class CoordinatorCore {
       const family = asOptionalString(row.family);
       if (family !== null) {
         this.#revokeFamily(family, `revoked with ${id}`);
+      }
+      // What this token issued goes with it, for good: the deny entry above ends with the
+      // token's own expiry, and an agent token it issued may live longer.
+      const issued = this.#sql.exec(
+        "SELECT DISTINCT coalesce(family, id) AS family FROM tokens WHERE issued_via = ? AND revoked_at IS NULL",
+        `token:${id}`,
+      );
+      for (const entry of issued) {
+        this.#revokeFamily(asString(entry.family), `issued through revoked token ${id}`);
       }
       return true;
     });

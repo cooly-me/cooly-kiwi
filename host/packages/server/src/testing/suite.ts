@@ -832,7 +832,8 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
           action: "revoke_token",
           id: personal.json?.id,
         });
-        expect(await viaToken()).toBe(403);
+        // Revoked with the token it was issued through, for good.
+        expect(await viaToken()).toBe(401);
       });
 
       it("lets an agent rotate its own token, with no person, at most once a day", async () => {

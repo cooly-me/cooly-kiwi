@@ -29,7 +29,8 @@ before 1.0, a minor version may break compatibility, and its section says how to
   who issued it and the credential they issued it through, may live the full
   `[tokens] agent_max_days` however soon that admin's sign-in ends, and stops once the
   issuer is no longer an admin, while the issuer is denied, or once that credential is denied
-  or (a token) revoked. Tokens
+  or (a token) revoked; revoking a token revokes for good the agent tokens issued through it.
+  Tokens
   issued before keep the earlier rule until they expire; rotating one records the agent's
   `owner` as its issuer while that person is an admin. `list_tokens` shows each token's
   issuer and rotation, and revoking a token revokes every token rotated from the same one.

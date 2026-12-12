@@ -858,6 +858,38 @@ export function describeCorpusCoordinator(
           ).rejects.toSatisfy((e) => isPortError(e, "invalid_argument"));
         });
 
+        it("revokes for good the agent tokens a revoked token issued, past its own expiry", async () => {
+          const { harness, corpus } = await setup();
+          const personal = mintToken(new SeededRandom(51));
+          await corpus.putToken({
+            id: personal.id,
+            secretHash: personal.secretHash,
+            owner: "owner",
+            kind: "personal",
+            scopes: ["kiwi:admin", "kiwi:read"],
+            expiresAt: harness.now() + 300,
+          });
+          const agent = await agentToken(harness, corpus, 52, {
+            issuer: "owner",
+            issuedVia: `token:${personal.id}`,
+          });
+          const { next, input } = rotation(agent.id, 53, harness);
+          expect((await corpus.rotateToken(input)).outcome).toBe("rotated");
+          const other = await agentToken(harness, corpus, 54);
+          expect(await corpus.revokeToken(personal.id)).toBe(true);
+          expect(await corpus.verifyToken(next.id, next.secretHash)).toBeNull();
+          // The admin's token has expired, and its deny entry with it: what it issued stays out.
+          await harness.advance(450);
+          expect(await corpus.denied([`token:${personal.id}`])).toEqual([]);
+          expect(await corpus.verifyToken(next.id, next.secretHash)).toBeNull();
+          expect(await corpus.verifyToken(agent.id, agent.secretHash)).toBeNull();
+          const listed = await corpus.listTokens("bot");
+          expect(listed.filter((t) => t.id !== other.id).every((t) => t.revokedAt !== null)).toBe(
+            true,
+          );
+          expect(await corpus.verifyToken(other.id, other.secretHash)).not.toBeNull();
+        });
+
         it("revokes a whole family with any of its tokens", async () => {
           const { harness, corpus } = await setup();
           const old = await agentToken(harness, corpus, 37);

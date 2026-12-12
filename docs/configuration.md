@@ -394,7 +394,8 @@ RPC through the `KiwiIngest` entrypoint, naming a principal of `principals.yaml`
     sign-in ends. It records that admin as its **issuer**, and the credential it was issued
     through, and answers to them on every use: it stops once the issuer is no longer an
     admin of the served `principals.yaml`, while the issuer is denied (`principal:<id>`),
-    when that credential is denied (`credential:<grant or token id>`) or, for a token, revoked,
+    when that credential is denied (`credential:<grant or token id>`) or, for a token, revoked
+(revoking a token revokes for good every agent token issued through it, with its family),
     at its expiry, when it is revoked or denied, or when its agent, the agent's `owner` or its
     client leaves `principals.yaml`. While a deployment switches to a release that records
     issuers, a token its older coordinator stores without one keeps the earlier bound, the
@@ -558,7 +559,7 @@ Listed only for an admin whose credential carries `kiwi:admin`.
 | `status` | | The origin, the served snapshot, the forge, the telemetry destinations. |
 | `issue_token` | `agent`, `scopes` (1 to 32, within the admin's, never `kiwi:admin`), `expires_in_days` (1 to `[tokens] agent_max_days`), `client` (a listed client; default the admin's) | Issues an agent's token, with the admin as its issuer. |
 | `list_tokens` | `owner` | Lists tokens, all or one owner's, with each one's `issuer`, `issued_via`, `rotated_at` and `replaced_by`. |
-| `revoke_token` | `id` | Revokes a token at once, with every token of its family. |
+| `revoke_token` | `id` | Revokes a token at once, with every token of its family and every agent token issued through it (and theirs). |
 | `deny`, `allow` | `subject` (`principal:<id>`, `client:<id>`, `token:<id>` or `credential:<grant id>`), `minutes` (1 to 525,600), `reason` | Refuses a subject on every request and refresh for that long, or lifts it. |
 | `telemetry` | `telemetry` (`pause`, `resume`, `replay`), `destination`, `reason` (pause), `from_seq` (replay) | Pauses a destination for at most 24 hours (its events wait and are retried), resumes it, or sends the archive again from a batch (at most 500 batches a call; answers `next_seq`). |
 | `register_client` | `client_name`, `redirect_uris` (1 to 10) | Registers a public OAuth client without a metadata document and answers its id, to list under `clients`. |
