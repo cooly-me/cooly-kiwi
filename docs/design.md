@@ -137,9 +137,9 @@ The **manifest** (`kiwi-core/src/manifest.rs`) holds the snapshot:
 | embedder | its name, model, dimensions and network, the classes its policy let it read, and per document how many atoms want a vector and how many have one |
 
 Statistics are integers summed in a fixed order, so a query's view gives the same document
-counts and average lengths whatever the segment layout. Formats carry two revisions:
-`format_revision` (how segments and manifests are read; a reader accepts the previous one
-too) and `compile_revision` (how documents compile, how atoms are analysed and indexed, and
+counts and average lengths whatever the segment layout. Two kinds of revision are recorded: the
+format revisions of segments and manifests (how they are read; a reader accepts the previous
+one too) and `compile_revision` (how documents compile, how atoms are analysed and indexed, and
 how access is matched; a snapshot of another compile revision is rebuilt in full).
 "Byte-identical" is defined within one engine version.
 
@@ -186,12 +186,15 @@ fail the same way.
 Kiwi Connect, or the deployment's own App's webhook), and the build runs as a durable job
 with steps whose outputs are keys in the blob store: plan, compile (64 documents a step, or
 the commit's archive in one step for a large build), embed, assemble, hydrate, publish,
-activate. One writer per corpus holds a lease in the corpus coordinator, renewed within every
-step; a step that lost it fails and is retried. The build publishes by moving the corpus's
-pointer to the new manifest by compare-and-set, only to a descendant of the served commit; a
-force-push re-roots explicitly, to the commit the branch points at. A build of a commit the
-branch has moved past publishes nothing. Then the shards activate the new manifest, fenced by
-the pointer's generation so a late activation never moves a shard back.
+activate. One writer per corpus holds a lease in the corpus coordinator from the plan to the
+publish, renewed within each step; a step that lost it fails and is retried. The build
+publishes by moving the corpus's pointer to the new manifest by compare-and-set, only to a
+descendant of the served commit; a force-push re-roots explicitly, to the commit the branch
+points at. A build publishes nothing when the served snapshot already holds its commit, or
+when its commit is off the served lineage and the branch no longer points at it; when the
+served snapshot moved while it ran, it starts again on the new one. Then the shards activate
+the new manifest, fenced by the pointer's generation so a late activation never moves a shard
+back.
 
 - **Reconcile.** Every five minutes a tick compares the forge's head with the served commit
   and rebuilds a lost signal, backfills missing vectors, flushes record memtables and
@@ -204,12 +207,14 @@ the pointer's generation so a late activation never moves a shard back.
 - **Pull-request checks.** Every pull request into the served branch is checked on GitHub's
   test merge commit against the served snapshot: full-corpus lint, key checks and the policy
   tests, posted as the `kiwi` check run with each finding annotated at its line. A check fails
-  on invalid governance, documents that do not compile, duplicate ids, failing policy tests
-  and new lint errors; existing findings are annotated, never held against the pull request.
+  when the pull request does not merge, and on invalid governance, documents that do not
+  compile, duplicate ids, failing policy tests and new lint errors; existing findings are
+  annotated, never held against the pull request.
 
 `kiwi build` runs the same build natively, on a directory or a Git commit (read from the
 commit's tree with `gix`, without a checkout), into a local blob directory, `.kiwi/build`.
-`kiwi lint` and `kiwi check` build without writing; `check` fails as a pull-request check does.
+`kiwi lint` and `kiwi check` build without writing. `check` fails on what a pull-request check
+fails on, except that every lint error counts, not only new ones.
 
 ## Atoms and zoom levels
 
@@ -364,11 +369,10 @@ installation, so a client's grant only narrows what a person reads, and `kiwi:ad
 a client only when its entry says `admin: true`, and only through a loopback redirect.
 
 **Kiwi tokens** (`kiwi_<id>_<secret>`) are shown once, stored hashed in the corpus
-coordinator, scoped, expiring, and revocable at once. A person's own token never holds more
-than the credential that issued it: its scopes are within the issuer's, it keeps the issuing
-credential's client (so the client's grant still narrows it), and it never outlives the
-issuing token. An agent's token is issued by an admin, never with `kiwi:admin`. Tokens from
-any other issuer are never accepted.
+coordinator, scoped, expiring, and revocable at once. A person's own token keeps the client
+that issued it, so the client's grant still narrows it, and never holds more than the
+credential that issued it ([configuration.md](configuration.md#credentials-and-scopes) has the
+rules). Tokens from any other issuer are never accepted.
 
 **Refreshes are checked again.** A refresh re-checks the person and the client against the
 served governance and the deny-list. A person or client gone from governance ends the grant;
@@ -542,15 +546,17 @@ the ingest API (`POST /ingest/<corpus>`, a Kiwi token with `kiwi:ingest:<corpus>
 Cloudflare, the `KiwiIngest` RPC entrypoint another Worker binds.
 
 - A record compiles through the shared compile cache into the memtable of the corpus's first
-  shard and is searchable as soon as it is embedded, which the ingest call does at once. A
-  background flush turns the memtable into a segment and publishes it. A shard's memtable
-  holds at most 8 MiB; past it, writes are refused as busy until a flush drains it.
+  shard. Once the corpus has published its first snapshot, a record is searchable as soon as
+  it is embedded, which the ingest call does at once. A background flush turns the memtable
+  into a segment and publishes it. A shard's memtable holds at most 8 MiB; past it, writes are
+  refused as busy until a flush drains it.
 - A **reconcile session** (`begin`, `put`…, `commit`) replaces the whole set: it deletes
   absent records only when it is complete and its count matches.
-- Paths must fall under the corpus's declared prefixes, and frontmatter `access:` is refused:
-  a record's access comes from `KIWIOWNERS`. When the repository's `KIWIOWNERS` or atom sizes
-  change, every record is compiled again from its kept source, and until then the corpus is
-  not read at all, so a record is never served under rules it was not compiled under.
+- Paths must fall under the corpus's declared prefixes, and frontmatter `access:` is refused: a
+  record's access comes from `KIWIOWNERS`. When the repository's `KIWIOWNERS` or
+  `.kiwi/kiwi.toml` changes, every record is compiled again from its kept source, and until
+  then the corpus is not read at all, so a record is never served under rules it was not
+  compiled under.
 
 **Federation.** A server answers its repository's corpus together with every record corpus
 that has published a snapshot, in one call. Every id in a federated answer is qualified with
@@ -630,11 +636,11 @@ Models are optional, and each sits behind a port:
 | `Reranker` | Workers AI, `@cf/baai/bge-reranker-base` | a `/rerank` endpoint as vLLM, TEI and Jina serve | the fused order stands |
 
 **Models are principals.** The embedder is the policy's principal `plugin:embedder` and the
-reranker `plugin:reranker`, with the client `plugin` and the channel `network` (or `local`
-for a model on the same machine): an atom is sent to a model only when its whole access chain
-is one that principal may read. Atoms of other classes get no vector and are searched
-lexically; the reranker leaves them where fusion put them. Each manifest records the embedder
-and the classes it was allowed, so a change of policy or model re-embeds exactly the
+reranker `plugin:reranker`, with the client `plugin` and the channel `network` (the authoring
+CLI's `hash` embedder is `plugin:hash` on `local`): an atom is sent to a model only when its
+whole access chain is one that principal may read. Atoms of other classes get no vector and are
+searched lexically; the reranker leaves them where fusion put them. Each manifest records the
+embedder and the classes it was allowed, so a change of policy or model re-embeds exactly the
 documents it affects.
 
 **Quota is a signal, not a failure.** An atom whose vector the embedder could not give (it
@@ -655,13 +661,13 @@ Three streams, each in an open standard, each sent only where the deployment say
 | Metrics | OTLP: calls, latency and empty results by tool, degraded answers | any OTLP collector; on Cloudflare also Analytics Engine |
 | Audit and product events | CloudEvents 1.0, signed per Standard Webhooks | webhooks in batches, at least once; an NDJSON archive in the blob store |
 
-**Every call is audited, and no record holds content.** Every tool call and resource read
-of an authenticated caller, answered, refused or failed, is one record of its corpus's audit
-chain: who, through which client and credential, on which channel, which tool and snapshot,
-how it ended, the ids of the atoms returned (only of atoms the caller can see) or named, how
-many matches the policy withheld, and the tokens of the answer. Requests refused before a tool
-runs (a credential refused, a rate limit, arguments that fail validation) have no audit
-record. What the caller asked for is recorded only when
+**Every call is audited, and no record holds content.** Every tool call and resource read of an
+authenticated caller, answered, refused or failed, is one record of its corpus's audit chain
+(and of each record corpus it read): who, through which client and credential, on which
+channel, which tool and snapshot, how it ended, the ids of the atoms returned (only of atoms
+the caller can see) or named, how many matches the policy withheld, and the tokens of the
+answer. Requests refused before a tool runs (a credential refused, a rate limit, arguments that
+fail validation) have no audit record. What the caller asked for is recorded only when
 `[telemetry] record_requests` is on, since query text can itself be confidential. A refusal's
 cause, which may concern content the caller cannot see, stays with the corpus coordinator.
 Audit is never sampled.
@@ -677,8 +683,10 @@ without a redeploy, and no telemetry ever goes to the Kiwi project.
 
 ## Ports and adapters
 
-Everything platform-specific sits behind a port in `host/packages/ports`, each with a
-conformance suite; an adapter is complete when it passes every suite.
+Everything platform-specific sits behind a port. The ports in `host/packages/ports` each have
+a conformance suite, and an adapter is complete when it passes every suite; `ForgeCredentials`
+lives in `host/packages/connect-client`, with one implementation for Kiwi Connect and one for
+a deployment's own App, which both adapters share.
 
 | Port | Provides | Cloudflare | Node |
 | --- | --- | --- | --- |
@@ -688,7 +696,7 @@ conformance suite; an adapter is complete when it passes every suite.
 | `JobRunner` | durable, idempotent jobs by id with retried steps | Workflows | a SQLite job table and a worker loop |
 | `EventBus` | at-least-once topics, one consumer per destination | Queues | a SQLite outbox |
 | `Scheduler` | periodic ticks | cron triggers | timers |
-| `Embedder`, `Reranker` | batch embed and rerank, with quota signals | Workers AI, or an OpenAI-compatible endpoint | an OpenAI-compatible endpoint |
+| `Embedder`, `Reranker` | batch embed and rerank, with quota signals | Workers AI | an OpenAI-compatible `/embeddings` endpoint; a `/rerank` endpoint |
 | `Secrets` | named secrets | Worker secrets | the environment, or files under the data directory |
 | `OAuthKV` | the OAuth library's storage | KV | SQLite |
 | `ForgeCredentials` | installation tokens, verified signals, sign-in | Kiwi Connect, or the deployment's own GitHub App | the same |
@@ -697,21 +705,18 @@ conformance suite; an adapter is complete when it passes every suite.
 The shard actor, the corpus coordinator, the job table, the outbox and the model transports
 are written once in `ports`, over a synchronous SQLite primitive both platforms provide (a
 Durable Object's storage, Node's `node:sqlite`); the adapters provide storage and transport
-only. On both platforms outbound requests reach public addresses only (Cloudflare's
-`global_fetch_strictly_public`; on Node a `fetch` that checks every resolved address), so a
-URL a caller or a client metadata document names can never reach the deployment's network.
+only.
 
 ## GitHub and Kiwi Connect
 
 A deployment reaches GitHub through a GitHub App installed on the knowledge repository. A
 GitHub App has one webhook URL and one private key, so the Kiwi project runs **Kiwi Connect**
 for the shared [Cooly Kiwi](https://github.com/apps/cooly-kiwi) App. Connect relays a minimal
-signed signal of each webhook (the event, the repository, refs, shas and the pull request's
-number and state; never content, commit messages or authors) to the deployment registered
-for the installation, mints one-hour
-installation tokens for requests the deployment signs with its key, and signs people in with
-GitHub, handing the deployment a signed assertion of their GitHub id and verified e-mail.
-Content flows directly between GitHub and the deployment.
+signed signal of each webhook to the deployment registered for the installation (its fields are
+in [SECURITY.md](../SECURITY.md#kiwi-connect); never content, commit messages or authors),
+mints one-hour installation tokens for requests the deployment signs with its key, and signs
+people in with GitHub, handing the deployment a signed assertion of their GitHub id and
+verified e-mail. Content flows directly between GitHub and the deployment.
 
 If Connect is down, builds, proposals and new sign-ins wait and queries keep working; the
 reconcile tick catches up. A deployment that must not depend on Connect uses a GitHub App of

@@ -68,10 +68,10 @@ Kiwi trusts:
   loopback redirect.
 - **Credentials are narrow and short-lived.** Access tokens live an hour and are bound to
   `<origin>/mcp`; a grant ends when it goes seven days without a refresh, and every refresh
-  checks the person and the client again. Every Kiwi token expires (a person's within 90
-  days, an agent's within 365); a person's token holds at most the scopes of the credential
-  that issued it, keeps its client and never outlives the issuing token. `kiwi_admin` `revoke_token` and `deny` take
-  effect at once, through a deny-list checked on every request and refresh.
+  checks the person and the client again. Every Kiwi token expires (a person's within 90 days,
+  an agent's within 365); a person's token holds at most the scopes of the credential that
+  issued it, keeps its client and never outlives the issuing token. `kiwi_admin` `revoke_token`
+  and `deny` take effect at once, through a deny-list checked on every request and refresh.
 - **Cursors and citations cannot cross views.** A cursor is sealed with the principal, the
   client and the snapshot it was read from; a pinned citation is judged by the current
   policy, and does not reopen a section narrowed since.
@@ -84,8 +84,8 @@ Kiwi trusts:
   credentials.
 - **Outbound requests reach public addresses only.** On Cloudflare through
   `global_fetch_strictly_public`; on Node the process's `fetch` checks every address a host
-  resolves to and refuses private IP literals, except for the hosts the operator lists. A URL a caller or a client
-  metadata document names can never reach the deployment's network.
+  resolves to and refuses private IP literals, except for the hosts the operator lists. A URL a
+  caller or a client metadata document names can never reach the deployment's network.
 - **Audit is never sampled and holds no content.** Each tool call's record names the principal,
   client, credential, channel, tool, snapshot and status, the ids of the atoms returned (only
   ever atoms the caller can see), and how many matches the policy withheld. Batches are
@@ -114,13 +114,14 @@ Kiwi trusts:
 
 ## Kiwi Connect
 
-Connect sees GitHub's webhooks for installations of the shared App and forwards only a
-minimal signal: the event kind and action, the installation and repository (id and
-`owner/name`), the ref, the shas before and after, whether a push was forced, the pull
-request's number, base branch and merge state, and the repositories an installation gained
-or lost. Content, commit messages and authors never pass through it. It mints installation tokens only for requests the registered deployment
-signs, and registration needs a GitHub user who administers the installation and proof that
-the deployment's origin holds the registered key. [apps/connect/README.md](apps/connect/README.md)
-has the protocol, and [kiwi.cooly.me/privacy](https://kiwi.cooly.me/privacy) what Connect
-stores. A deployment that must not depend on it uses a GitHub App of its own
+Connect sees GitHub's webhooks for installations of the shared App and forwards only a minimal
+signal: the event kind and action, the installation and repository (id and `owner/name`), the
+ref, the shas before and after, whether a push was forced, the pull request's number, base
+branch and merge state, and the repositories an installation gained or lost. Content, commit
+messages and authors never pass through it. It mints installation tokens only for requests the
+registered deployment signs, and registration needs a GitHub user who administers the
+installation and proof that the deployment's origin holds the registered key.
+[apps/connect/README.md](apps/connect/README.md) has the protocol, and
+[kiwi.cooly.me/privacy](https://kiwi.cooly.me/privacy) what Connect stores. A deployment that
+must not depend on it uses a GitHub App of its own
 ([docs/deploy.md](docs/deploy.md#use-your-own-github-app)).

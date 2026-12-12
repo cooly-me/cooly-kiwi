@@ -22,11 +22,14 @@ of your own. Every variable, secret and command named here is in
   `KIWIOWNERS`, `.kiwi/kiwi.toml`, `.kiwi/policy.cedar` (with `.kiwi/policy.tests.yaml`) and
   `.kiwi/principals.yaml`. The [`kiwi-author`](../skills/kiwi-author/SKILL.md) skill sets them
   up, and [`fixtures/acme-kb`](../fixtures/acme-kb) is a complete example. Check the
-  repository before the first push, and in its CI on every pull request:
+  repository before the first push:
 
   ```sh
   kiwi check /path/to/kb    # it compiles, ids are unique, no lint errors, the policy tests pass
   ```
+
+  Once deployed, every pull request gets the `kiwi` check run, which fails only on new lint
+  errors; `kiwi check` in the repository's own CI fails on any lint error.
 
 - **People in `principals.yaml`**: each person who signs in has `sso: true` and their GitHub
   numeric user id (`github`) or verified e-mails; list at least one person under `admins`.
@@ -294,12 +297,8 @@ start from, which systemd (`EnvironmentFile=`), `docker run --env-file` and
 lists every variable. Write values unquoted: Docker takes them verbatim while systemd strips
 quotes. Keep the file readable by its owner only.
 
-Secrets are files: `<KIWI_DATA_DIR>/secrets/<NAME>`, one per secret, verbatim (a PEM key keeps
-its line breaks), mode 600 and owned by the user Kiwi runs as. A variable of the same name
-takes precedence. `KIWI_USER_*` secrets are read at each use; the others are read once, so a
-new Connect key, App secret or storage key takes a restart. A secret file Kiwi may not read
-stops it at start with a message naming the file (exit code 78 for `kiwi-node.mjs`, which the
-systemd unit does not restart on).
+Secrets are files, `<KIWI_DATA_DIR>/secrets/<NAME>`, which `kiwi connect` and `kiwi secret
+set` write ([configuration.md](configuration.md#secrets) says when each is read).
 
 Outbound requests reach public addresses only, like a Worker with
 `global_fetch_strictly_public`: every address a host resolves to is checked, and private IP
@@ -441,9 +440,8 @@ clients:
     admin: true
 ```
 
-The access token serves that one command and is never stored. In scripts, set
-`KIWI_ADMIN_TOKEN` to an admin's access token instead; it is sent only to an origin named with
-`--origin` or `KIWI_ORIGIN`, never to one read from a configuration file.
+In scripts, `KIWI_ADMIN_TOKEN` replaces the browser sign-in
+([configuration.md](configuration.md#operator-cli)).
 
 ## Operate
 
@@ -451,17 +449,13 @@ Day-to-day operation goes through `kiwi_admin`, from an admin's agent
 ([configuration.md](configuration.md#kiwi_admin) lists every action):
 
 - **Status**: `status` names the served snapshot, the forge and the destinations.
-- **Shut someone out**: `deny` a principal, a client, a token or one OAuth grant for a number
-  of minutes, effective on the next request and refresh; `allow` lifts it; `revoke_token` ends
-  a token for good.
-- **Telemetry**: destinations are named in `.kiwi/kiwi.toml` and take effect with the
-  snapshot that names them. `telemetry` `pause` holds a destination's events for at most 24
-  hours (they wait and are delivered after `resume`), and `replay` sends the archive again
-  from a batch.
+- **Shut someone out**: `deny` a principal, a client, a token or one OAuth grant for a time;
+  `allow` lifts it; `revoke_token` ends a token for good.
+- **Telemetry**: destinations are named in `.kiwi/kiwi.toml`. `telemetry` pauses a
+  destination whose receiver is down (its events wait), resumes it, or replays the archive.
 - **Knowledge gaps**: `gaps` lists the queries agents found nothing for, so writers know what
   to add.
-- **Cursor key**: `rotate_cursor_key` replaces the key cursors are sealed with; cursors in
-  flight keep working for a day.
+- **Cursor key**: `rotate_cursor_key` replaces the key cursors are sealed with.
 - **Records**: a service writes a record corpus through `POST <origin>/ingest/<corpus>` with
   a Kiwi token carrying `kiwi:ingest:<corpus>`.
 
@@ -493,8 +487,9 @@ Nothing else is migrated by hand:
 - Durable Objects switch to new code lazily, within minutes, so for a while a new Worker talks
   to old objects and the reverse. Every call between them is versioned, and each release reads
   what the previous one sends.
-- The engine reads the previous segment format; a release that changes how documents compile
-  rebuilds the snapshot in full while the old one keeps serving.
+- The engine reads the previous segment format. After a release that changes how documents
+  compile, the next commit's build rebuilds the snapshot in full while the old one keeps
+  serving.
 
 **On Node**, stop the process, replace `dist/kiwi-node.mjs` and `wasm/` (or rebuild the image),
 and start it. The SQLite files and blobs stay.

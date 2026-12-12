@@ -123,7 +123,8 @@ secret has that prefix, so governance can never point at the deployment's own ke
 | `atoms.max_tokens` | `800` | Sections above this split at paragraphs; at least 64 and above `min_tokens`. |
 
 A change to `[atoms]` changes every compile key, so it rebuilds every document; a change to
-the server's tables compiles nothing.
+the server's tables compiles no document, but any change to `kiwi.toml` compiles the record
+corpora's records again.
 
 ### [retrieval]
 
@@ -256,7 +257,7 @@ namespace Kiwi {
 | --- | --- |
 | `principal.kind` | `person`, `agent`, or `unknown` for an id the directory does not list |
 | `context.client` | the listed client's id; `(unidentified)` for a credential that names no listed client; `plugin` for a model |
-| `context.channel` | `oauth` (a person's sign-in), `token` (a Kiwi token), `stdio` (a local session), `local` or `network` (a model on the same machine, or reached over the network) |
+| `context.channel` | `oauth` (a person's sign-in), `token` (a Kiwi token), `stdio` (a local session), `network` (a model of the deployment), `local` (the authoring CLI's `hash` embedder) |
 
 Nothing is readable unless a `permit` matches and no `forbid` does. `propose` and `merge` are
 asked only of sections the caller may also `read`. The embedder is the principal
@@ -348,7 +349,7 @@ at start (exit code 78 for `kiwi-node.mjs`).
 | `/ingest/<corpus>` | Record ingest, for a Kiwi token with `kiwi:ingest:<corpus>`. |
 | `/connect/signal`, `/connect/verify` | GitHub's signals (from Kiwi Connect, or your own App's webhook), and Connect's proof of key. |
 | `/healthz` | `{"ok": true}`. |
-| `/` | The deployment's name and its MCP endpoint. |
+| `/` | `{"name": "kiwi", "mcp": "<origin>/mcp"}`. |
 
 On Cloudflare, `/mcp` is rate-limited to 300 requests a minute per principal and every other
 path but `/healthz` per client address (`KIWI_RATE_LIMIT`); a Node deployment leaves rate
@@ -386,9 +387,11 @@ Every tool's arguments are validated before anything runs; an unknown argument i
 Ids are atom ids (`path#anchor`), document paths or document ids (`ADR-005`), at most 512
 characters, qualified `namespace:id` when a server answers several corpora. Budgets are
 tokens, 50 to 32,000. The answers of `kiwi_map`, `kiwi_search`, `kiwi_read` and `kiwi_trace`
-carry `snapshot` (and `snapshots` per corpus when federated), `budget` (`limit`, `used`),
-`warnings` where they apply (`review_overdue`, `unapproved`, `deprecated`, `redirected`,
-`degraded` with its tier `bm25`, `vec` or `rerank`) and, in stub mode, `redacted`.
+carry `snapshot`, and `snapshots` per corpus when federated. Map, ranked search, read and
+literal answers carry `budget` (`limit`, `used`); map, ranked search, read and trace answers
+carry `warnings` where they apply (`review_overdue`, `unapproved`, `deprecated`, `redirected`,
+`degraded` with its tier `bm25`, `vec` or `rerank`); map, ranked search and read answers carry
+`redacted` in stub mode.
 
 ### kiwi_map
 
@@ -493,7 +496,7 @@ Listed only for an admin whose credential carries `kiwi:admin`.
 | `list_tokens` | `owner` | Lists tokens, all or one owner's. |
 | `revoke_token` | `id` | Revokes a token at once. |
 | `deny`, `allow` | `subject` (`principal:<id>`, `client:<id>`, `token:<id>` or `credential:<grant id>`), `minutes` (1 to 525,600), `reason` | Refuses a subject on every request and refresh for that long, or lifts it. |
-| `telemetry` | `telemetry` (`pause`, `resume`, `replay`), `destination`, `from_seq` | Pauses a destination for at most 24 hours (its events wait and are retried), resumes it, or sends the archive again from a batch (at most 500 batches a call; answers `next_seq`). |
+| `telemetry` | `telemetry` (`pause`, `resume`, `replay`), `destination`, `reason` (pause), `from_seq` (replay) | Pauses a destination for at most 24 hours (its events wait and are retried), resumes it, or sends the archive again from a batch (at most 500 batches a call; answers `next_seq`). |
 | `register_client` | `client_name`, `redirect_uris` (1 to 10) | Registers a public OAuth client without a metadata document and answers its id, to list under `clients`. |
 | `connect_audit` | `after`, `limit` (up to 100) | Every token Kiwi Connect minted for the deployment, and every registration change. |
 | `rotate_cursor_key` | | Replaces the generated cursor key; cursors sealed before still open for a day. Changes nothing while `KIWI_CURSOR_SECRET` is set. |
@@ -509,7 +512,8 @@ seven hex digits naming one published commit of the served lineage.
 ## Audit records and events
 
 Every tool call and resource read that reaches a tool writes one record to its corpus's audit
-chain, and product events are records of the same chain. Records are compact JSON; an optional field is left out when empty. Anchored
+chain, and to the chain of each record corpus it read; product events are records of the
+same chain. Records are compact JSON; an optional field is left out when empty. Anchored
 batches are archived as NDJSON under `telemetry/<corpus>/<shard>/<seq>.ndjson` (`<seq>`
 zero-padded to 12 digits) and published as CloudEvents whose `id` is the record's SHA-256,
 with `source` `<origin>/corpora/<corpus>`, `kiwiseq` (the batch, which a replay starts from)
@@ -537,10 +541,10 @@ An event record (`kind: "event"`) has `v`, `ts`, `corpus`, `type` and `data`:
 | Type | When |
 | --- | --- |
 | `kiwi.build.published`, `kiwi.build.failed` | a build published a snapshot, or failed |
-| `kiwi.lint.findings` | a build's lint findings changed |
+| `kiwi.lint.findings` | a build added lint findings |
 | `kiwi.proposal.opened` | a proposal opened a pull request |
 | `kiwi.ingest.rejected`, `kiwi.reconcile.done` | a record was refused; a reconcile session or a record rewrite finished |
-| `kiwi.ai.degraded` | a call fell back to lexical search |
+| `kiwi.ai.degraded` | a call's answer fell back from a failed tier |
 | `kiwi.token.expiring`, `kiwi.token.revoked` | a token expires within a week; a token was revoked |
 | `kiwi.connect.token_minted` | Kiwi Connect minted an installation token for the deployment |
 | `kiwi.cursor_key.rotated` | an admin rotated the cursor key |
@@ -551,18 +555,10 @@ Metrics, pushed over OTLP and on Cloudflare also written to Analytics Engine:
 
 ## Operator CLI
 
-The `kiwi` command of the `cooly-kiwi` package operates a deployment. Each release attaches it
-as `cooly-kiwi.tgz`:
-
-```sh
-npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz <command>
-```
-
-A pre-release runs from its own tag
-(`https://github.com/cooly-me/cooly-kiwi/releases/download/<tag>/cooly-kiwi.tgz`), and
-`pnpm kiwi <command>` runs the clone's own version. A command acts on the deployment of
-`wrangler.jsonc` in the current directory (`--config <path>` names another), or with
-`--env-file <path>` on a Node deployment's environment file (`--platform cloudflare|node`
+The `kiwi` command of the `cooly-kiwi` package operates a deployment
+([deploy.md](deploy.md#the-two-command-lines) says how to run it). A command acts on the
+deployment of `wrangler.jsonc` in the current directory (`--config <path>` names another), or
+with `--env-file <path>` on a Node deployment's environment file (`--platform cloudflare|node`
 decides when both could apply). Each command takes `--help`; `kiwi --version` prints the
 version. Exit codes: 0 done, 1 failed, 2 a usage error.
 
@@ -584,16 +580,14 @@ client `https://kiwi.cooly.me/cli/client.json` (`--client-id` names another), wh
 
 ## Authoring CLI
 
-The native `kiwi` binary is for authors and CI. Each release attaches it as
-`kiwi-<version>-<target>.tar.gz` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`
-and `aarch64-apple-darwin`, listed in `SHA256SUMS`; `cargo install --path crates/kiwi-cli`
-builds it from a clone (Rust 1.95 or newer).
+The native `kiwi` binary is for authors and CI ([deploy.md](deploy.md#the-two-command-lines)
+says how to install it).
 
 | Command | Does |
 | --- | --- |
 | `kiwi build [corpus]` | Builds the snapshot incrementally into the store. |
 | `kiwi lint [corpus]` | Prints the lint findings; exit code 1 on errors. |
-| `kiwi check [corpus]` | Checks a snapshot as a pull-request check does: it compiles, its ids are unique, it has no lint errors and the policy passes its tests; exit code 1 otherwise. |
+| `kiwi check [corpus]` | Checks a snapshot as a pull-request check does, counting every lint error rather than only new ones: it compiles, its ids are unique, it has no lint errors and the policy passes its tests; exit code 1 otherwise. |
 | `kiwi policy test [corpus]` | Runs `.kiwi/policy.tests.yaml`; exit code 1 on a failed case. |
 | `kiwi query [corpus] --tool <map\|search\|read\|trace\|resource> --request <json> --principal <id> [--client cli] [--channel stdio] [--store <dir>] [--shards <n>]` | Answers a tool call on the store's snapshot as that principal gets it, through the same coordinator and shards a server runs. A resource request is `{"uri": "kiwi://atom/{id}@{rev}"}`. |
 | `kiwi bench [corpus] [--questions <file>] [--principals <file>] [--embedder hash] [--repeat <n>] [--shards <n>] [--synthetic <atoms>]… [--scale-calls <n>] [--json] [--baseline <file>]` | Kiwi-Bench: quality per mode on a corpus and its questions (default `fixtures/acme-kb` and `bench/*.yaml`), and latency, bytes read and shard memory per tool at synthetic scale points; exit code 1 on a regression beyond the baseline's tolerances. |

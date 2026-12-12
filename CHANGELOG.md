@@ -60,8 +60,7 @@ reaching GitHub through Kiwi Connect or a GitHub App of your own.
   repository, whose ids it accepts bare or qualified, and refuses a record corpus's.
 - A deployment serves one knowledge repository, with the record corpora its governance
   declares; several Git corpora are no longer federated in one server.
-- The authoring CLI's store is `.kiwi/build/` (`--store`, formerly `--packs`), which is not
-  ignored by Git on its own: add it to `.gitignore`.
+- The authoring CLI keeps its snapshots in `.kiwi/build/` (`--store`).
 
 ### Removed
 

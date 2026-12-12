@@ -27,9 +27,8 @@ Agents that work for people need the team's requirements, designs and decisions,
 exactly the permissions those people have, and without spending thousands of tokens
 skimming whole documents. Kiwi builds a snapshot of a Markdown knowledge base in GitHub at
 every commit and answers agents from it over MCP, from one Cloudflare Worker or one Node
-process. Every section is an atom an agent reads
-at three levels of detail, and content a person may not read never reaches their agent: not
-in results, snippets, scores or counts.
+process. Every section is an atom an agent reads at three levels of detail, and content a
+person may not read never reaches their agent: not in results, snippets, scores or counts.
 
 ## Why it is different
 
@@ -197,8 +196,8 @@ finance/**   label=confidential groups=finance
 A document's frontmatter replaces its path rule
 (`access: { label: confidential, groups: [legal] }`), and a heading attribute narrows one
 section (`## Pricing {#pricing access=finance}`). Declarations fail closed, and a change
-takes effect with the snapshot of the commit that makes it. `kiwi check` runs in the
-repository's CI and fails a pull request that breaks the policy tests, the ids or the lint.
+takes effect with the snapshot of the commit that makes it. Every pull request gets a `kiwi`
+check run that fails when it breaks the policy tests or the ids, or adds lint errors.
 
 **The guarantee:** what a caller receives depends only on what the caller may read. The
 leak suites rebuild the example corpus, seeded with adversarial documents, without
@@ -208,11 +207,11 @@ and does not protect.
 
 ## Results
 
-On the example corpus (146 atoms, 48 questions, 7 principals), BM25 scores 0.848 recall@5 and
-0.678 MRR at about 3,000 tokens a question for the search and three reads, and returns no
-hidden answer. On one shard of 100,000 atoms a lexical search takes 17.3 ms at p95, and a
-one-document change builds in 16.5 ms. [docs/design.md](docs/design.md#results) has every
-table and the machine.
+On the example corpus (146 atoms, 48 questions, 7 principal and client pairs), BM25 scores
+0.848 recall@5 and 0.678 MRR at about 3,000 tokens a question for the search and three reads,
+and returns no hidden answer. On one shard of 100,000 atoms a lexical search takes 17.3 ms at
+p95, and a one-document change builds in 16.5 ms. [docs/design.md](docs/design.md#results) has
+every table and the machine.
 
 ## Skills for agents
 
