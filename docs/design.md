@@ -467,15 +467,24 @@ The coordinator (`kiwi-engine/src/query/coord/search.rs`) runs its tiers from ch
 expensive:
 
 1. **Exact.** Each whole query, and each window of up to four words in it, is looked up in the
-   key tables: atom and document ids, paths, titles and glossary terms. A matched glossary
-   term adds its term and aliases to the lexical queries. When a query names a document
-   (`steps of RFC-010`), the rest of the query is also searched within that document.
+   key tables: atom and document ids, paths, titles and glossary terms. What a whole query
+   names by id, path or document title leads the answer. A matched glossary term or alias
+   adds the term and its aliases to that query's lexical queries; it is a signal within the
+   query, never a lookup that ends it, because an alias can be an everyday word of the
+   corpus (a query that is only an alias is still searched by every tier). When a query
+   names a document (`steps of RFC-010`), the rest of the query is also searched within
+   that document.
 2. **Structural.** Filters on `type`, `status`, `owner`, `tags`, `path` and `namespace`
    narrow the view. Documents one typed hop away from an exact match join as a graph prior.
-3. **Lexical.** BM25F (k1 = 1.2) over title, breadcrumb, abstract and body, weighted 3.0,
-   1.5, 0.25 and 1.0, with length normalisation b = 0.3, 0.3, 0.5 and 0.75: titles are a few
-   words long, and the body's 0.75 would rank a shorter title that misses a query word above a
-   longer one that has them all; the abstract mostly repeats the body, so it only nudges. Text
+3. **Lexical.** BM25F (k1 = 1.2) over title, breadcrumb, abstract and body. For each query
+   term, an atom's counts in its fields are weighted 3.0, 1.5, 0.25 and 1.0, normalised by
+   each field's length (b = 0.3, 0.3, 0.5 and 0.75), summed, and saturated once, with one
+   idf for the term (from its document frequency in the field where it is most frequent).
+   A word in a title and in its body is not counted twice, and a title word is not worth
+   more because few titles hold it, so a long section holding every word of a query
+   outranks a short one whose title holds one of them. Titles are a few words long, and the
+   body's 0.75 would rank a shorter title that misses a query word above a longer one that
+   has them all; the abstract mostly repeats the body, so it only nudges. Text
    is cut into alphanumeric runs, lowercased, folded to ASCII (Vietnamese `thanh toán` matches
    `thanh toan`) and stemmed with the Snowball English stemmer. A token with diacritics also
    indexes its exact form, which a query with diacritics adds at weight 0.25
@@ -491,13 +500,22 @@ expensive:
    dot product. There is no vector database and no approximate index: a shard scans at most
    250,000 live vectors that pass the view and the filters, and one holding more leaves its
    candidates out and the answer says `degraded`.
-5. **Fusion.** Reciprocal rank fusion (`rrf_k`, 60) across tiers and queries, weighted by tier
-   (whole-query exact matches highest), or a convex fusion of the lexical and dense lists once
-   a deployment sets `lexical_weight` from its own labels. Every list is credited to the query
-   that produced it, and each query's own three best atoms are marked. Atoms of approved
-   documents get ×1.02, about one place near the top, so status breaks near ties and never
-   outranks relevance. A deprecated atom is replaced by the matching section of the document
-   that supersedes it, unless it was asked for by id.
+5. **Fusion**, in two levels. First each query ranks what it found: reciprocal rank fusion
+   (`rrf_k`, 60) of its own lists, weighted by tier (a whole-query exact match 2, an id in a
+   window 1.5, its lexical and dense lists 1, a glossary term in a window 0.75, the graph
+   neighbours of its exact matches 0.5), or a convex fusion of its lexical and dense lists
+   once a deployment sets `lexical_weight` from its own labels. Its glossary expansions count
+   as one list at half weight, each atom's best rank among them, so synonyms widen a query
+   and never outvote its own words. Atoms of approved documents get ×1.02 there, about one
+   place near the top of a query's ranking, so status breaks near ties and never outranks
+   relevance. Then the queries' rankings are fused by reciprocal rank with k = 5: an atom
+   several queries rank high rises, which suits synonyms of one question, while one query's
+   first atom (1/6) stays above an atom two queries both rank seventh or lower (2/12), so a
+   query about something else is not buried by atoms that every query matches weakly. Each
+   list is credited to its thirtieth atom whatever the `limit`, so a larger limit only adds
+   atoms after the same order; atoms ranked deeper follow every credited one. Each query's
+   own three best atoms are marked. A deprecated atom is replaced by the matching section of
+   the document that supersedes it, unless it was asked for by id.
 6. **Adaptive rerank** (off by default, `rerank_top_k = 0`). A cross-encoder scores the
    queries against the abstracts of the first `rerank_top_k` fused results and reorders them.
    It is skipped when the order is already clear (the first fused score at least
@@ -505,9 +523,8 @@ expensive:
    the policy lets `plugin:reranker` read; others keep their positions.
 7. **Budget cut.** The search keeps its `limit` for each query times the number of queries,
    in fused order, except that a query's own three best found below that cut take the places
-   of the lowest kept atoms that are no query's own best: fusion favours what several queries
-   agree on, which suits synonyms of one question, and the floor keeps a query about something
-   else from being crowded out. Every kept result that fits gets its L0, then the best get
+   of the lowest kept atoms that are no query's own best, so no query is crowded out of the
+   answer by the others. Every kept result that fits gets its L0, then the best get
    their L1 while the budget lasts. The response reports how many results were omitted.
 
 A tier that fails (an embedding service that is down or over quota) does not fail the search:
@@ -803,7 +820,9 @@ figures are the same on every machine.
 mean reciprocal rank of the first answer among the first ten; *tokens / question* the search
 with its default budget (or `kiwi_map` for navigation) plus `kiwi_read` of the top three
 results, counted with cl100k on the exact JSON returned; *leaks* the hidden answers returned
-to someone who may not see them.
+to someone who may not see them, and each principal's checks of `bench/principals.yaml`
+(an id of its `must_not_see` read, or a canary word, found only in sections it may not read,
+in a ranked or literal search answer); every suite reports none.
 
 **Example corpus** (`fixtures/acme-kb`): 146 atoms, 48 questions (some of whose answers are
 hidden from the asker), 7 principal and client pairs. Vectors come from the `hash` embedder,
@@ -812,11 +831,11 @@ model, so `bm25 + vec` measures the dense machinery, not a model's quality.
 
 | Mode | recall@5 | recall@10 | MRR | tokens / question | p50 | p95 | p99 | leaks |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| navigation (no index) | 0.621 | 0.621 | 0.491 | 7,146 | 1.25 ms | 2.28 ms | 3.50 ms | 0 |
-| bm25 | 0.848 | 0.936 | 0.678 | 2,994 | 0.68 ms | 1.10 ms | 1.31 ms | 0 |
-| bm25 + vec (`hash`) | 0.871 | 0.913 | 0.727 | 3,093 | 2.00 ms | 2.50 ms | 2.70 ms | 0 |
+| navigation (no index) | 0.621 | 0.621 | 0.491 | 7,146 | 1.20 ms | 1.25 ms | 1.29 ms | 0 |
+| bm25 | 0.913 | 0.966 | 0.894 | 2,960 | 0.64 ms | 1.03 ms | 1.13 ms | 0 |
+| bm25 + vec (`hash`) | 0.905 | 0.913 | 0.853 | 3,165 | 1.92 ms | 2.32 ms | 2.41 ms | 0 |
 
-Full build 99 ms.
+Full build 76 ms.
 
 **Catalogue** (`bench/catalogue.py`): 10,000 one-record documents of a marketplace's services
 and proposals, in Vietnamese, each a title, a group, a status, tags, a one-line summary, a
@@ -826,9 +845,9 @@ typed without diacritics. It measures duplicate detection among many short, simi
 
 | Mode | recall@5 | recall@10 | MRR | tokens / question | p50 | p95 | p99 | leaks |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| navigation | 0.254 | 0.254 | 0.411 | 9,408 | 2.25 ms | 2.55 ms | 2.79 ms | 0 |
-| bm25 | 0.530 | 0.564 | 0.753 | 1,559 | 1.10 ms | 1.63 ms | 1.90 ms | 0 |
-| bm25 + vec (`hash`) | 0.336 | 0.492 | 0.516 | 1,561 | 2.27 ms | 2.93 ms | 3.11 ms | 0 |
+| navigation | 0.254 | 0.254 | 0.411 | 9,408 | 2.49 ms | 2.75 ms | 2.90 ms | 0 |
+| bm25 | 0.554 | 0.569 | 0.765 | 1,561 | 1.14 ms | 1.75 ms | 2.02 ms | 0 |
+| bm25 + vec (`hash`) | 0.343 | 0.504 | 0.518 | 1,561 | 2.46 ms | 3.21 ms | 3.60 ms | 0 |
 
 A rewording that shares no word with the query (`làm MC` for `dẫn chương trình`) is out of
 reach of one lexical query, which bounds recall here, since the benchmark asks one wording per
@@ -841,17 +860,17 @@ tool. *Bytes read* is what the shard read from its segments per call.
 
 | Tool | 100,000 atoms: p50 | p95 | bytes read | 250,000 atoms: p50 | p95 | bytes read |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| exact lookup | 0.10 ms | 0.14 ms | 0.47 MB | 0.14 ms | 0.16 ms | 0.55 MB |
-| map | 0.09 ms | 0.10 ms | 0.08 MB | 0.10 ms | 0.11 ms | 0.07 MB |
-| read | 0.22 ms | 0.24 ms | 0.60 MB | 0.24 ms | 0.29 ms | 0.70 MB |
-| trace | 0.07 ms | 0.08 ms | 0.004 MB | 0.07 ms | 0.08 ms | 0 |
-| search (lexical) | 14.0 ms | 17.3 ms | 8.2 MB | 37.0 ms | 46.4 ms | 14.7 MB |
-| search (hybrid) | 19.8 ms | 23.4 ms | 21.1 MB | 48.5 ms | 57.5 ms | 40.4 MB |
-| literal page | 22.9 ms | 58.5 ms | 17.1 MB | 41.6 ms | 115.7 ms | 20.0 MB |
+| exact lookup | 0.13 ms | 0.15 ms | 0.47 MB | 0.16 ms | 0.20 ms | 0.55 MB |
+| map | 0.10 ms | 0.11 ms | 0.08 MB | 0.10 ms | 0.11 ms | 0.07 MB |
+| read | 0.24 ms | 0.27 ms | 0.60 MB | 0.25 ms | 0.29 ms | 0.70 MB |
+| trace | 0.07 ms | 0.08 ms | 0.005 MB | 0.07 ms | 0.08 ms | 0 |
+| search (lexical) | 15.8 ms | 19.5 ms | 8.1 MB | 41.4 ms | 53.0 ms | 14.6 MB |
+| search (hybrid) | 21.9 ms | 26.3 ms | 21.1 MB | 54.3 ms | 65.8 ms | 40.5 MB |
+| literal page | 22.6 ms | 57.5 ms | 17.0 MB | 41.0 ms | 105.3 ms | 20.0 MB |
 
-At 100,000 atoms: segments 176.5 MB, full build 23.4 s, a shard opens in 20.3 ms, a cold
-search takes 21.9 ms, and a shard's heap peaks at 15.2 MiB; at 250,000 atoms: 441.3 MB,
-61.6 s, 12.6 ms, 23.5 ms and 17.3 MiB, within the 20 MiB a shard may hold. Past that size a
+At 100,000 atoms: segments 176.5 MB, full build 22.1 s, a shard opens in 3.9 ms, a cold
+search takes 9.9 ms, and a shard's heap peaks at 15.5 MiB; at 250,000 atoms: 441.3 MB,
+60.8 s, 12.8 ms, 26.4 ms and 18.0 MiB, within the 20 MiB a shard may hold. Past that size a
 corpus spreads over more shards (`KIWI_SHARDS`), whose answers are the same.
 
 **Build cost** (`cargo bench -p kiwi-engine --bench build`, the same machine): a synthetic

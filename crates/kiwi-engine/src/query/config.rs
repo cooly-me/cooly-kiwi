@@ -55,11 +55,11 @@ pub struct QueryConfig {
     pub search_limit: u32,
     /// `kiwi_read` budget when a request names none.
     pub read_budget: u32,
-    /// The `k` of reciprocal rank fusion.
+    /// The `k` of the reciprocal rank fusion of each query's own lists (its tiers).
     pub rrf_k: f64,
-    /// Score multiplier for atoms of approved documents: near the top fused scores
-    /// differ by about 1.6 % a rank, so 1.02 breaks near ties and never outranks
-    /// relevance.
+    /// Score multiplier, within each query's ranking, for atoms of approved documents:
+    /// near the top a query's scores differ by about 1.6 % a rank, so 1.02 breaks near
+    /// ties and never outranks relevance.
     pub approved_boost: f64,
     /// Hidden-atom display.
     pub hidden: HiddenMode,

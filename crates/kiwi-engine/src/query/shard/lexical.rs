@@ -1,5 +1,9 @@
 //! Exact keys, edges by key, and the lexical tier: live document frequencies (phase 1)
-//! and BM25F scoring with the global statistics (phase 2).
+//! and BM25F scoring with the global statistics (phase 2): per term, the field counts of
+//! an atom weighted and normalised by each field's length are summed, then saturated
+//! once with the term's one idf (Robertson, Zaragoza and Taylor, 2004): a word in a
+//! title and its body is saturated once, not once per field, so a long section holding
+//! every word of a query outranks a short one whose title holds one of them.
 //!
 //! A term's postings are read by their directory: phase 1 reads only the directory of
 //! each term (a partition's length is its document frequency when nothing in its segment
@@ -332,6 +336,12 @@ impl ShardEngine {
                 .unwrap_or(0);
             let mut scores: Vec<f64> = Vec::new();
             let mut touched: Vec<u32> = Vec::new();
+            // One term's frequency in each atom: its fields' counts, weighted and
+            // normalised by each field's length, summed before the one saturation; and
+            // a bit per atom that holds it. Single precision and bits keep a shard's
+            // working set within its memory budget.
+            let mut frequency: Vec<f32> = Vec::new();
+            let mut holding: Vec<u64> = Vec::new();
             let lengths = RefCell::new(FieldLengths::new(held)?);
             for (term, weight) in &query.terms {
                 let Some(df) = stats.df.get(term) else {
@@ -340,20 +350,19 @@ impl ShardEngine {
                 let Some(postings) = self.postings_of(held, term)? else {
                     continue;
                 };
+                // The atoms holding the term: at least those of its most frequent field.
+                let held_by = df.iter().copied().max().unwrap_or(0) as f64;
+                if held_by == 0.0 {
+                    continue;
+                }
+                let idf = (1.0 + (n - held_by + 0.5) / (held_by + 0.5)).ln();
                 for head in &postings.heads {
-                    if !access.allows(segment, head.class) {
-                        continue;
-                    }
                     let field = usize::from(head.field);
-                    let df = df[field] as f64;
-                    if df == 0.0 {
+                    if !access.allows(segment, head.class) || df[field] == 0 {
                         continue;
                     }
-                    let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
-                    let w = idf * (1.0 + K1) * FIELD_WEIGHTS[field] * weight;
                     let b = FIELD_B[field];
-                    let norm = K1 * b / average[field].max(f64::MIN_POSITIVE);
-                    let base = K1 * (1.0 - b);
+                    let per_length = b / average[field].max(f64::MIN_POSITIVE);
                     self.pairs(held, &postings, head, |local, tf| {
                         let Some((doc, _)) = self.doc_at(held, local) else {
                             return Ok(());
@@ -367,20 +376,40 @@ impl ShardEngine {
                             return Ok(());
                         }
                         let dl = lengths.borrow_mut().get(&self.blocks, held, local, field)?;
-                        let tf = f64::from(tf);
-                        let score = w * tf / (tf + base + norm * f64::from(dl));
-                        if scores.is_empty() {
-                            scores.resize(atoms, 0.0);
+                        if frequency.is_empty() {
+                            frequency.resize(atoms, 0.0);
+                            holding.resize(atoms.div_ceil(64), 0);
                         }
-                        let slot = scores
-                            .get_mut(local as usize)
-                            .ok_or_else(|| KiwiError::Corrupt("a posting names a missing atom".into()))?;
-                        if *slot == 0.0 {
-                            touched.push(local);
-                        }
-                        *slot += score;
+                        let (Some(slot), Some(bits)) = (
+                            frequency.get_mut(local as usize),
+                            holding.get_mut(local as usize / 64),
+                        ) else {
+                            return Err(KiwiError::Corrupt("a posting names a missing atom".into()));
+                        };
+                        *bits |= 1 << (local % 64);
+                        *slot += (FIELD_WEIGHTS[field] * f64::from(tf)
+                            / (1.0 - b + per_length * f64::from(dl))) as f32;
                         Ok(())
                     })?;
+                }
+                if !frequency.is_empty() && scores.is_empty() {
+                    scores.resize(atoms, 0.0);
+                }
+                let w = idf * (1.0 + K1) * weight;
+                for (word, bits) in holding.iter_mut().enumerate() {
+                    let mut set = std::mem::take(bits);
+                    while set != 0 {
+                        let local = word * 64 + set.trailing_zeros() as usize;
+                        set &= set - 1;
+                        let (Some(tf), Some(slot)) = (frequency.get_mut(local), scores.get_mut(local)) else {
+                            continue;
+                        };
+                        let tf = f64::from(std::mem::take(tf));
+                        if *slot == 0.0 {
+                            touched.push(local as u32);
+                        }
+                        *slot += w * tf / (K1 + tf);
+                    }
                 }
             }
             for local in touched {

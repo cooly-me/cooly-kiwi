@@ -17,6 +17,19 @@ def main():
             f"| {m['mode']} | {m['recall_at_5']:.3f} | {m['recall_at_10']:.3f} | {m['mrr']:.3f} "
             f"| {m['mean_tokens']:,.0f} | {m['p50_ms']:.3f} | {m['p95_ms']:.3f} | {m['p99_ms']:.3f} | {m['leaks']} |"
         )
+    principals = report.get("principals", [])
+    if principals:
+        print()
+        print("| Principal | Client | Channel | Checks | Leaks | Denied |")
+        print("| --- | --- | --- | ---: | ---: | ---: |")
+        for p in principals:
+            print(
+                f"| {p['principal']} | {p['client']} | {p['channel']} | {p['checks']} "
+                f"| {len(p['leaks'])} | {len(p['denied'])} |"
+            )
+        for p in principals:
+            for line in p["leaks"] + p["denied"]:
+                print(f"- {p['principal']} through {p['client']}: {line}")
     for point in report.get("scale", []):
         print()
         print(
