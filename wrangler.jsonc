@@ -19,6 +19,15 @@
 //   KIWI_GITHUB_APP_ID, KIWI_GITHUB_CLIENT_ID   your own App (with "github-app")
 //   KIWI_REPOSITORY       the knowledge repository, owner/name (builds, PR checks, proposals)
 //   KIWI_BRANCH           the branch served (default "main")
+//   KIWI_LOCATION_HINT    where every Durable Object is created, near your readers: wnam, enam,
+//                         sam, weur, eeur, apac, oc, afr or me; empty for wherever the first
+//                         request comes from. Set it before the first deploy, with the
+//                         KIWI_BLOBS bucket created in the same location (docs/deploy.md,
+//                         "Choose where data lives"); objects never move afterwards.
+//   KIWI_EMBEDDER         "off" (default) or "workers-ai": embeddings for dense search. Off, no
+//                         text reaches a model and answers are lexical.
+//   KIWI_RERANKER         "off" (default) or "workers-ai": the reranker; off, the fused order stands
+//   KIWI_AI_GATEWAY       an AI Gateway's id: Workers AI calls go through it, cached
 //   KIWI_JURISDICTION     "eu", "us" or "fedramp": every Durable Object runs and stores there,
 //                         and Workers AI is off unless KIWI_WORKERS_AI is "on". Set it before
 //                         the first deploy, with the same "jurisdiction" on the KIWI_BLOBS
@@ -50,6 +59,9 @@
     "KIWI_CONNECT_URL": "https://connect.kiwi.cooly.me",
     "KIWI_REPOSITORY": "acme/knowledge",
     "KIWI_BRANCH": "main",
+    "KIWI_LOCATION_HINT": "",
+    "KIWI_EMBEDDER": "off",
+    "KIWI_RERANKER": "off",
   },
   "durable_objects": {
     "bindings": [

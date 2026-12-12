@@ -17,6 +17,7 @@ import {
   type Clock,
   type Random,
   type ShardEngineFactory,
+  type ShardPlugins,
   type Telemetry,
 } from "@kiwi/ports";
 import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
@@ -32,6 +33,8 @@ export const SECRETS_DIR = "secrets";
  */
 export type NodeComponents = KiwiComponents & {
   readonly shardEngines: ShardEngineFactory;
+  /** What a read run on a shard reaches beyond it; none: every read is round by round. */
+  readonly shardPlugins?: ShardPlugins;
   readonly attach?: (node: KiwiNode) => void;
 };
 
@@ -104,6 +107,7 @@ export class KiwiNode {
       ...(options.embedder === undefined ? {} : { embedder: options.embedder }),
       ...(options.reranker === undefined ? {} : { reranker: options.reranker }),
       engines: options.components.shardEngines,
+      plugins: options.components.shardPlugins ?? null,
       jobs: options.components.jobs.definitions,
       consumers: [],
       tasks: [],

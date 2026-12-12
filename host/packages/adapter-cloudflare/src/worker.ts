@@ -9,7 +9,12 @@ import {
   type KiwiComponents,
   type OtlpTarget,
 } from "@kiwi/server";
-import { deadLettersToBlobStore, errorMessage, type ShardEngineFactory } from "@kiwi/ports";
+import {
+  deadLettersToBlobStore,
+  errorMessage,
+  type ShardEngineFactory,
+  type ShardPlugins,
+} from "@kiwi/ports";
 import type { KiwiEnv } from "./env.js";
 import { QueueEventBus, type KiwiQueueMessage, type QueueProducer } from "./events.js";
 import { createWorkerPorts, type WorkerPorts } from "./index.js";
@@ -25,7 +30,10 @@ import { WorkersTelemetry } from "./telemetry.js";
  * const components = (env: KiwiEnv) => wasmWorkerComponents(env, { module: buildModule });
  * export { CorpusDO, JobIndexDO, AiGateDO } from "@kiwi/adapter-cloudflare";
  * export class ShardDO extends KiwiShardDO {
- *   constructor(ctx: DurableObjectState, env: KiwiEnv) { super(ctx, env, components(env).shardEngines); }
+ *   constructor(ctx: DurableObjectState, env: KiwiEnv) {
+ *     const c = components(env);
+ *     super(ctx, env, c.shardEngines, c.shardPlugins);
+ *   }
  * }
  * export class KiwiJobs extends KiwiJobsWorkflow {
  *   constructor(ctx: ExecutionContext, env: KiwiEnv) { super(ctx, env, components(env).jobs.definitions); }
@@ -40,12 +48,18 @@ import { WorkersTelemetry } from "./telemetry.js";
  * });
  * ```
  *
- * Everything is built per invocation from the bindings: there is no module state, and what
- * must be shared lives in Durable Objects, R2 and KV.
+ * Everything is built per invocation from the bindings, and what must be shared lives in
+ * Durable Objects, R2 and KV. The one value the module keeps is its `ImmutableCache` of
+ * content-addressed values (`cache` in `WorkerComposition`), which spares a warm
+ * isolate the blob reads and the parsing a request would otherwise repeat.
  */
 
 /** The components of a deployment on Workers, with the engine its shards open. */
-export type WorkerComponents = KiwiComponents & { readonly shardEngines: ShardEngineFactory };
+export type WorkerComponents = KiwiComponents & {
+  readonly shardEngines: ShardEngineFactory;
+  /** What a shard's runs reach beyond it (the query embedder, the reranker); none: round by round. */
+  readonly shardPlugins?: ShardPlugins;
+};
 
 /** What a composition may replace (tests: outbound HTTP and the queue). */
 export interface WorkerOverrides {

@@ -66,4 +66,28 @@ describe("module-scope state rule", () => {
     ].join("\n");
     expect(await lint(code)).toEqual([]);
   });
+
+  it("allows the isolate's ImmutableCache from @kiwi/ports, and nothing like it", async () => {
+    expect(
+      await lint(
+        [
+          'import { ImmutableCache } from "@kiwi/ports";',
+          "export const cache = new ImmutableCache();",
+          "export const bounded = new ImmutableCache({ maxBytes: 1024 * 1024 });",
+          "",
+        ].join("\n"),
+      ),
+    ).toEqual([]);
+    for (const code of [
+      // Not imported from the ports: another class of the same name.
+      "class ImmutableCache {}\nexport const cache = new ImmutableCache();\n",
+      'import { ImmutableCache } from "./elsewhere.js";\nexport const cache = new ImmutableCache();\n',
+      // Renamed on import, or given arguments that are not immutable.
+      'import { ImmutableCache as Cache } from "@kiwi/ports";\nexport const cache = new Cache();\n',
+      'import { ImmutableCache } from "@kiwi/ports";\nconst size = (): number => Date.now();\nexport const cache = new ImmutableCache({ maxBytes: size() });\n',
+      'import type { ImmutableCache } from "@kiwi/ports";\nexport const cache = new ImmutableCache();\n',
+    ]) {
+      expect(await lint(code), code).not.toEqual([]);
+    }
+  });
 });

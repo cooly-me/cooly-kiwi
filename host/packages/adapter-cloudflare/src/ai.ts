@@ -1,3 +1,4 @@
+import type { KiwiEnv } from "./env.js";
 import {
   AiFailure,
   GatedEmbedder,
@@ -10,7 +11,87 @@ import {
 
 /** The part of the Workers AI binding Kiwi calls. */
 export interface WorkersAi {
-  run(model: string, inputs: Record<string, unknown>): Promise<unknown>;
+  run(
+    model: string,
+    inputs: Record<string, unknown>,
+    options?: { readonly gateway?: AiGatewayOptions },
+  ): Promise<unknown>;
+}
+
+/** How a Workers AI call goes through an AI Gateway (its `gateway` option). */
+export interface AiGatewayOptions {
+  readonly id: string;
+  readonly skipCache: boolean;
+  readonly cacheTtl: number;
+}
+
+/**
+ * Which model serves a plugin (`KIWI_EMBEDDER`, `KIWI_RERANKER`): `off` (the default) or
+ * `workers-ai`. Models are opt-in: a deployment sends no text to a model unless it chose
+ * one, and answers lexically (and in the fused order) until it does.
+ */
+export type ModelChoice = "off" | "workers-ai";
+
+export class ModelChoiceError extends Error {
+  override readonly name = "ModelChoiceError";
+}
+
+/** The model `name` chooses; an unknown value fails closed. */
+export function modelChoiceOf(env: KiwiEnv, name: "KIWI_EMBEDDER" | "KIWI_RERANKER"): ModelChoice {
+  const value = (env as unknown as Readonly<Record<string, unknown>>)[name];
+  if (value === undefined || value === "" || value === "off") {
+    return "off";
+  }
+  if (value === "workers-ai") {
+    return value;
+  }
+  throw new ModelChoiceError(
+    value === "openai"
+      ? `${name} openai is the Node server's; on Cloudflare use workers-ai or off`
+      : `${name} is ${JSON.stringify(value)}; use workers-ai or off`,
+  );
+}
+
+/**
+ * The Workers AI binding for the plugin `name` chooses, `null` when it chose none, the
+ * Worker has no AI binding, or a jurisdiction turned Workers AI off (`residentEnv`).
+ */
+export function workersAiFor(
+  env: KiwiEnv,
+  name: "KIWI_EMBEDDER" | "KIWI_RERANKER",
+): WorkersAi | null {
+  return modelChoiceOf(env, name) === "workers-ai" ? workersAiOf(env) : null;
+}
+
+/**
+ * How long an AI Gateway keeps a model's answer: a model gives the same input the same
+ * embedding (and the same scores), so a week.
+ */
+export const AI_GATEWAY_CACHE_TTL_SECONDS = 7 * 86_400;
+
+/**
+ * The deployment's Workers AI binding, `null` without one. With `KIWI_AI_GATEWAY` (an AI
+ * Gateway's id on the same account), every call goes through that gateway, whose cache
+ * answers an input it has seen without running the model again.
+ */
+export function workersAiOf(env: KiwiEnv): WorkersAi | null {
+  const ai = env.KIWI_AI as unknown as WorkersAi | undefined;
+  if (ai === undefined) {
+    return null;
+  }
+  const id = (env as unknown as Readonly<Record<string, unknown>>).KIWI_AI_GATEWAY;
+  if (id === undefined || id === "") {
+    return ai;
+  }
+  if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+    throw new Error(`KIWI_AI_GATEWAY is ${JSON.stringify(id)}, not an AI Gateway id`);
+  }
+  const gateway: AiGatewayOptions = {
+    id,
+    skipCache: false,
+    cacheTtl: AI_GATEWAY_CACHE_TTL_SECONDS,
+  };
+  return { run: (model, inputs) => ai.run(model, inputs, { gateway }) };
 }
 
 /** EmbeddingGemma 2: text in, Matryoshka dimensions 128, 256, 512 or 768. */

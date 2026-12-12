@@ -200,7 +200,7 @@ export async function resolveCaller(
     readonly grantEndsAt: number | null;
   },
   directory: Directory,
-  coordinator: CorpusClient,
+  coordinator: Pick<CorpusClient, "denied">,
 ): Promise<Caller> {
   const grant = grantPropsSchema.safeParse(props);
   const token = tokenPropsSchema.safeParse(props);

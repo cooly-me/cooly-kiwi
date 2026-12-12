@@ -2,9 +2,11 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import {
   BLOCK_SIZE,
+  CoordinatorCore,
   JobStore,
   LostClaimError,
   PortError,
+  RPC_V1_OPERATIONS,
   RPC_VERSION,
   ShardCore,
   SqlJobRunner,
@@ -12,8 +14,10 @@ import {
   putContentAddressed,
   utf8,
   type BlobStore,
+  type CoordinatorRequest,
   type EventEnvelope,
   type JobDefinition,
+  type ShardRequest,
   type SqlRow,
   type SqlStore,
   type SqlValue,
@@ -184,5 +188,42 @@ describe("outbox consumers", () => {
     outbox.reconfigure([]);
     await outbox.publish("t", [{ id: "e3", data: 3 }]);
     expect(outbox.pending()).toBe(0);
+  });
+});
+
+describe("the 0.3.0 operations", () => {
+  it("are every operation the actors answer, and nothing else", async () => {
+    const ref = { corpus: "c", shard: 0 };
+    const shard = new ShardCore(new TestSql(), new MemoryBlobs(), new ProbeEngineFactory());
+    const coordinator = new CoordinatorCore(new TestSql(), new ManualClock(0));
+    // An operation called without its arguments fails in it, which is not refusing it.
+    const answered = (call: Promise<{ ok: boolean; error?: { message: string } }>) =>
+      call.catch((error: unknown) => ({ ok: false, error: { message: String(error) } }));
+    const unknown = (result: { ok: boolean; error?: { message: string } }): boolean =>
+      !result.ok && /^unknown (shard|coordinator) operation$/.test(result.error?.message ?? "");
+    for (const op of RPC_V1_OPERATIONS.shard) {
+      const result = await answered(shard.dispatch({ v: RPC_VERSION, ref, op } as ShardRequest));
+      expect(unknown(result), op).toBe(false);
+    }
+    for (const op of RPC_V1_OPERATIONS.coordinator) {
+      const result = await answered(
+        coordinator.dispatch({ v: RPC_VERSION, corpus: "c", op } as CoordinatorRequest),
+      );
+      expect(unknown(result), op).toBe(false);
+    }
+    expect(
+      unknown(
+        await shard.dispatch({ v: RPC_VERSION, ref, op: "later" } as unknown as ShardRequest),
+      ),
+    ).toBe(true);
+    expect(
+      unknown(
+        await coordinator.dispatch({
+          v: RPC_VERSION,
+          corpus: "c",
+          op: "later",
+        } as unknown as CoordinatorRequest),
+      ),
+    ).toBe(true);
   });
 });

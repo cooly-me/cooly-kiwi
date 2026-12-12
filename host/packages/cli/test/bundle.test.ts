@@ -30,6 +30,7 @@ describe("the published CLI", () => {
         "KIWI_ORIGIN=http://localhost:8787",
         "KIWI_FORGE=none",
         `KIWI_DATA_DIR=${join(root, "data")}`,
+        "KIWI_EMBEDDER=openai",
         "KIWI_EMBED_URL=http://127.0.0.1:9/v1",
         "KIWI_EMBED_MODEL=test-embedder",
         "KIWI_EMBED_DIMENSIONS=8",

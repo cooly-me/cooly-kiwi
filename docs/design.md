@@ -407,6 +407,20 @@ reranker). It is deterministic, so the server keeps the replies and steps it aga
 Every shard answer is ordered by global ordinal, every merge by score then ordinal, every
 float summed in a fixed order, so an answer is the same whatever the shard layout.
 
+**A read on one shard is one round trip.** When a call reads one corpus on one shard (one
+`KIWI_SHARDS`, no record corpus with a published snapshot, no pinned `rev`), the server sends
+the whole run to that shard: its engine steps the same coordinator over its own copy of the
+snapshot, answers each round where the segments are, and reaches the embedder and reranker
+through the server's own plugin calls, so the answer is the one the rounds would give (the
+query suites run on both paths and a test compares them byte for byte). A call that reads
+more runs round by round from the server.
+
+**What a call costs.** Before it answers, a call asks the corpus coordinator once (the
+served pointer, the presented token and the deny-list, together), reads the pointer of each
+record corpus that has published, runs its read (one round trip on one shard), and appends
+its audit record; governance, manifests, views and query embeddings come from the isolate's
+cache once a call has read them. A test holds every call to that list.
+
 **No answer mixes two snapshots.** A call takes one served snapshot, with the governance that
 snapshot carries, and every shard request names the manifest it reads; a shard serving
 another refuses it, and the server runs the call again on what is served then (after 20, 100
@@ -415,8 +429,14 @@ and 400 ms; a call still stale is refused as busy, which the caller may retry).
 **Shards share a process safely.** A shard holds at most 20 MiB in memory: an 8 MiB block
 cache in front of SQLite, 4 MiB of decoded rows, and one operation's working set. It reads by
 range and never loads a section whole, has its own wasm instance, and the server keeps no
-mutable state at module scope. A memory bench holds a shard of 100,000 atoms within the
-budget at every tool's largest budget.
+mutable state at module scope but one: the isolate's `ImmutableCache`, which holds only values
+derived from content-addressed inputs (parsed governance by its hash, manifests by their id,
+callers' views and plugins' classes by both manifests' ids and every field of the identity,
+query embeddings by model, dimensions and text), frozen, filed under keys that name those
+inputs, and bounded in bytes. A hit is what computing the value again would give, for any
+call or caller, and a new release starts with an empty cache; what can change (the pointer,
+tokens, the deny-list) is read on every call. A memory bench holds a shard of 100,000 atoms
+within the budget at every tool's largest budget.
 
 **Output is byte-stable.** Lists are sorted, field order is fixed, floats are summed in a
 fixed order and scores are rounded, so the same snapshot and request produce the same bytes,
@@ -628,7 +648,9 @@ any other, carries its query only with `record_requests`.
 
 ## Embeddings and rerank
 
-Models are optional, and each sits behind a port:
+Models are optional and off until a deployment chooses them (`KIWI_EMBEDDER`,
+`KIWI_RERANKER`: `workers-ai` on Cloudflare, `openai` on Node), so no text reaches a model
+unless the operator said so. Each sits behind a port:
 
 | Port | Cloudflare | Node | Without it |
 | --- | --- | --- | --- |
@@ -651,6 +673,11 @@ queries and background embedding take separate lanes and the background lane is 
 first; a query that cannot embed answers lexically with `degraded`. With a data jurisdiction,
 Workers AI is off unless the deployment turns it on, so no text reaches a model outside it.
 
+**A query embeds once.** A search's embedding starts as its run starts, while the first round
+goes to the shards, and is kept per isolate by model, dimensions and text, so a query asked
+again is not embedded again; on Cloudflare, `KIWI_AI_GATEWAY` also sends every Workers AI
+call through an AI Gateway, whose cache answers an input it has seen.
+
 ## Audit and telemetry
 
 Three streams, each in an open standard, each sent only where the deployment says:
@@ -672,9 +699,12 @@ fail validation) have no audit record. What the caller asked for is recorded onl
 cause, which may concern content the caller cannot see, stays with the corpus coordinator.
 Audit is never sampled.
 
-**The chain is anchored before the answer.** Shards append records in batches hash-chained as
-RFC 6962 Merkle trees (`SHA-256(previous chain ‖ root ‖ seq ‖ count)`), and the corpus
-coordinator anchors each batch, refusing gaps and forks, before the call is answered.
+**The record is kept before the answer, and anchored right after.** Shards append records in
+batches hash-chained as RFC 6962 Merkle trees (`SHA-256(previous chain ‖ root ‖ seq ‖
+count)`), and a call's record is durable in its shard before the call is answered. The
+corpus coordinator anchors each batch right after, refusing gaps and forks; a batch whose
+anchoring was lost is anchored by the next append or the minute's flush, and no batch leaves
+the shard unanchored.
 Anchored batches are archived as NDJSON in the blob store and delivered to the destinations
 `kiwi.toml` names; an admin can pause a destination (its events wait) and replay the archive
 from a batch. Destinations are governance: they change with the snapshot that names them,
@@ -691,8 +721,8 @@ a deployment's own App, which both adapters share.
 | Port | Provides | Cloudflare | Node |
 | --- | --- | --- | --- |
 | `BlobStore` | immutable content-addressed objects, verified on read; range reads; conditional put; list by prefix | R2 | filesystem or S3 |
-| `ShardHost` | single-threaded shard actors per (corpus, shard): query operations, hydration, memtable, audit batches | Durable Object `ShardDO` | in-process actors, one SQLite file per shard |
-| `CorpusCoordinator` | the write lease, the pointer with its lineage, commits to manifests, lint state, feedback and gaps, token hashes, the deny-list, replay guards, audit anchors | Durable Object `CorpusDO` | SQLite |
+| `ShardHost` | single-threaded shard actors per (corpus, shard): query operations, a whole read on one shard, hydration, memtable, audit batches | Durable Object `ShardDO` | in-process actors, one SQLite file per shard |
+| `CorpusCoordinator` | the write lease, the pointer with its lineage, commits to manifests, lint state, feedback and gaps, token hashes, the deny-list, a request's session (pointer, token and denied subjects in one call), replay guards, audit anchors | Durable Object `CorpusDO` | SQLite |
 | `JobRunner` | durable, idempotent jobs by id with retried steps | Workflows | a SQLite job table and a worker loop |
 | `EventBus` | at-least-once topics, one consumer per destination | Queues | a SQLite outbox |
 | `Scheduler` | periodic ticks | cron triggers | timers |
@@ -805,3 +835,37 @@ Ten times the corpus costs a one-file change less than three times as much: what
 proportion to the corpus is the manifest's document table (read, rebuilt and written once per
 build) and the plan's lookup of each path. A merge, due once there are more than 8 deltas,
 rewrites the live documents.
+
+**Latency of a deployment on Cloudflare** (`bench/latency.sh`): the read tools called over
+MCP from Vietnam, 30 calls each, against Cooly's knowledge base (about 257 documents and
+1,950 atoms, one shard). *Client* is curl's total time per call, each on a new connection
+(TLS included), so it carries the network from the client and any isolate the call starts;
+*server* is the request's span as the deployment's `Server-Timing` header gives it
+(`KIWI_SERVER_TIMING=on`, which is off by default), from the session to the audit append.
+
+Before: Kiwi 0.3.0-rc.1, whose objects had been created wherever their first requests came
+from (the corpus coordinator in Amsterdam, the shard in San Jose, the record corpus's
+coordinator in Ashburn) while calls landed in Singapore, with Workers AI embeddings on. A
+search made about a dozen sequential calls to those objects and to R2 (the pointer, the
+token, the deny-list, the record corpus's pointer, governance and the manifest from R2, four
+or five shard rounds, the audit append and its anchor), each 150 to 250 ms away.
+
+After: the same knowledge base on a deployment created with `KIWI_LOCATION_HINT=apac`, the
+read on its one shard, one coordinator call per request, the isolate cache, and the audit
+anchored after the answer; embeddings off (`KIWI_EMBEDDER=off`).
+
+| Tool | Before: client p50 | p95 | After: client p50 | p95 | Before: server | After: server p50 | p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| search | 3,326 ms | 5,765 ms | 1,555 ms | 3,843 ms | 3,000–4,200 ms | 85 ms | 1,362 ms |
+| read | 2,768 ms | 5,224 ms | 895 ms | 1,928 ms | 1,800–2,300 ms | 71 ms | 93 ms |
+| map | 2,889 ms | 5,424 ms | 580 ms | 2,456 ms | | 76 ms | 1,263 ms |
+| trace | 4,903 ms | 6,279 ms | 1,029 ms | 3,299 ms | | 98 ms | 127 ms |
+
+Before, read, map and trace are 10 calls each, and the server column is single instrumented
+calls. After, a server p95 above a second is a call that started an isolate (1.1 to 1.5 s:
+the Worker's script and wasm modules, governance and the manifest read once); a warm call
+spends about 10 ms on the coordinator, 10 to 40 ms on the shard's read and 10 ms on the audit
+append, and until this release's record-corpus check, about 44 ms reading the pointer of a
+record corpus that had not published. With a kept-alive connection from Vietnam, a search's
+client p50 is 455 ms: most of what remains is the network between the client and the
+nearest Cloudflare location, and the isolates a call meets.

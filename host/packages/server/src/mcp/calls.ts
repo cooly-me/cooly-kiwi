@@ -67,6 +67,11 @@ export interface CallContext {
   readonly waitUntil: (promise: Promise<unknown>) => void;
   /** The OAuth library's helpers (registering clients); `null` over stdio. */
   readonly oauth: OAuthHelpers | null;
+  /**
+   * The record corpora the coordinator knows to have published (`Session.published`), whose
+   * pointers alone a call reads; `null` or absent: every declared record corpus's.
+   */
+  readonly published?: readonly string[] | null;
 }
 
 /** What a tool answers: its JSON, and what the audit records of it. */
@@ -119,7 +124,11 @@ export function identityOf(context: CallContext): EngineIdentity {
  * corpus whose snapshot was built under another compile stamp than the one served now is
  * not read until the rewrite job has compiled it again.
  */
-async function corporaOf(runtime: Runtime, primary: ServedSnapshot): Promise<ScopeCorpus[]> {
+async function corporaOf(
+  runtime: Runtime,
+  primary: ServedSnapshot,
+  published: readonly string[] | null,
+): Promise<ScopeCorpus[]> {
   const out: ScopeCorpus[] = [
     {
       name: primary.corpus,
@@ -132,12 +141,18 @@ async function corporaOf(runtime: Runtime, primary: ServedSnapshot): Promise<Sco
   ];
   const stamp = compileStamp(primary.governanceFiles);
   const records = recordCorpora(primary.settings.records, primary.corpus);
-  for (const name of [...records.keys()].sort()) {
-    const served = await runtime.snapshots.current(name);
-    if (served !== null && compileStamp(served.governanceFiles) === stamp) {
+  // Each record corpus has its own coordinator: their pointers are read together.
+  // A record corpus that has never published is not served; its pointer is not read.
+  const names = [...records.keys()]
+    .filter((name) => published === null || published.includes(name))
+    .sort();
+  const served = await Promise.all(names.map((name) => runtime.snapshots.current(name)));
+  for (const [index, name] of names.entries()) {
+    const snapshot = served[index] ?? null;
+    if (snapshot !== null && compileStamp(snapshot.governanceFiles) === stamp) {
       out.push({
         name,
-        snapshot: served,
+        snapshot,
         namespace: name,
         memtable: MEMTABLE_SHARD,
         retrieval: primary.settings.retrieval,
@@ -171,18 +186,21 @@ export function callScope(
     cursors: runtime.cursors,
     async corpora(): Promise<readonly ScopeCorpus[]> {
       // The request resolved the primary snapshot already; a call run again reads it anew.
-      const primary = resolved
-        ? ((await runtime.snapshots.current(snapshot.corpus)) ?? snapshot)
-        : snapshot;
-      resolved = true;
-      return corporaOf(runtime, primary);
+      return telemetry.span("kiwi.corpora", {}, async () => {
+        const primary = resolved
+          ? ((await runtime.snapshots.current(snapshot.corpus)) ?? snapshot)
+          : snapshot;
+        resolved = true;
+        return corporaOf(runtime, primary, context.published ?? null);
+      });
     },
   };
 }
 
 /**
- * Runs one tool call: a span with `kiwi.*` attributes, metrics, and one audit record
- * appended (and anchored) before the answer is returned. A refusal becomes a tool error the
+ * Runs one tool call: a span with `kiwi.*` attributes, metrics, and one audit record kept
+ * durably in the audit shard before the answer is returned (its batch anchored by the
+ * coordinator in the background, `AuditLog.record`). A refusal becomes a tool error the
  * caller reads; any other failure becomes a reference, its details only in the logs.
  */
 export async function runCall(
@@ -308,7 +326,10 @@ export async function runCall(
           },
         ]
       : [];
-  await runtime.audit.append(corpus, [record, ...degraded]);
+  // The record is kept before the answer leaves; its batch is anchored in the background.
+  await context.telemetry.span("kiwi.audit.append", {}, () =>
+    runtime.audit.record(corpus, [record, ...degraded], context.waitUntil),
+  );
   context.waitUntil(runtime.audit.flush(corpus, settings?.telemetry.archive ?? true));
   // Each record corpus the call read keeps the call in its own chain too: what it returned
   // of that corpus, under the same call id.
@@ -329,7 +350,7 @@ export async function runCall(
       blocked: part.blocked,
       ...(part.degraded ? { degraded: true } : {}),
     };
-    await runtime.audit.append(part.corpus, [own]);
+    await runtime.audit.record(part.corpus, [own], context.waitUntil);
     context.waitUntil(runtime.audit.flush(part.corpus, settings?.telemetry.archive ?? true));
   }
   return result;

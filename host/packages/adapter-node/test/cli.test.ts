@@ -31,9 +31,11 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 describe("the Node deployment's environment", () => {
   it("reads an OpenAI-compatible embedder and reranker, or none", () => {
     expect(embedderOf({})).toBeUndefined();
+    expect(embedderOf({ KIWI_EMBEDDER: "off" })).toBeUndefined();
     expect(rerankerOf({ KIWI_RERANK_URL: "" })).toBeUndefined();
     expect(
       embedderOf({
+        KIWI_EMBEDDER: "openai",
         KIWI_EMBED_URL: "https://ai.internal/v1",
         KIWI_EMBED_MODEL: "intfloat/multilingual-e5-small",
         KIWI_EMBED_DIMENSIONS: "384",
@@ -51,19 +53,45 @@ describe("the Node deployment's environment", () => {
       documentPrefix: "passage: ",
     });
     expect(
-      rerankerOf({ KIWI_RERANK_URL: "http://tei:8080", KIWI_RERANK_MODEL: "bge-reranker" }),
+      rerankerOf({
+        KIWI_RERANKER: "openai",
+        KIWI_RERANK_URL: "http://tei:8080",
+        KIWI_RERANK_MODEL: "bge-reranker",
+      }),
     ).toEqual({
       baseUrl: "http://tei:8080",
       fetch: expect.any(Function),
       model: "bge-reranker",
       apiKey: null,
     });
-    expect(() => embedderOf({ KIWI_EMBED_URL: "https://ai/v1", KIWI_EMBED_MODEL: "m" })).toThrow(
-      UsageError,
-    );
+    const openai = { KIWI_EMBEDDER: "openai" };
     expect(() =>
-      embedderOf({ KIWI_EMBED_URL: "ftp://ai", KIWI_EMBED_MODEL: "m", KIWI_EMBED_DIMENSIONS: "8" }),
+      embedderOf({ ...openai, KIWI_EMBED_URL: "https://ai/v1", KIWI_EMBED_MODEL: "m" }),
+    ).toThrow(UsageError);
+    expect(() =>
+      embedderOf({
+        ...openai,
+        KIWI_EMBED_URL: "ftp://ai",
+        KIWI_EMBED_MODEL: "m",
+        KIWI_EMBED_DIMENSIONS: "8",
+      }),
     ).toThrow(/http\(s\)/);
+  });
+
+  it("serves a model only when the deployment chooses one", () => {
+    const endpoint = {
+      KIWI_EMBED_URL: "https://ai/v1",
+      KIWI_EMBED_MODEL: "m",
+      KIWI_EMBED_DIMENSIONS: "8",
+    };
+    // An endpoint without the choice is refused, not ignored.
+    expect(() => embedderOf(endpoint)).toThrow(/KIWI_EMBEDDER=openai/);
+    expect(() => rerankerOf({ KIWI_RERANK_URL: "http://tei", KIWI_RERANK_MODEL: "r" })).toThrow(
+      /KIWI_RERANKER=openai/,
+    );
+    expect(() => embedderOf({ KIWI_EMBEDDER: "openai" })).toThrow(/needs KIWI_EMBED_URL/);
+    expect(() => embedderOf({ ...endpoint, KIWI_EMBEDDER: "workers-ai" })).toThrow(/Cloudflare/);
+    expect(embedderOf({ ...endpoint, KIWI_EMBEDDER: "openai" })?.model).toBe("m");
   });
 
   it("lets every request reach only the internal hosts and ports the operator lists", () => {

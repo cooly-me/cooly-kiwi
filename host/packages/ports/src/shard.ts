@@ -117,6 +117,14 @@ export interface ShardEngine {
    * request bytes and returns opaque response bytes.
    */
   query(op: string, request: Uint8Array): Uint8Array;
+  /**
+   * Runs a whole read tool (the engine's stepped coordinator, `input` as the server would
+   * start it) against this shard, answering each round's shard calls here and the others
+   * (the embedder, the reranker) through `plugins`. Only for a call that reads this shard
+   * alone: a call to another shard fails with `unsupported`. An engine without it answers
+   * every read round by round.
+   */
+  run?(input: unknown, plugins: ShardPluginCall): Promise<ShardRunOutcome>;
   /** Releases the engine (its share of the wasm instance's memory). */
   close(): void;
 }
@@ -129,6 +137,42 @@ export interface ShardEngineFactory {
 // ---------------------------------------------------------------------------------------
 // The port.
 // ---------------------------------------------------------------------------------------
+
+/** A call a shard's run makes beyond the shard: to the query embedder or the reranker. */
+export interface ShardRunCall {
+  readonly target: "embed" | "rerank";
+  readonly op: string;
+  /** The engine's request (JSON). */
+  readonly request: string;
+}
+
+/** What a plugin call answers: the reply's bytes, or why it has none. */
+export type ShardRunReply = Uint8Array | { readonly error: string };
+
+export type ShardPluginCall = (call: ShardRunCall) => Promise<ShardRunReply>;
+
+/**
+ * The plugins a shard's runs reach (the deployment's query embedder and reranker, as the
+ * server reaches them). A run begins with the texts it may embed (a search's queries), so
+ * the embedder can start while the first round runs.
+ */
+export interface ShardPlugins {
+  begin(prefetch: readonly string[] | null): ShardPluginCall;
+}
+
+/** How a shard's run ended: the engine's answer, or why it gave none. */
+export type ShardRunOutcome =
+  | {
+      readonly kind: "done";
+      readonly answer: string;
+      readonly cursor: { readonly pointer: string; readonly payload: string } | null;
+      /** Each corpus's audit part, as the engine wrote it. */
+      readonly audit: readonly unknown[];
+    }
+  /** The request is not one the engine answers: the caller's tool error. */
+  | { readonly kind: "invalid"; readonly message: string }
+  /** The shard moved to another manifest meanwhile: the caller runs again. */
+  | { readonly kind: "stale"; readonly message: string };
 
 /**
  * A shard of a corpus. `corpus` is 1 to 128 characters of `A-Z a-z 0-9 . _ -`, not starting
@@ -173,6 +217,17 @@ export interface ShardClient {
    * `manifest` is not the active one, so a two-phase query never mixes snapshots.
    */
   query(manifest: string, op: string, request: Uint8Array): Promise<Uint8Array>;
+  /**
+   * Runs a whole read tool on this shard in one call ({@link ShardEngine.run}), for a call
+   * that reads this shard alone: `stale_manifest` when `manifest` is not the active one,
+   * `unsupported` when the shard's engine or plugins cannot (the caller then asks round by
+   * round). `prefetch` names the texts the run may embed.
+   */
+  run(
+    manifest: string,
+    input: unknown,
+    prefetch: readonly string[] | null,
+  ): Promise<ShardRunOutcome>;
   /**
    * Applies record writes. A write applies only when its version is greater than the
    * newest version the shard has seen for the path, so replays are no-ops; a `vector`
@@ -279,6 +334,10 @@ export interface ShardOps {
   };
   status: { args: Record<never, never>; result: ShardStatus };
   query: { args: { manifest: string; query: string; request: Uint8Array }; result: Uint8Array };
+  run: {
+    args: { manifest: string; input: unknown; prefetch: readonly string[] | null };
+    result: ShardRunOutcome;
+  };
   ingest: { args: { writes: readonly MemtableWrite[] }; result: IngestReport };
   memtable: { args: { after: string | null; limit: number }; result: readonly MemtableRow[] };
   markFlushed: { args: { generation: number; rows: readonly FlushedRow[] }; result: number };
@@ -325,6 +384,13 @@ export class RpcShardClient implements ShardClient {
   }
   query(manifest: string, op: string, request: Uint8Array): Promise<Uint8Array> {
     return this.#call("query", { manifest, query: op, request });
+  }
+  run(
+    manifest: string,
+    input: unknown,
+    prefetch: readonly string[] | null,
+  ): Promise<ShardRunOutcome> {
+    return this.#call("run", { manifest, input, prefetch });
   }
   ingest(writes: readonly MemtableWrite[]): Promise<IngestReport> {
     return this.#call("ingest", { writes });
@@ -416,14 +482,21 @@ export class ShardCore {
   readonly #engines: ShardEngineFactory;
   readonly #hydration = new SerialQueue();
   readonly #memtable: SqlMemtableReader;
+  readonly #plugins: ShardPlugins | null;
   #engine: { manifest: string; engine: ShardEngine } | null = null;
   /** The engine being opened, so concurrent queries share one open. */
   #opening: { manifest: string; done: Promise<void> } | null = null;
 
-  constructor(sql: SqlStore, blobs: BlobStore, engines: ShardEngineFactory) {
+  constructor(
+    sql: SqlStore,
+    blobs: BlobStore,
+    engines: ShardEngineFactory,
+    plugins: ShardPlugins | null = null,
+  ) {
     this.#sql = sql;
     this.#blobs = blobs;
     this.#engines = engines;
+    this.#plugins = plugins;
     migrate(sql, "kiwi_shard", SHARD_SCHEMA);
     this.#memtable = new SqlMemtableReader(sql, () => this.#active()?.stamp ?? null);
   }
@@ -448,6 +521,8 @@ export class ShardCore {
           return this.status();
         case "query":
           return this.query(request.manifest, request.query, request.request);
+        case "run":
+          return this.run(request.manifest, request.input, request.prefetch);
         case "ingest":
           return this.ingest(request.writes);
         case "memtable":
@@ -639,6 +714,28 @@ export class ShardCore {
 
   async query(manifest: string, op: string, request: Uint8Array): Promise<Uint8Array> {
     check(/^[a-z][a-z0-9_]{0,31}$/.test(op), `invalid query operation: ${op}`);
+    return (await this.#engineOf(manifest)).query(op, request);
+  }
+
+  async run(
+    manifest: string,
+    input: unknown,
+    prefetch: readonly string[] | null,
+  ): Promise<ShardRunOutcome> {
+    check(
+      prefetch === null ||
+        (Array.isArray(prefetch) && prefetch.every((text) => typeof text === "string")),
+      "prefetch is a list of texts",
+    );
+    const engine = await this.#engineOf(manifest);
+    if (engine.run === undefined || this.#plugins === null) {
+      throw new PortError("unsupported", "this shard answers reads round by round");
+    }
+    return engine.run(input, this.#plugins.begin(prefetch));
+  }
+
+  /** The engine of the active manifest `manifest`, opened if it is not yet. */
+  async #engineOf(manifest: string): Promise<ShardEngine> {
     this.#serving(manifest);
     if (this.#engine?.manifest !== manifest) {
       await this.#open(manifest);
@@ -649,7 +746,7 @@ export class ShardCore {
     if (engine === null || engine.manifest !== manifest) {
       throw new PortError("stale_manifest", `shard no longer serves ${manifest}`);
     }
-    return engine.engine.query(op, request);
+    return engine.engine;
   }
 
   /** Fails with `stale_manifest` unless `manifest` is the active one. */

@@ -14,6 +14,7 @@ import {
   type RpcResult,
   type ShardClient,
   type ShardEngineFactory,
+  type ShardPlugins,
   type ShardHost,
   type ShardRef,
   type ShardRequest,
@@ -43,6 +44,8 @@ export interface NodeShardHostOptions {
   readonly directory: string;
   readonly blobs: BlobStore;
   readonly engines: ShardEngineFactory;
+  /** What a read run on a shard reaches beyond it; none: every read is round by round. */
+  readonly plugins?: ShardPlugins | null;
 }
 
 /** In-process, single-threaded shard actors, created on first use. */
@@ -66,7 +69,10 @@ export class NodeShardHost implements ShardHost {
     let actor = this.#actors.get(name);
     if (actor === undefined) {
       const sql = new NodeSqlStore(join(this.options.directory, ref.corpus, `${ref.shard}.sqlite`));
-      actor = new Actor(sql, new ShardCore(sql, this.options.blobs, this.options.engines));
+      actor = new Actor(
+        sql,
+        new ShardCore(sql, this.options.blobs, this.options.engines, this.options.plugins ?? null),
+      );
       this.#actors.set(name, actor);
     }
     return actor;

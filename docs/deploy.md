@@ -83,7 +83,10 @@ pnpm on your machine for the operator CLI.
 The button reads [`wrangler.jsonc`](../wrangler.jsonc) at the repository's root, copies the
 repository into your GitHub account and builds it with Workers Builds, which then deploys
 every push to your copy. On its setup page you name the Worker and its resources, and set the
-variables (each is described there); keep `KIWI_FORGE` at `none` for now.
+variables (each is described there); keep `KIWI_FORGE` at `none` for now. Models are off
+until you choose them: set `KIWI_EMBEDDER` (dense search) and `KIWI_RERANKER` to `workers-ai`
+to use Workers AI, billed to your account; with both `off`, Kiwi answers lexically and sends
+no text to a model.
 
 | Binding           | Resource                                | Holds                                                                 | Created by                  |
 | ----------------- | --------------------------------------- | --------------------------------------------------------------------- | --------------------------- |
@@ -94,7 +97,7 @@ variables (each is described there); keep `KIWI_FORGE` at `none` for now.
 | `KIWI_AI_GATE`    | Durable Object `AiGateDO` (SQLite)      | the account-wide Workers AI budget of background work                 | the button (migration `v1`) |
 | `KIWI_EVENTS`     | Queue `kiwi-events`                     | audit and product events on their way to each destination             | the button                  |
 | `KIWI_OAUTH_KV`   | KV namespace                            | the OAuth grants and tokens                                           | the button                  |
-| `KIWI_AI`         | Workers AI                              | embeddings and rerank                                                 | the button                  |
+| `KIWI_AI`         | Workers AI                              | embeddings and rerank, once `KIWI_EMBEDDER` or `KIWI_RERANKER` chooses it | the button                  |
 | `KIWI_JOBS`       | Workflow `kiwi-jobs`                    | builds, checks and other durable jobs                                 | the deploy                  |
 | `KIWI_METRICS`    | Analytics Engine dataset `kiwi_metrics` | the deployment's metrics                                              | its first write             |
 | `KIWI_RATE_LIMIT` | Workers Rate Limiting                   | 300 requests a minute: per principal on `/mcp`, per address elsewhere | the deploy                  |
@@ -113,7 +116,8 @@ button does from `main`. Each module also carries a build-provenance attestation
 built, build the modules with Rust instead (`pnpm --filter @kiwi/engine-wasm build`, which
 needs Rust and `wasm-bindgen-cli`).
 
-What the button cannot do, and you do by hand: a bucket in a **jurisdiction** (step 2), the
+What the button cannot do, and you do by hand: a bucket in a **location** or a
+**jurisdiction** (step 2), the
 **custom domain** (step 3), the **GitHub App** installation (step 4), the deployment's
 **key** (step 5, which `kiwi connect` makes and sets) and the **secrets your governance
 names** (step 6).
@@ -123,8 +127,29 @@ variables in `wrangler.jsonc`, and run `pnpm run deploy`; wrangler creates what 
 
 ### 2. Choose where data lives (optional)
 
-The jurisdiction is chosen together with a bucket that must exist before the first deploy,
-and set in your copy's `wrangler.jsonc`. Data written before is not moved.
+**Near your readers.** Every request waits on the deployment's Durable Objects (its corpus
+coordinator, its shards) and on its bucket, so they belong together, near the people and
+agents who read the knowledge base. A Durable Object is created near the first request that
+names it, and a new deployment's first requests come from crons, queue consumers and
+Workflow steps that run anywhere, so without a hint its objects can land on different
+continents and every call waits on each of them in turn. Set `KIWI_LOCATION_HINT` to one of
+Cloudflare's location hints (`wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `oc`, `afr`,
+`me`) on the button's form or in `vars`, before the first deploy, and create the bucket in
+the matching location first, naming it in your copy's `wrangler.jsonc`:
+
+```sh
+npx wrangler r2 bucket create kiwi-blobs --location apac
+```
+
+The hint applies only to objects not yet created: an object never moves, so changing it
+later places only objects made afterwards (a new corpus, a new shard). Moving a deployment
+means a new one. A jurisdiction, when set, wins: objects then live in the jurisdiction,
+wherever in it Cloudflare places them. An unknown hint fails every request rather than
+placing anything.
+
+**In a jurisdiction.** The jurisdiction is chosen together with a bucket that must exist
+before the first deploy, and set in your copy's `wrangler.jsonc`. Data written before is not
+moved.
 
 1. Create the bucket in the jurisdiction (R2 has `eu` and `fedramp`):
 

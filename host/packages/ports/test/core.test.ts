@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   AiFailure,
+  ImmutableCache,
+  type CacheSpace,
   Blake3,
   blake3Hex,
   contentAddressOf,
@@ -336,5 +338,59 @@ describe("HMAC-SHA-256", () => {
         ),
       ),
     ).toBe("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+  });
+});
+
+describe("immutable cache", () => {
+  const BYTES: CacheSpace<Uint8Array> = Object.freeze({
+    name: "bytes",
+    size: (value: Uint8Array) => value.byteLength,
+  });
+  const OBJECTS: CacheSpace<{ readonly list: number[] }> = Object.freeze({
+    name: "objects",
+    size: () => 10,
+  });
+
+  it("loads a key once, concurrent loads included, and keeps no failure", async () => {
+    const cache = new ImmutableCache();
+    let loads = 0;
+    const load = async (): Promise<Uint8Array> => {
+      loads += 1;
+      return new Uint8Array([1, 2, 3]);
+    };
+    const [a, b] = await Promise.all([cache.load(BYTES, "k", load), cache.load(BYTES, "k", load)]);
+    expect(loads).toBe(1);
+    expect(a).toEqual(new Uint8Array([1, 2, 3]));
+    expect(await cache.load(BYTES, "k", load)).toEqual(b);
+    expect(loads).toBe(1);
+    await expect(
+      cache.load(BYTES, "bad", async () => Promise.reject(new Error("down"))),
+    ).rejects.toThrow("down");
+    expect(await cache.load(BYTES, "bad", load)).toEqual(new Uint8Array([1, 2, 3]));
+    expect(cache.stats).toMatchObject({ misses: 3, entries: 2 });
+  });
+
+  it("hands out values no caller can change", async () => {
+    const cache = new ImmutableCache();
+    const bytes = await cache.load(BYTES, "k", async () => new Uint8Array([7]));
+    bytes[0] = 9;
+    expect(cache.get(BYTES, "k")).toEqual(new Uint8Array([7]));
+    const value = cache.loadSync(OBJECTS, "o", () => ({ list: [1] }));
+    expect(Object.isFrozen(value) && Object.isFrozen(value.list)).toBe(true);
+    // Spaces never share keys.
+    expect(cache.get(OBJECTS, "k")).toBeUndefined();
+  });
+
+  it("holds at most its bound, the least recently used dropped first", () => {
+    const cache = new ImmutableCache({ maxBytes: 10 });
+    cache.set(BYTES, "a", new Uint8Array(4));
+    cache.set(BYTES, "b", new Uint8Array(4));
+    expect(cache.get(BYTES, "a")).toBeDefined();
+    cache.set(BYTES, "c", new Uint8Array(4));
+    expect(cache.get(BYTES, "b")).toBeUndefined();
+    expect(cache.get(BYTES, "a")).toBeDefined();
+    cache.set(BYTES, "huge", new Uint8Array(11));
+    expect(cache.get(BYTES, "huge")).toBeUndefined();
+    expect(cache.stats.bytes).toBeLessThanOrEqual(10);
   });
 });
