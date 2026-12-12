@@ -149,11 +149,19 @@ export interface ReplayGuard {
 export interface ForgeCredentials {
   readonly kind: "connect" | "github-app";
   installationToken(request?: TokenRequest): Promise<InstallationToken>;
-  /** Verifies an incoming signal request; `null` for a verified event Kiwi does not use. */
-  verifySignal(request: Request): Promise<ForgeSignal | null>;
+  /**
+   * Verifies an incoming signal request; `null` for a verified event Kiwi does not use. The
+   * delivery is marked received (later ones fail with `replay`) only after `start` resolves:
+   * a delivery whose work could not be started is accepted again when it is redelivered, so
+   * `start` must be idempotent per delivery.
+   */
+  verifySignal(request: Request, start?: SignalStart): Promise<ForgeSignal | null>;
   beginSignIn(redirectUri: string, options?: SignInOptions): Promise<SignInStart>;
   completeSignIn(callbackUrl: string | URL, session: SignInSession): Promise<VerifiedIdentity>;
 }
+
+/** Durably starts the work a verified signal asks for (enqueues its jobs). */
+export type SignalStart = (signal: ForgeSignal) => Promise<void>;
 
 export type Fetch = (input: Request | string | URL, init?: RequestInit) => Promise<Response>;
 

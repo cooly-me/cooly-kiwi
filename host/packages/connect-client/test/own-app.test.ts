@@ -66,8 +66,6 @@ function fakeGitHub(options: { verified?: boolean; exchangeError?: string } = {}
         { email: "ada@example.com", primary: true, verified: options.verified ?? true },
       ]);
     }
-    if (path === "/applications/Iv1.own/token" && request.method === "DELETE")
-      return new Response(null, { status: 204 });
     return Response.json({ message: "Not Found" }, { status: 404 });
   };
   return { fetch, seen, challenges };
@@ -166,6 +164,21 @@ describe("own GitHub App: webhooks", () => {
     });
   });
 
+  it("claims a delivery only once its work started, so GitHub's redelivery is taken", async () => {
+    const creds = credentials(fakeGitHub().fetch);
+    await expect(
+      creds.verifySignal(webhook("push", push(42), "del-9"), async () => {
+        throw new Error("the job store is unavailable");
+      }),
+    ).rejects.toThrow("the job store is unavailable");
+    expect(
+      await creds.verifySignal(webhook("push", push(42), "del-9"), async () => {}),
+    ).toMatchObject({ kind: "push" });
+    await expect(creds.verifySignal(webhook("push", push(42), "del-9"))).rejects.toMatchObject({
+      code: "replay",
+    });
+  });
+
   it("refuses a bad signature and ignores other installations and events", async () => {
     const creds = credentials(fakeGitHub().fetch);
     await expect(
@@ -198,7 +211,8 @@ describe("own GitHub App: sign-in", () => {
       start.session,
     );
     expect(identity).toEqual({ githubId: 99, login: "ada", email: "ada@example.com" });
-    expect(gh.seen.some((s) => s.method === "DELETE")).toBe(true);
+    // The person's token is left to expire: revoking it would make GitHub ask again next time.
+    expect(gh.seen.some((s) => s.method === "DELETE")).toBe(false);
   });
 
   it("uses the state and verifier a caller holds, and refuses malformed ones", async () => {

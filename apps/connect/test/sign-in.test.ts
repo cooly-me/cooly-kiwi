@@ -73,7 +73,14 @@ describe("sign-in", () => {
     expect(JSON.parse(exchange?.body ?? "{}")).toMatchObject({
       client_secret: "test-client-secret",
     });
-    expect(fake.revoked.size).toBe(2);
+    // Only the registration's device-flow token was revoked: the person's sign-in token is
+    // left to expire, so GitHub keeps their authorization and does not ask again.
+    expect(fake.revoked.size).toBe(1);
+    expect(
+      fake.requests.filter(
+        (r) => r.method === "DELETE" && r.url.endsWith("/applications/Iv1.testclient/token"),
+      ),
+    ).toHaveLength(1);
   });
 
   it("refuses an assertion replayed, taken to another session, or past its five minutes", async () => {
