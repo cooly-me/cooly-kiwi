@@ -235,6 +235,32 @@ export class BuildContext {
         };
   }
 
+  /**
+   * Whether a snapshot whose vectors came from `built` (`null`: it holds none) is a snapshot
+   * of the deployment's embedder now: the same plugin, model, dimensions and channel, as the
+   * engine compares them. A served snapshot that is not is backfilled to it.
+   */
+  embedderMatches(built: EmbedderSpec | null): boolean {
+    const now = this.embedderSpec();
+    if (built === null || now === null) {
+      return built === now;
+    }
+    return (
+      built.name === now.name &&
+      built.model === now.model &&
+      built.dims === now.dims &&
+      built.network === now.network
+    );
+  }
+
+  /** A short key of the deployment's embedder (`none` without one), for job ids. */
+  embedderKey(): string {
+    const spec = this.embedderSpec();
+    return spec === null
+      ? "none"
+      : sha256Hex(JSON.stringify([spec.name, spec.model, spec.dims, spec.network])).slice(0, 16);
+  }
+
   /** Today as `YYYY-MM-DD` (UTC): the snapshot date review deadlines are checked against. */
   today(): string {
     return new Date(this.deps.clock.now()).toISOString().slice(0, 10);

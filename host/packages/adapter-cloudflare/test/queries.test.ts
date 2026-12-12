@@ -24,7 +24,8 @@ const harness = (onShard: boolean) => async (): Promise<QueryHarness> => {
   buildState.onShard = onShard;
   buildState.corpus = uniqueName("corpus");
   buildState.github = new FakeGitHub();
-  buildState.embedder = new FakeEmbedder();
+  let embedder = new FakeEmbedder();
+  buildState.embedder = embedder;
   buildState.reranker = new FakeReranker();
   const origin = "https://kiwi.example.com";
   const deployment = {
@@ -38,7 +39,7 @@ const harness = (onShard: boolean) => async (): Promise<QueryHarness> => {
     KIWI_REPOSITORY: buildState.github.repository,
     KIWI_CURSOR_SECRET: "a-test-secret-for-sealing-cursors-only",
   } as unknown as KiwiEnv;
-  const built = buildComponents(env as KiwiEnv);
+  let built = buildComponents(env as KiwiEnv);
   const runner = new WorkflowJobRunner(
     env.KIWI_JOBS,
     new JobIndex(env.KIWI_JOB_INDEX),
@@ -47,14 +48,26 @@ const harness = (onShard: boolean) => async (): Promise<QueryHarness> => {
   return {
     corpus: buildState.corpus,
     github: buildState.github,
-    embedder: buildState.embedder,
+    get embedder() {
+      return embedder;
+    },
     reranker: buildState.reranker,
-    orchestration: built.orchestration,
-    engine: built.engine,
+    get orchestration() {
+      return built.orchestration;
+    },
+    get engine() {
+      return built.engine;
+    },
     blobs: new R2BlobStore(env.KIWI_BLOBS),
     coordinator: new DurableCorpusCoordinator(env.KIWI_CORPUS),
     shards: new DurableShardHost(env.KIWI_SHARD),
     origin,
+    async redeploy(next: FakeEmbedder | null) {
+      // Workflows and requests make their components from the build state as they start.
+      buildState.embedder = next;
+      embedder = next ?? embedder;
+      built = buildComponents(env as KiwiEnv);
+    },
     async fetch(request) {
       const ctx = createExecutionContext();
       const { server } = workerServer(buildComponents(deployment), deployment);
