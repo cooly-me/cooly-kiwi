@@ -337,9 +337,11 @@ impl ShardEngine {
             let mut scores: Vec<f64> = Vec::new();
             let mut touched: Vec<u32> = Vec::new();
             // One term's frequency in each atom: its fields' counts, weighted and
-            // normalised by each field's length, summed before the one saturation.
-            let mut frequency: Vec<f64> = Vec::new();
-            let mut holding: Vec<u32> = Vec::new();
+            // normalised by each field's length, summed before the one saturation; and
+            // a bit per atom that holds it. Single precision and bits keep a shard's
+            // working set within its memory budget.
+            let mut frequency: Vec<f32> = Vec::new();
+            let mut holding: Vec<u64> = Vec::new();
             let lengths = RefCell::new(FieldLengths::new(held)?);
             for (term, weight) in &query.terms {
                 let Some(df) = stats.df.get(term) else {
@@ -376,33 +378,38 @@ impl ShardEngine {
                         let dl = lengths.borrow_mut().get(&self.blocks, held, local, field)?;
                         if frequency.is_empty() {
                             frequency.resize(atoms, 0.0);
+                            holding.resize(atoms.div_ceil(64), 0);
                         }
-                        let slot = frequency
-                            .get_mut(local as usize)
-                            .ok_or_else(|| KiwiError::Corrupt("a posting names a missing atom".into()))?;
-                        if *slot == 0.0 {
-                            holding.push(local);
-                        }
-                        *slot +=
-                            FIELD_WEIGHTS[field] * f64::from(tf) / (1.0 - b + per_length * f64::from(dl));
+                        let (Some(slot), Some(bits)) = (
+                            frequency.get_mut(local as usize),
+                            holding.get_mut(local as usize / 64),
+                        ) else {
+                            return Err(KiwiError::Corrupt("a posting names a missing atom".into()));
+                        };
+                        *bits |= 1 << (local % 64);
+                        *slot += (FIELD_WEIGHTS[field] * f64::from(tf)
+                            / (1.0 - b + per_length * f64::from(dl))) as f32;
                         Ok(())
                     })?;
                 }
-                if !holding.is_empty() && scores.is_empty() {
+                if !frequency.is_empty() && scores.is_empty() {
                     scores.resize(atoms, 0.0);
                 }
                 let w = idf * (1.0 + K1) * weight;
-                for local in holding.drain(..) {
-                    let (Some(tf), Some(slot)) =
-                        (frequency.get_mut(local as usize), scores.get_mut(local as usize))
-                    else {
-                        continue;
-                    };
-                    let tf = std::mem::take(tf);
-                    if *slot == 0.0 {
-                        touched.push(local);
+                for (word, bits) in holding.iter_mut().enumerate() {
+                    let mut set = std::mem::take(bits);
+                    while set != 0 {
+                        let local = word * 64 + set.trailing_zeros() as usize;
+                        set &= set - 1;
+                        let (Some(tf), Some(slot)) = (frequency.get_mut(local), scores.get_mut(local)) else {
+                            continue;
+                        };
+                        let tf = f64::from(std::mem::take(tf));
+                        if *slot == 0.0 {
+                            touched.push(local as u32);
+                        }
+                        *slot += w * tf / (K1 + tf);
                     }
-                    *slot += w * tf / (K1 + tf);
                 }
             }
             for local in touched {

@@ -822,11 +822,11 @@ model, so `bm25 + vec` measures the dense machinery, not a model's quality.
 
 | Mode | recall@5 | recall@10 | MRR | tokens / question | p50 | p95 | p99 | leaks |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| navigation (no index) | 0.621 | 0.621 | 0.491 | 7,146 | 1.25 ms | 2.28 ms | 3.50 ms | 0 |
-| bm25 | 0.848 | 0.936 | 0.678 | 2,994 | 0.68 ms | 1.10 ms | 1.31 ms | 0 |
-| bm25 + vec (`hash`) | 0.871 | 0.913 | 0.727 | 3,093 | 2.00 ms | 2.50 ms | 2.70 ms | 0 |
+| navigation (no index) | 0.621 | 0.621 | 0.491 | 7,146 | 1.20 ms | 1.25 ms | 1.29 ms | 0 |
+| bm25 | 0.913 | 0.966 | 0.894 | 2,960 | 0.64 ms | 1.03 ms | 1.13 ms | 0 |
+| bm25 + vec (`hash`) | 0.905 | 0.913 | 0.853 | 3,165 | 1.92 ms | 2.32 ms | 2.41 ms | 0 |
 
-Full build 99 ms.
+Full build 76 ms.
 
 **Catalogue** (`bench/catalogue.py`): 10,000 one-record documents of a marketplace's services
 and proposals, in Vietnamese, each a title, a group, a status, tags, a one-line summary, a
@@ -836,9 +836,9 @@ typed without diacritics. It measures duplicate detection among many short, simi
 
 | Mode | recall@5 | recall@10 | MRR | tokens / question | p50 | p95 | p99 | leaks |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| navigation | 0.254 | 0.254 | 0.411 | 9,408 | 2.25 ms | 2.55 ms | 2.79 ms | 0 |
-| bm25 | 0.530 | 0.564 | 0.753 | 1,559 | 1.10 ms | 1.63 ms | 1.90 ms | 0 |
-| bm25 + vec (`hash`) | 0.336 | 0.492 | 0.516 | 1,561 | 2.27 ms | 2.93 ms | 3.11 ms | 0 |
+| navigation | 0.254 | 0.254 | 0.411 | 9,408 | 2.49 ms | 2.75 ms | 2.90 ms | 0 |
+| bm25 | 0.554 | 0.569 | 0.765 | 1,561 | 1.14 ms | 1.75 ms | 2.02 ms | 0 |
+| bm25 + vec (`hash`) | 0.343 | 0.504 | 0.518 | 1,561 | 2.46 ms | 3.21 ms | 3.60 ms | 0 |
 
 A rewording that shares no word with the query (`làm MC` for `dẫn chương trình`) is out of
 reach of one lexical query, which bounds recall here, since the benchmark asks one wording per
@@ -851,17 +851,17 @@ tool. *Bytes read* is what the shard read from its segments per call.
 
 | Tool | 100,000 atoms: p50 | p95 | bytes read | 250,000 atoms: p50 | p95 | bytes read |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| exact lookup | 0.10 ms | 0.14 ms | 0.47 MB | 0.14 ms | 0.16 ms | 0.55 MB |
-| map | 0.09 ms | 0.10 ms | 0.08 MB | 0.10 ms | 0.11 ms | 0.07 MB |
-| read | 0.22 ms | 0.24 ms | 0.60 MB | 0.24 ms | 0.29 ms | 0.70 MB |
-| trace | 0.07 ms | 0.08 ms | 0.004 MB | 0.07 ms | 0.08 ms | 0 |
-| search (lexical) | 14.0 ms | 17.3 ms | 8.2 MB | 37.0 ms | 46.4 ms | 14.7 MB |
-| search (hybrid) | 19.8 ms | 23.4 ms | 21.1 MB | 48.5 ms | 57.5 ms | 40.4 MB |
-| literal page | 22.9 ms | 58.5 ms | 17.1 MB | 41.6 ms | 115.7 ms | 20.0 MB |
+| exact lookup | 0.13 ms | 0.15 ms | 0.47 MB | 0.16 ms | 0.20 ms | 0.55 MB |
+| map | 0.10 ms | 0.11 ms | 0.08 MB | 0.10 ms | 0.11 ms | 0.07 MB |
+| read | 0.24 ms | 0.27 ms | 0.60 MB | 0.25 ms | 0.29 ms | 0.70 MB |
+| trace | 0.07 ms | 0.08 ms | 0.005 MB | 0.07 ms | 0.08 ms | 0 |
+| search (lexical) | 15.8 ms | 19.5 ms | 8.1 MB | 41.4 ms | 53.0 ms | 14.6 MB |
+| search (hybrid) | 21.9 ms | 26.3 ms | 21.1 MB | 54.3 ms | 65.8 ms | 40.5 MB |
+| literal page | 22.6 ms | 57.5 ms | 17.0 MB | 41.0 ms | 105.3 ms | 20.0 MB |
 
-At 100,000 atoms: segments 176.5 MB, full build 23.4 s, a shard opens in 20.3 ms, a cold
-search takes 21.9 ms, and a shard's heap peaks at 15.2 MiB; at 250,000 atoms: 441.3 MB,
-61.6 s, 12.6 ms, 23.5 ms and 17.3 MiB, within the 20 MiB a shard may hold. Past that size a
+At 100,000 atoms: segments 176.5 MB, full build 22.1 s, a shard opens in 3.9 ms, a cold
+search takes 9.9 ms, and a shard's heap peaks at 15.5 MiB; at 250,000 atoms: 441.3 MB,
+60.8 s, 12.8 ms, 26.4 ms and 18.0 MiB, within the 20 MiB a shard may hold. Past that size a
 corpus spreads over more shards (`KIWI_SHARDS`), whose answers are the same.
 
 **Build cost** (`cargo bench -p kiwi-engine --bench build`, the same machine): a synthetic

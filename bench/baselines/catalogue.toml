@@ -2,11 +2,8 @@
 # bench/catalogue.py (seed 7, 200 questions) with the `hash` embedder. Quality is
 # deterministic; timings were measured on an Apple M-series laptop and are loose on
 # purpose. Update the figures in the pull request of a change that moves them on
-# purpose.
-#
-# Kiwi 0.2 scored bm25 recall@5 0.543 and MRR 0.752. With the exact form of a word with
-# diacritics added at weight 0.25 (`exact_weight`, which tells `toán` from `toàn`),
-# recall@5 is 0.530 and MRR 0.753; with it at 0, 0.546 and 0.753.
+# purpose. The exact form of a word with diacritics counts at 0.25 (`exact_weight`), which
+# tells `toán` from `toàn`.
 
 [tolerance]
 quality = 0.01
@@ -14,13 +11,13 @@ latency = 5.0
 latency_floor_ms = 5.0
 
 [modes.bm25]
-recall_at_5 = 0.530
-recall_at_10 = 0.564
-mrr = 0.753
+recall_at_5 = 0.554
+recall_at_10 = 0.569
+mrr = 0.765
 p95_ms = 2.3
 
 [modes."bm25+vec"]
-recall_at_5 = 0.336
-recall_at_10 = 0.492
-mrr = 0.516
+recall_at_5 = 0.343
+recall_at_10 = 0.504
+mrr = 0.518
 p95_ms = 3.3
