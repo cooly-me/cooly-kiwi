@@ -1,30 +1,60 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const PUBLIC = join(dirname(fileURLToPath(import.meta.url)), "..", "public");
-const PAGES = readdirSync(PUBLIC).filter((name) => name.endsWith(".html"));
 const read = (name: string): string => readFileSync(join(PUBLIC, name), "utf8");
 
-/** The custom properties of one `:root { … }` block. */
-function tokens(block: string): Map<string, string> {
-  const found = new Map<string, string>();
-  for (const match of block.matchAll(/--([a-z-]+):\s*(#[0-9a-f]{6})\s*;/gi)) {
-    const [, name, value] = match;
-    if (name !== undefined && value !== undefined) found.set(name, value.toLowerCase());
-  }
-  return found;
+/** Every page, as its path under public/: the English ones at the root, the Vietnamese in vi/. */
+const PAGES = [
+  ...readdirSync(PUBLIC).filter((name) => name.endsWith(".html")),
+  ...readdirSync(join(PUBLIC, "vi"))
+    .filter((name) => name.endsWith(".html"))
+    .map((name) => `vi/${name}`),
+];
+/** The pages a search engine indexes, each with its counterpart in the other language. */
+const TWINS: readonly (readonly [en: string, vi: string])[] = [
+  ["index.html", "vi/index.html"],
+  ["privacy.html", "vi/privacy.html"],
+];
+const ORIGIN = "https://kiwi.cooly.me";
+
+const langOf = (page: string): string => (page.startsWith("vi/") ? "vi" : "en");
+
+/** The file a site path is served from (`/` and `/vi/` are directory indexes). */
+function fileOf(path: string): string {
+  const bare = path.replace(/^\//, "");
+  if (bare === "" || bare.endsWith("/")) return `${bare}index.html`;
+  return existsSync(join(PUBLIC, `${bare}.html`)) ? `${bare}.html` : bare;
 }
 
-/** The light tokens (the first `:root`) and the dark ones laid over them. */
+/** The URL a page is served at. */
+function urlOf(page: string): string {
+  return `${ORIGIN}/${page.replace(/index\.html$/, "").replace(/\.html$/, "")}`;
+}
+
+/** The bodies of a page's inline scripts. */
+function inlineScripts(html: string): string[] {
+  return [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1] ?? "");
+}
+
+/** The light and the dark value of every `--token: light-dark(#light, #dark)` in site.css. */
 function schemes(): { light: Map<string, string>; dark: Map<string, string> } {
-  const css = read("site.css");
-  const light = /:root\s*{([^}]*)}/.exec(css)?.[1];
-  const dark = /prefers-color-scheme:\s*dark\)\s*{\s*:root\s*{([^}]*)}/.exec(css)?.[1];
-  if (light === undefined || dark === undefined) throw new Error("site.css lacks a scheme");
-  const lightTokens = tokens(light);
-  return { light: lightTokens, dark: new Map([...lightTokens, ...tokens(dark)]) };
+  const root = /:root\s*{([^}]*)}/.exec(read("site.css"))?.[1];
+  if (root === undefined) throw new Error("site.css lacks its :root");
+  const light = new Map<string, string>();
+  const dark = new Map<string, string>();
+  for (const match of root.matchAll(
+    /--([a-z-]+):\s*light-dark\(\s*(#[0-9a-f]{6})\s*,\s*(#[0-9a-f]{6})\s*\)\s*;/gi,
+  )) {
+    const [, name, day, night] = match;
+    if (name === undefined || day === undefined || night === undefined) continue;
+    light.set(name, day.toLowerCase());
+    dark.set(name, night.toLowerCase());
+  }
+  return { light, dark };
 }
 
 function luminance(hex: string): number {
@@ -43,32 +73,24 @@ function contrast(a: string, b: string): number {
 /** Text over the ground it is set on: AA, 4.5:1. */
 const TEXT: readonly (readonly [string, string])[] = [
   ["fg", "bg"],
-  ["fg", "bg-subtle"],
   ["fg", "surface"],
   ["muted", "bg"],
-  ["muted", "bg-subtle"],
   ["muted", "surface"],
-  ["accent", "bg"],
-  ["accent", "bg-subtle"],
-  ["accent", "accent-subtle"],
-  ["success", "success-subtle"],
+  ["link", "bg"],
   ["primary-ink", "primary"],
   ["primary-ink", "primary-hover"],
-  ["brand-deep-fg", "brand-deep"],
-  ["brand-deep-muted", "brand-deep"],
   ["code-fg", "code-bg"],
+  ["code-fg", "code-line"],
   ["code-muted", "code-bg"],
-  ["code-accent", "code-bg"],
-  ["code-success", "code-bg"],
+  ["code-key", "code-bg"],
+  ["code-ok", "code-bg"],
 ];
 
 /** Marks and boundaries that carry meaning: 3:1. */
 const MARKS: readonly (readonly [string, string])[] = [
   ["focus", "bg"],
-  ["focus", "bg-subtle"],
   ["line-strong", "bg"],
   ["primary", "bg"],
-  ["primary", "bg-subtle"],
 ];
 
 describe("colour", () => {
@@ -88,44 +110,139 @@ describe("colour", () => {
     }
   }
 
-  it("names colours only through the tokens", () => {
+  it("names colours only through the tokens, each a light and a dark value", () => {
     const css = read("site.css");
-    const outsideRoots = css.replace(/:root\s*{[^}]*}/g, "");
-    expect(outsideRoots.match(/#[0-9a-f]{3,8}\b/gi) ?? []).toEqual([]);
+    const root = /:root\s*{([^}]*)}/.exec(css)?.[1] ?? "";
+    const colours = [...root.matchAll(/--[a-z-]+:\s*(?:#|light-dark)/g)].length;
+    expect(colours).toBe(schemes().light.size);
+    const outsideRoot = css.replace(/:root\s*{[^}]*}/, "");
+    expect(outsideRoot.match(/#[0-9a-f]{3,8}\b/gi) ?? []).toEqual([]);
+  });
+
+  it("follows the device unless the reader picked a theme", () => {
+    const css = read("site.css");
+    expect(css).toMatch(/:root\s*{\s*color-scheme:\s*light dark;/);
+    expect(css).toMatch(/:root\[data-theme="light"\]\s*{\s*color-scheme:\s*light;/);
+    expect(css).toMatch(/:root\[data-theme="dark"\]\s*{\s*color-scheme:\s*dark;/);
+  });
+});
+
+describe("layout", () => {
+  it("sets no fixed width a 320 px screen could not hold", () => {
+    for (const match of read("site.css").matchAll(/(?:^|[\s;{])(?:min-)?width:\s*(\d+)px/g)) {
+      expect(Number(match[1]), match[0]).toBeLessThanOrEqual(288);
+    }
+  });
+
+  it("wraps every block of code inside its own width", () => {
+    const term = /\.term pre\s*{([^}]*)}/.exec(read("site.css"))?.[1] ?? "";
+    expect(term).toContain("white-space: pre-wrap");
+    expect(term).toContain("overflow-wrap: anywhere");
+    for (const page of PAGES) {
+      const html = read(page);
+      const blocks = html.match(/<pre[\s>]/g)?.length ?? 0;
+      const inTerm = [...html.matchAll(/class="term"[\s\S]*?<pre[\s>]/g)].length;
+      expect(inTerm, page).toBe(blocks);
+    }
+  });
+
+  it("loads the font's latin and vietnamese faces from this site", () => {
+    const fonts = [...read("site.css").matchAll(/url\("\/(fonts\/[^"]+)"\)/g)].map(
+      (m) => m[1] ?? "",
+    );
+    expect(fonts).toEqual([
+      "fonts/bevietnampro-latin.woff2",
+      "fonts/bevietnampro-vietnamese.woff2",
+    ]);
+    for (const font of fonts) expect(existsSync(join(PUBLIC, font)), font).toBe(true);
   });
 });
 
 describe("pages", () => {
-  it.each(PAGES)("%s is a complete document", (page) => {
+  it("has an English and a Vietnamese page of each kind", () => {
+    for (const page of PAGES.filter((name) => !name.startsWith("vi/"))) {
+      expect(PAGES, page).toContain(`vi/${page}`);
+    }
+  });
+
+  it.each(PAGES)("%s is a complete document in its language", (page) => {
     const html = read(page);
     expect(html).toMatch(/^<!doctype html>/i);
-    expect(html).toMatch(/<html lang="en">/);
+    expect(html).toContain(`<html lang="${langOf(page)}">`);
     expect(html).toMatch(/<meta name="viewport" content="width=device-width, initial-scale=1"/);
     expect(html).toMatch(/<title>[^<]+<\/title>/);
     expect(html.match(/<h1[\s>]/g)).toHaveLength(1);
     expect(html).toMatch(/<main id="main"/);
+    expect(html).toMatch(/<a class="skip" href="#main">/);
   });
 
-  it.each(PAGES)("%s links only to files that exist", (page) => {
+  it.each(PAGES)("%s has the theme button and a switch to the other language", (page) => {
     const html = read(page);
-    for (const match of html.matchAll(/(?:href|src)="(\/[^"#?]*)/g)) {
-      const path = match[1] ?? "";
-      const file =
-        path === "/" ? "index.html" : path.endsWith("/") ? `${path}index.html` : path.slice(1);
-      const exists = existsSync(join(PUBLIC, file)) || existsSync(join(PUBLIC, `${file}.html`));
-      expect(exists, `${page}: ${path}`).toBe(true);
+    expect(html).toMatch(
+      /<button\s+class="theme"\s+type="button"\s+aria-label="[^"]+"\s+data-system="[^"]+"\s+data-light="[^"]+"\s+data-dark="[^"]+"/,
+    );
+    const other = langOf(page) === "en" ? "vi" : "en";
+    const lang = new RegExp(`<a class="lang" href="([^"]+)" hreflang="${other}" lang="${other}">`);
+    const target = lang.exec(html)?.[1];
+    expect(target, page).toBeDefined();
+    expect(langOf(fileOf(target ?? ""))).toBe(other);
+  });
+
+  it.each(TWINS)("%s and %s name each other", (en, vi) => {
+    for (const [page, twin] of [
+      [en, vi],
+      [vi, en],
+    ] as const) {
+      const html = read(page);
+      expect(html).toContain(`<link rel="canonical" href="${urlOf(page)}" />`);
+      expect(html).toContain(
+        `<link rel="alternate" hreflang="${langOf(page)}" href="${urlOf(page)}" />`,
+      );
+      expect(html).toContain(
+        `<link rel="alternate" hreflang="${langOf(twin)}" href="${urlOf(twin)}" />`,
+      );
+      expect(html).toContain(`<link rel="alternate" hreflang="x-default" href="${urlOf(en)}" />`);
+      const lang = /<a class="lang" href="([^"]+)"/.exec(html)?.[1] ?? "";
+      expect(fileOf(lang)).toBe(twin);
     }
   });
 
-  it.each(PAGES)("%s loads nothing from another origin", (page) => {
+  it.each(TWINS)("%s and %s have the same parts and links", (en, vi) => {
+    const shape = (html: string): string[] =>
+      [...html.matchAll(/<(h1|h2|section|pre|button|li|dt)\b/g)].map((m) => m[1] ?? "");
+    expect(shape(read(vi))).toEqual(shape(read(en)));
+    const outbound = (html: string): string[] =>
+      [...html.matchAll(/href="(https:\/\/(?!kiwi\.cooly\.me)[^"]+)"/g)].map((m) => m[1] ?? "");
+    expect(outbound(read(vi))).toEqual(outbound(read(en)));
+  });
+
+  it.each(PAGES)("%s links only to files that exist", (page) => {
+    for (const match of read(page).matchAll(/(?:href|src)="(\/[^"#?]*)/g)) {
+      const path = match[1] ?? "";
+      expect(existsSync(join(PUBLIC, fileOf(path))), `${page}: ${path}`).toBe(true);
+    }
+  });
+
+  it.each(PAGES)("%s loads nothing from another origin and runs one known script", (page) => {
     const html = read(page);
     const loaded = [...html.matchAll(/<(?:script|img|link)\b[^>]*>/g)]
       .map((tag) => tag[0])
-      .filter((tag) => !/rel="canonical"/.test(tag))
+      .filter((tag) => !/rel="(?:canonical|alternate)"/.test(tag))
       .flatMap((tag) => [...tag.matchAll(/(?:src|href)="([^"]+)"/g)].map((m) => m[1] ?? ""));
     expect(loaded.filter((url) => !url.startsWith("/"))).toEqual([]);
     expect(html).not.toMatch(/\sstyle="/);
-    expect(html).not.toMatch(/<script>(?!<\/script>)/);
+    expect(html).not.toMatch(/\son[a-z]+="/);
+    expect(inlineScripts(html)).toHaveLength(1);
+    expect(html).toMatch(/<script src="\/site\.js" defer><\/script>/);
+  });
+
+  it.each(PAGES)("%s copies exactly the command it shows", (page) => {
+    const html = read(page);
+    const copies = [...html.matchAll(/data-copy="([^"]+)"/g)].map((m) => m[1] ?? "");
+    const shown = [...html.matchAll(/<pre><span class="p">\$ <\/span>([^<]+)<\/pre>/g)].map(
+      (m) => m[1] ?? "",
+    );
+    expect(copies).toEqual(shown);
   });
 
   it("every in-page anchor has its target", () => {
@@ -137,13 +254,30 @@ describe("pages", () => {
       }
     }
   });
+
+  it("the sitemap lists every indexed page", () => {
+    const listed = [...read("sitemap.xml").matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+    expect(listed).toEqual(TWINS.flat().map(urlOf));
+  });
 });
 
 describe("headers", () => {
+  const policy = /Content-Security-Policy: (.+)/.exec(read("_headers"))?.[1] ?? "";
+
   it("allow only the site's own files", () => {
-    const policy = /Content-Security-Policy: (.+)/.exec(read("_headers"))?.[1] ?? "";
     expect(policy).toContain("default-src 'none'");
-    expect(policy).toContain("script-src 'self'");
+    expect(policy).toMatch(/script-src 'self'( 'sha256-[A-Za-z0-9+/=]+')*;/);
+    expect(policy).toContain("style-src 'self';");
     expect(policy).not.toMatch(/unsafe|https?:/);
+  });
+
+  it("allow each page's theme bootstrap by its hash, and nothing else inline", () => {
+    const hashes = new Set(
+      PAGES.flatMap((page) => inlineScripts(read(page))).map(
+        (body) => `'sha256-${createHash("sha256").update(body).digest("base64")}'`,
+      ),
+    );
+    expect(hashes.size).toBe(1);
+    expect([...policy.matchAll(/'sha256-[^']+'/g)].map((m) => m[0])).toEqual([...hashes]);
   });
 });

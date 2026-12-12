@@ -1,13 +1,15 @@
-# Every response: a strict policy (this site loads only its own files) and no referrer
-# beyond the origin. Workers Static Assets applies this file.
+# Every response: a strict policy (this site loads only its own files, and runs one inline
+# script, the theme bootstrap in each page's head, allowed by its hash; test/site.test.ts
+# checks every page's bootstrap against it) and no referrer beyond the origin. Workers Static
+# Assets applies this file.
 /*
-  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'sha256-oiqpB/8K1DnHeP1zGto7tkTI/E39Qmwrrhw5hNS6kBM='; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
   Strict-Transport-Security: max-age=31536000; includeSubDomains
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=()
   Cross-Origin-Opener-Policy: same-origin
 
-# The font never changes under its name.
+# The fonts never change under their names.
 /fonts/*
   Cache-Control: public, max-age=31536000, immutable
