@@ -458,15 +458,24 @@ The coordinator (`kiwi-engine/src/query/coord/search.rs`) runs its tiers from ch
 expensive:
 
 1. **Exact.** Each whole query, and each window of up to four words in it, is looked up in the
-   key tables: atom and document ids, paths, titles and glossary terms. A matched glossary
-   term adds its term and aliases to the lexical queries. When a query names a document
-   (`steps of RFC-010`), the rest of the query is also searched within that document.
+   key tables: atom and document ids, paths, titles and glossary terms. What a whole query
+   names by id, path or document title leads the answer. A matched glossary term or alias
+   adds the term and its aliases to that query's lexical queries; it is a signal within the
+   query, never a lookup that ends it, because an alias can be an everyday word of the
+   corpus (a query that is only an alias is still searched by every tier). When a query
+   names a document (`steps of RFC-010`), the rest of the query is also searched within
+   that document.
 2. **Structural.** Filters on `type`, `status`, `owner`, `tags`, `path` and `namespace`
    narrow the view. Documents one typed hop away from an exact match join as a graph prior.
-3. **Lexical.** BM25F (k1 = 1.2) over title, breadcrumb, abstract and body, weighted 3.0,
-   1.5, 0.25 and 1.0, with length normalisation b = 0.3, 0.3, 0.5 and 0.75: titles are a few
-   words long, and the body's 0.75 would rank a shorter title that misses a query word above a
-   longer one that has them all; the abstract mostly repeats the body, so it only nudges. Text
+3. **Lexical.** BM25F (k1 = 1.2) over title, breadcrumb, abstract and body. For each query
+   term, an atom's counts in its fields are weighted 3.0, 1.5, 0.25 and 1.0, normalised by
+   each field's length (b = 0.3, 0.3, 0.5 and 0.75), summed, and saturated once, with one
+   idf for the term (from its document frequency in the field where it is most frequent).
+   A word in a title and in its body is not counted twice, and a title word is not worth
+   more because few titles hold it, so a long section holding every word of a query
+   outranks a short one whose title holds one of them. Titles are a few words long, and the
+   body's 0.75 would rank a shorter title that misses a query word above a longer one that
+   has them all; the abstract mostly repeats the body, so it only nudges. Text
    is cut into alphanumeric runs, lowercased, folded to ASCII (Vietnamese `thanh toán` matches
    `thanh toan`) and stemmed with the Snowball English stemmer. A token with diacritics also
    indexes its exact form, which a query with diacritics adds at weight 0.25
@@ -482,13 +491,22 @@ expensive:
    dot product. There is no vector database and no approximate index: a shard scans at most
    250,000 live vectors that pass the view and the filters, and one holding more leaves its
    candidates out and the answer says `degraded`.
-5. **Fusion.** Reciprocal rank fusion (`rrf_k`, 60) across tiers and queries, weighted by tier
-   (whole-query exact matches highest), or a convex fusion of the lexical and dense lists once
-   a deployment sets `lexical_weight` from its own labels. Every list is credited to the query
-   that produced it, and each query's own three best atoms are marked. Atoms of approved
-   documents get ×1.02, about one place near the top, so status breaks near ties and never
-   outranks relevance. A deprecated atom is replaced by the matching section of the document
-   that supersedes it, unless it was asked for by id.
+5. **Fusion**, in two levels. First each query ranks what it found: reciprocal rank fusion
+   (`rrf_k`, 60) of its own lists, weighted by tier (a whole-query exact match 2, an id in a
+   window 1.5, its lexical and dense lists 1, a glossary term in a window 0.75, the graph
+   neighbours of its exact matches 0.5), or a convex fusion of its lexical and dense lists
+   once a deployment sets `lexical_weight` from its own labels. Its glossary expansions count
+   as one list at half weight, each atom's best rank among them, so synonyms widen a query
+   and never outvote its own words. Atoms of approved documents get ×1.02 there, about one
+   place near the top of a query's ranking, so status breaks near ties and never outranks
+   relevance. Then the queries' rankings are fused by reciprocal rank with k = 5: an atom
+   several queries rank high rises, which suits synonyms of one question, while one query's
+   first atom (1/6) stays above an atom two queries both rank seventh or lower (2/12), so a
+   query about something else is not buried by atoms that every query matches weakly. Each
+   list is credited to its thirtieth atom whatever the `limit`, so a larger limit only adds
+   atoms after the same order; atoms ranked deeper follow every credited one. Each query's
+   own three best atoms are marked. A deprecated atom is replaced by the matching section of
+   the document that supersedes it, unless it was asked for by id.
 6. **Adaptive rerank** (off by default, `rerank_top_k = 0`). A cross-encoder scores the
    queries against the abstracts of the first `rerank_top_k` fused results and reorders them.
    It is skipped when the order is already clear (the first fused score at least
@@ -496,9 +514,8 @@ expensive:
    the policy lets `plugin:reranker` read; others keep their positions.
 7. **Budget cut.** The search keeps its `limit` for each query times the number of queries,
    in fused order, except that a query's own three best found below that cut take the places
-   of the lowest kept atoms that are no query's own best: fusion favours what several queries
-   agree on, which suits synonyms of one question, and the floor keeps a query about something
-   else from being crowded out. Every kept result that fits gets its L0, then the best get
+   of the lowest kept atoms that are no query's own best, so no query is crowded out of the
+   answer by the others. Every kept result that fits gets its L0, then the best get
    their L1 while the budget lasts. The response reports how many results were omitted.
 
 A tier that fails (an embedding service that is down or over quota) does not fail the search:
@@ -775,7 +792,9 @@ figures are the same on every machine.
 mean reciprocal rank of the first answer among the first ten; *tokens / question* the search
 with its default budget (or `kiwi_map` for navigation) plus `kiwi_read` of the top three
 results, counted with cl100k on the exact JSON returned; *leaks* the hidden answers returned
-to someone who may not see them.
+to someone who may not see them, and each principal's checks of `bench/principals.yaml`
+(an id of its `must_not_see` read, or a canary word, found only in sections it may not read,
+in a ranked or literal search answer); every suite reports none.
 
 **Example corpus** (`fixtures/acme-kb`): 146 atoms, 48 questions (some of whose answers are
 hidden from the asker), 7 principal and client pairs. Vectors come from the `hash` embedder,
