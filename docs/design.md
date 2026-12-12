@@ -380,14 +380,16 @@ checks against the current governance (architecture.md, "Identity", has the deta
   client registration: the list is the consent, given in review;
 - an autonomous agent (`kind: agent`, with the person answerable for it as `owner`), or a
   client without OAuth, holds a **Kiwi token**: shown once, stored hashed, scoped,
-  expiring, revocable at once, and never more than the credential that issued it;
+  expiring, revocable at once, and never more than the credential that issued it (its
+  scopes, its end; an agent's token is the issuing admin's to bound);
 - a local session over stdio (`kiwi serve --stdio --principal <id>` on Node) is the
   principal its starter names. That is asserted, not proven, and that person can read the
   data directory anyway, so a policy should trust the `stdio` channel no more than the
   files' own permissions (the example policy reads `restricted` content only on `oauth`).
 
 Every request resolves the principal again, and a deny-list (a principal, a client, a
-token or one OAuth grant) is checked on every request and every refresh.
+token or one OAuth grant) is checked on every request and every refresh. A grant ends
+`[signin] grant_days` after the sign-in that made it, whatever refreshes it.
 
 **Stateless HTTP.** `/mcp` serves Streamable HTTP without sessions: every POST carries
 its credential, is authenticated and answered on its own, as one `application/json`
@@ -683,7 +685,9 @@ glossary and through the findings' own keys; `review-overdue` rescans the docume
 publishing; `kiwi lint` and `kiwi check` exit with 1 on errors.
 
 `kiwi_feedback` records `useful`, `wrong` or `missing` verdicts, with the query, the ids
-and the snapshot, in the corpus coordinator, once per call. `missing` and `wrong` verdicts,
+the caller may see (each id read as `kiwi_read` would, kept by its atom's id; one that
+names nothing or hidden content is dropped) and the snapshot, in the corpus coordinator,
+once per call. Feedback never counts as an empty answer. `missing` and `wrong` verdicts,
 and ranked searches nothing answered, become **knowledge gaps**: one per query (folded to
 NFC, lower case and single spaces), counted by kind, so writers see where agents found
 nothing. A query tells what its asker was reading, so each gap keeps the union of its

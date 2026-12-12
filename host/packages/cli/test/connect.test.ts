@@ -3,11 +3,12 @@ import type { JWK } from "jose";
 import { describe, expect, it } from "vitest";
 import { readVars } from "../src/jsonc.js";
 import { parseEnvFile } from "../src/envfile.js";
+import { reservedOrigin } from "../src/connect.js";
 import { runCli } from "../src/main.js";
 import { FakeIo, json, on } from "./fake-io.js";
 
 const CONNECT = "https://connect.example";
-const ORIGIN = "https://kiwi.acme.test";
+const ORIGIN = "https://kiwi.acme.dev";
 const CONFIG = `// The Worker.
 {
   "name": "kiwi",
@@ -136,26 +137,31 @@ describe("kiwi connect", () => {
     const state = world(io);
     const secrets = new Map<string, string>();
     const order: string[] = [];
+    let proven: string | null = null;
     io.runner = (command, args, options) => {
       expect(command).toBe("npx");
       const [, verb, action, name, flag, config] = args;
-      expect([verb, action, flag, config]).toEqual([
-        "secret",
-        "put",
-        "--config",
-        "/work/wrangler.jsonc",
-      ]);
-      secrets.set(name ?? "", options.input ?? "");
-      order.push(name ?? "");
+      expect([verb, flag, config]).toEqual(["secret", "--config", "/work/wrangler.jsonc"]);
+      if (action === "delete") {
+        // Deleted without a terminal to confirm at, and without a value on its input.
+        expect(options.input).toBeUndefined();
+        secrets.delete(name ?? "");
+      } else {
+        expect(action).toBe("put");
+        secrets.set(name ?? "", options.input ?? "");
+      }
+      order.push(`${action} ${name}`);
       return { code: 0, stdout: "", stderr: "" };
     };
     // The Worker proves KIWI_CONNECT_KEY_NEXT once it serves the forge variables.
     state.served = () => {
       const vars = readVars(io.files.get("/work/wrangler.jsonc") ?? "");
       const next = secrets.get("KIWI_CONNECT_KEY_NEXT");
-      return next === undefined || vars.KIWI_FORGE !== "connect"
-        ? null
-        : { key: JSON.parse(next) as JWK, installation: Number(vars.KIWI_INSTALLATION_ID) };
+      if (next === undefined || vars.KIWI_FORGE !== "connect") {
+        return null;
+      }
+      proven = next;
+      return { key: JSON.parse(next) as JWK, installation: Number(vars.KIWI_INSTALLATION_ID) };
     };
 
     expect(await cli(io, ["connect", "--installation", "202"])).toBe(0);
@@ -173,8 +179,14 @@ describe("kiwi connect", () => {
       KIWI_INSTALLATION_ID: "202",
     });
     // The registered key became KIWI_CONNECT_KEY only after Connect accepted it.
-    expect(order).toEqual(["KIWI_CONNECT_KEY_NEXT", "KIWI_CONNECT_KEY"]);
-    expect(secrets.get("KIWI_CONNECT_KEY")).toBe(secrets.get("KIWI_CONNECT_KEY_NEXT"));
+    // Then KIWI_CONNECT_KEY_NEXT went: no second copy of the private key stays on the Worker.
+    expect(order).toEqual([
+      "put KIWI_CONNECT_KEY_NEXT",
+      "put KIWI_CONNECT_KEY",
+      "delete KIWI_CONNECT_KEY_NEXT",
+    ]);
+    expect(secrets.get("KIWI_CONNECT_KEY")).toBe(proven);
+    expect(secrets.has("KIWI_CONNECT_KEY_NEXT")).toBe(false);
     const privateJwk = JSON.parse(secrets.get("KIWI_CONNECT_KEY") ?? "{}") as JWK;
     expect(typeof privateJwk.d).toBe("string");
     expect(state.registrations).toEqual([
@@ -278,10 +290,24 @@ describe("kiwi connect", () => {
   });
 
   it("refuses the template's placeholder origin and an installation the person does not administer", async () => {
-    const io = new FakeIo();
-    io.files.set("/work/wrangler.jsonc", CONFIG.replace(ORIGIN, "https://kiwi.example.com"));
-    expect(await cli(io, ["connect"])).toBe(2);
-    expect(io.errors).toContain("--origin");
+    // Every name RFC 2606 reserves, as the Cloudflare and Node templates' placeholders are.
+    for (const placeholder of [
+      "https://kiwi.example.com",
+      "https://kiwi.example.org",
+      "https://example.net",
+      "https://kiwi.acme.example",
+      "https://kiwi.acme.test",
+      "https://kiwi.invalid",
+      "https://KIWI.EXAMPLE.ORG",
+    ]) {
+      const io = new FakeIo();
+      io.files.set("/work/wrangler.jsonc", CONFIG.replace(ORIGIN, placeholder));
+      expect(await cli(io, ["connect"])).toBe(2);
+      expect(io.errors).toContain("--origin");
+      expect(io.requests).toEqual([]);
+    }
+    expect(reservedOrigin("https://kiwi.myexample.com")).toBe(false);
+    expect(reservedOrigin("https://kiwi.testing.dev")).toBe(false);
 
     const other = new FakeIo();
     other.files.set("/work/wrangler.jsonc", CONFIG);

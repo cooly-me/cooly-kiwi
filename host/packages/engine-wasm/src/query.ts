@@ -371,6 +371,18 @@ export interface WasmShardEnginesOptions {
   readonly idleMs?: number;
   /** The time, in milliseconds (`Date.now` by default). */
   readonly now?: () => number;
+  /**
+   * Runs `fn` once after `ms` (by default a `setTimeout` that never keeps a process alive):
+   * idle instances are dropped on it even when no other shard is used.
+   */
+  readonly schedule?: (fn: () => void, ms: number) => void;
+}
+
+function defaultSchedule(fn: () => void, ms: number): void {
+  const timer: unknown = setTimeout(fn, ms);
+  if (typeof timer === "object" && timer !== null && "unref" in timer) {
+    (timer as { unref(): void }).unref();
+  }
 }
 
 /** The memory a shard's instance may keep: the engine's caches and one operation's set. */
@@ -433,6 +445,8 @@ export class WasmShardEngines implements ShardEngineFactory {
   readonly #module: WebAssembly.Module;
   readonly #options: WasmShardEnginesOptions;
   readonly #instances = new Map<string, ShardInstance>();
+  /** Whether a sweep is scheduled. */
+  #sweeping = false;
 
   constructor(module: WebAssembly.Module, options: WasmShardEnginesOptions = {}) {
     this.#module = module;
@@ -458,17 +472,34 @@ export class WasmShardEngines implements ShardEngineFactory {
       this.#instances.set(name, instance);
     }
     instance.lastUsed = this.#now();
+    this.#arm();
     return instance;
   }
 
-  /** Drops every other instance unused for longer than the idle time. */
-  #sweep(keep: string): void {
+  /** Drops every instance (but `keep`) unused for longer than the idle time. */
+  #sweep(keep: string | null): void {
     const idle = this.#now() - (this.#options.idleMs ?? IDLE_MS);
     for (const instance of [...this.#instances.values()]) {
       if (instance.name !== keep && instance.lastUsed < idle) {
         this.#retire(instance);
       }
     }
+  }
+
+  /**
+   * Schedules a sweep while any instance lives, so an idle one is dropped on time even
+   * when no shard is used again: one pending sweep at a time, an idle time apart.
+   */
+  #arm(): void {
+    if (this.#sweeping || this.#instances.size === 0) {
+      return;
+    }
+    this.#sweeping = true;
+    (this.#options.schedule ?? defaultSchedule)(() => {
+      this.#sweeping = false;
+      this.#sweep(null);
+      this.#arm();
+    }, this.#options.idleMs ?? IDLE_MS);
   }
 
   /** Drops an instance: its engines let go of it, and its memory goes with it. */

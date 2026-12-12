@@ -5,14 +5,18 @@ import type { AdminArgs, TokenArgs } from "./mcp/schemas.js";
 import { clientStamp } from "./identity/caller.js";
 import { SCOPES, isScope, within } from "./identity/scopes.js";
 import { resourceOf } from "./config.js";
+import { CURSOR_SECRET } from "./query/cursors.js";
+import { LIFETIMES } from "./settings.js";
 import { pauseSubject } from "./telemetry/webhooks.js";
 import { GAPS_PAGE, gapsPage } from "./gaps.js";
 import type { CallScope } from "./orchestration.js";
 
 const DAY_MS = 86_400_000;
-/** The longest a personal token lives; agent tokens live at most a year. */
+/**
+ * The longest a personal token lives. An agent's lives at most `[tokens] agent_max_days`
+ * (`LIFETIMES.agentTokenDays` by default).
+ */
 export const PERSONAL_TOKEN_MAX_DAYS = 90;
-export const AGENT_TOKEN_MAX_DAYS = 365;
 /** A telemetry pause expires on its own. */
 export const PAUSE_MS = DAY_MS;
 
@@ -307,30 +311,46 @@ export async function adminTool(
       if (agent?.kind !== "agent") {
         throw new ToolRefusal("unknown_agent", "Name an agent (kind: agent) of principals.yaml.");
       }
+      // An agent's token is bounded by the admin who issues it: at most `agent_max_days`,
+      // never past the admin's own credential, within the admin's scopes, from a listed client.
+      const maxDays = context.snapshot?.settings.tokens.agentMaxDays ?? LIFETIMES.agentTokenDays;
       if (args.expires_in_days === undefined) {
         throw new ToolRefusal(
           "missing_expiry",
-          `A token must expire: give expires_in_days (1 to ${AGENT_TOKEN_MAX_DAYS}).`,
+          `A token must expire: give expires_in_days (1 to ${maxDays}).`,
         );
       }
-      const directory = context.snapshot?.governance.directory;
+      if (args.expires_in_days > maxDays) {
+        throw new ToolRefusal(
+          "expiry_too_long",
+          `An agent's token lives at most ${maxDays} days ([tokens] agent_max_days).`,
+        );
+      }
+      // The client defaults to the admin's own; either way it is one principals.yaml lists.
+      const named = args.client ?? caller.clientId;
       const client =
-        args.client === undefined
+        named === null
           ? null
-          : (directory?.clients.find((c) => c.id === args.client) ?? null);
-      if (args.client !== undefined && client === null) {
-        throw new ToolRefusal("unknown_client", "Name a client listed in principals.yaml.");
+          : (context.snapshot?.governance.directory.clients.find((c) => c.id === named) ?? null);
+      if (client === null) {
+        throw new ToolRefusal(
+          "unknown_client",
+          "Name the client the agent uses (client), one listed in principals.yaml.",
+        );
       }
       // An agent never administers (admins are people), so its tokens never carry kiwi:admin.
-      const scopes = checkScopes(args.scopes, (scope) => scope !== SCOPES.admin);
+      const scopes = checkScopes(
+        args.scopes,
+        (scope) => scope !== SCOPES.admin && within(scope, caller.scopes, caller.admin),
+      );
       return issue(
         context,
         agent.id,
         "agent",
         scopes,
         args.expires_in_days,
-        client === null ? null : client.id,
-        null,
+        client.id,
+        caller.issuableUntil,
       );
     }
     case "list_tokens":
@@ -402,6 +422,14 @@ export async function adminTool(
     case "gaps":
       return gapsPage(context, scope(), args.after ?? 0, args.limit ?? GAPS_PAGE);
     case "rotate_cursor_key": {
+      // A deployment that sets its own cursor secret seals with it alone: rotating the
+      // generated key would change nothing, so the operator replaces the secret instead.
+      if ((await runtime.deps.secrets.get(CURSOR_SECRET)) !== null) {
+        throw new ToolRefusal(
+          "cursor_secret_set",
+          `This deployment seals cursors with its own ${CURSOR_SECRET} secret, which rotate_cursor_key cannot change: the operator rotates it by giving the secret a new value.`,
+        );
+      }
       // The previous key still opens the cursors it sealed for a day, then they stop.
       await runtime.coordinator.rotateSecret("cursor", CURSOR_KEY_KEPT_MS);
       runtime.cursors.forget();

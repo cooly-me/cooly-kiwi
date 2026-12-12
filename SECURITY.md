@@ -43,10 +43,13 @@ forward anything beyond its minimal signals is a vulnerability.
   authorizing a client with a redirect of their own. A client's grant only narrows what a
   person reads, and `kiwi:admin` reaches a client only when its entry says `admin: true`.
 - **Credentials are narrow and short-lived.** Access tokens live an hour and are bound to
-  `<origin>/mcp`; a grant idles out after seven days and ends after thirty. Every Kiwi
-  token expires (a person's within 90 days), holds at most the scopes of the credential
-  that issued it, keeps its client and never outlives it. `kiwi_admin` `revoke_token` and
-  `deny` take effect at once, through a deny-list checked on every request and refresh.
+  `<origin>/mcp`; a grant idles out after seven days and ends `[signin] grant_days`
+  (thirty by default) after the sign-in that made it, however often it is refreshed.
+  Every Kiwi token expires (a person's within 90 days, an agent's within `[tokens]
+  agent_max_days`, ninety by default), holds at most the scopes of the credential that
+  issued it, is used from a client `principals.yaml` lists and never outlives the
+  credential that issued it. `kiwi_admin` `revoke_token` and `deny` take effect at once,
+  through a deny-list checked on every request and refresh.
 - **Governance cannot reach the deployment's keys.** A secret `kiwi.toml` names must
   start with `KIWI_USER_`, a prefix no deployment secret uses, so a reviewed change can
   point a telemetry destination at a secret, never at the Connect key, an App's private

@@ -1,5 +1,6 @@
 import {
   CryptoRandom,
+  METRICS,
   NoopTelemetry,
   SystemClock,
   fromHex,
@@ -148,6 +149,37 @@ describe("audit notes", () => {
       oauth: null,
     } as unknown as CallContext;
   }
+
+  it("count an answer without results as empty, but never feedback", async () => {
+    const counted: string[] = [];
+    const base = context(new Map(), [], []);
+    const counting = {
+      ...base,
+      telemetry: {
+        ...base.telemetry,
+        count: (name: string, _value: number, attributes?: Attributes) => {
+          counted.push(`${name} ${String(attributes?.["kiwi.tool"])}`);
+        },
+      },
+    } as CallContext;
+    const empty = async () => ({
+      answer: {} as JsonValue,
+      facts: {
+        ids: [],
+        docs: [],
+        results: 0,
+        blocked: 0,
+        degraded: false,
+        budget: null,
+        tokens: 0,
+      },
+    });
+    await runCall(counting, "kiwi_search", empty);
+    await runCall(counting, "kiwi_feedback", empty);
+    expect(counted.filter((entry) => entry.startsWith(METRICS.emptyResults))).toEqual([
+      expect.stringContaining("kiwi_search"),
+    ]);
+  });
 
   it("keep a conflict in the coordinator, with only its MAC on the record and nothing in the log", async () => {
     const notes = new Map<string, AuditNote>();

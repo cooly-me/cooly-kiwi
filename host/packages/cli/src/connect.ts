@@ -28,8 +28,20 @@ export const DEFAULT_CONNECT_URL = "https://connect.kiwi.cooly.me";
 /** Where the shared GitHub App is installed. */
 export const APP_INSTALL_URL = "https://github.com/apps/cooly-kiwi/installations/new";
 
-/** The template's placeholder origin, which no deployment is served at. */
-const PLACEHOLDER_ORIGIN = "https://kiwi.example.com";
+/**
+ * Whether `origin` is on a name RFC 2606 reserves for examples and tests (`example.com`,
+ * `.org` and `.net`, and the `.example`, `.test`, `.invalid` and `.localhost` TLDs), as the
+ * templates' placeholders are: no deployment is served there, so Connect must never
+ * register one.
+ */
+export function reservedOrigin(origin: string): boolean {
+  const host = new URL(origin).hostname.toLowerCase();
+  const under = (name: string) => host === name || host.endsWith(`.${name}`);
+  return (
+    ["example.com", "example.org", "example.net"].some(under) ||
+    ["example", "test", "invalid", "localhost"].some(under)
+  );
+}
 
 export const CONNECT_HELP = `kiwi connect: register this deployment with Kiwi Connect
 
@@ -81,9 +93,9 @@ export async function connect(io: Io, args: readonly string[]): Promise<number> 
   }
   const named = values.origin ?? target.vars.KIWI_ORIGIN;
   const origin = named === undefined ? null : parseDeploymentOrigin(named);
-  if (origin === null || origin === PLACEHOLDER_ORIGIN) {
+  if (origin === null || reservedOrigin(origin)) {
     throw new UsageError(
-      "name the deployment's https origin (on the default port): --origin https://kiwi.example.org",
+      "name the deployment's own https origin (on the default port, not a reserved example name): --origin https://kiwi.<your domain>",
     );
   }
   const timeoutMs = positiveInteger(values.timeout, "--timeout", 900) * 1000;
@@ -220,7 +232,18 @@ export async function connect(io: Io, args: readonly string[]): Promise<number> 
     );
     return 1;
   }
-  if (target.kind === "node") {
+  if (target.kind === "cloudflare") {
+    // The new key is KIWI_CONNECT_KEY now; KIWI_CONNECT_KEY_NEXT goes, so no copy of the
+    // private key stays behind. wrangler runs without a terminal, so it does not ask. A
+    // leftover NEXT equal to the registered key is ignored by the deployment.
+    try {
+      await wrangler(io, target, ["secret", "delete", "KIWI_CONNECT_KEY_NEXT"]);
+    } catch (error) {
+      io.err(
+        `The new key is registered and in use, but removing KIWI_CONNECT_KEY_NEXT failed: ${error instanceof Error ? error.message : String(error)}. Remove it with npx wrangler secret delete KIWI_CONNECT_KEY_NEXT.`,
+      );
+    }
+  } else {
     io.err("Restart Kiwi so it signs requests to Connect with the new key.");
   }
   io.out(

@@ -1,9 +1,12 @@
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
 import type { JsonValue } from "@kiwi/ports";
+import { z } from "zod";
 import { adminTool, tokenTool } from "../admin.js";
 import { matchedNothing, recordGaps } from "../gaps.js";
 import { canRead, readLabels, SCOPES } from "../identity/scopes.js";
+import type { CallScope, QueryOrchestrator } from "../orchestration.js";
 import {
+  FEEDBACK_TOOL,
   ToolRefusal,
   callScope,
   requireSnapshot,
@@ -60,6 +63,29 @@ function requireRead(context: CallContext): void {
       `Reading needs the ${SCOPES.read} scope or a ${SCOPES.label("<label>")} scope.`,
     );
   }
+}
+
+/**
+ * The atoms of `ids` the caller may read: each id is read at L0 as `kiwi_read` would read
+ * it, and the atom it names is kept (by its own id) only when the caller can see it. An id
+ * that names nothing, or hidden content, leaves nothing.
+ */
+async function visibleIds(
+  query: QueryOrchestrator,
+  scope: CallScope,
+  ids: readonly string[],
+): Promise<string[]> {
+  const asked = [...new Set(ids)];
+  if (asked.length === 0) {
+    return [];
+  }
+  const { answer } = await query.read(scope, {
+    ids: asked,
+    level: "L0",
+    budget: LIMITS.maxBudget,
+  });
+  const read = z.object({ atoms: z.array(z.object({ id: z.string() })) }).parse(answer);
+  return [...new Set(read.atoms.map((atom) => atom.id))];
 }
 
 /** Builds the MCP server of one request: every tool bound to the request's caller. */
@@ -205,7 +231,7 @@ export function buildMcpServer(context: CallContext): McpServer {
   );
 
   server.registerTool(
-    "kiwi_feedback",
+    FEEDBACK_TOOL,
     {
       title: "Feedback",
       description:
@@ -216,17 +242,19 @@ export function buildMcpServer(context: CallContext): McpServer {
       annotations: WRITE,
     },
     (args) =>
-      runCall(context, "kiwi_feedback", async (call, telemetry) => {
+      runCall(context, FEEDBACK_TOOL, async (call, telemetry) => {
         requireRead(context);
         const snapshot = requireSnapshot(context);
+        const scope = callScope(context, call, telemetry);
         if (args.verdict !== "useful") {
-          await recordGaps(context, callScope(context, call, telemetry), args.verdict, [
-            args.query,
-          ]);
+          await recordGaps(context, scope, args.verdict, [args.query]);
         }
+        // Only atoms the caller may see are kept: the feedback and the audit never carry an
+        // id of hidden content, nor one that names nothing.
+        const ids = await visibleIds(query, scope, args.ids ?? []);
         const data: JsonValue = {
           query: args.query,
-          ids: args.ids ?? [],
+          ids,
           verdict: args.verdict,
           snapshot: snapshot.pointer.commit,
           ...(args.note === undefined ? {} : { note: args.note }),
@@ -240,7 +268,7 @@ export function buildMcpServer(context: CallContext): McpServer {
           answer: { recorded: true, verdict: args.verdict },
           queries: [args.query],
           facts: {
-            ids: args.ids ?? [],
+            ids,
             docs: [],
             results: 0,
             blocked: 0,
@@ -272,8 +300,9 @@ export function buildMcpServer(context: CallContext): McpServer {
       {
         title: "Administration",
         description:
-          "Administer this deployment: `status`; agent tokens (`issue_token` with agent, scopes, " +
-          "expires_in_days; `list_tokens`; `revoke_token`); the deny-list (`deny` subject for " +
+          "Administer this deployment: `status`; agent tokens (`issue_token` with agent, scopes " +
+          "within your own, expires_in_days up to the deployment's limit and never beyond your own " +
+          "credential, and client, by default yours; `list_tokens`; `revoke_token`); the deny-list (`deny` subject for " +
           "minutes, `allow`); telemetry destinations (`telemetry` pause|resume|replay with " +
           "destination, from_seq; a pause expires after 24 hours); `register_client` (a " +
           "pre-registered OAuth client, to list in principals.yaml); `connect_audit` (Kiwi Connect's token mints); " +

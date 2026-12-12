@@ -30,7 +30,12 @@ vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit)
   return realFetch(input, init);
 });
 
+// The OAuth library keeps its lifetimes by `Date.now()` and the OAuth KV by the deployment's
+// clock: `advance` moves both, so a grant or a token expires as one clock says.
+vi.useFakeTimers({ toFake: ["Date"] });
+
 afterAll(async () => {
+  vi.useRealTimers();
   await Promise.all(nodes.map((node) => node.stop()));
   rmSync(root, { recursive: true, force: true });
 });
@@ -139,6 +144,7 @@ describeKiwiServer("Node", async (): Promise<ServerHarness> => {
     },
     async advance(ms) {
       clock.advance(ms);
+      vi.setSystemTime(clock.now());
     },
   };
 });

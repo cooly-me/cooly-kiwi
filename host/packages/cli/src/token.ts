@@ -9,8 +9,11 @@ import { CLI_CLIENT_ID, signIn } from "./oauth.js";
 export const TOKEN_HELP = `kiwi token: agents' Kiwi tokens, through the deployment's kiwi_admin tool
 
   kiwi token create --agent <id> --scopes <a,b> --days <n> [--client <id>]
-      issues a token for an agent of principals.yaml (kind: agent), at most 365 days;
-      prints the token once on standard output and its details on standard error
+      issues a token for an agent of principals.yaml (kind: agent) within your own scopes,
+      for at most the deployment's [tokens] agent_max_days (90 by default) and never past
+      your own sign-in, used from --client (a client principals.yaml lists; by default the
+      one you sign in with); prints the token once on standard output and its details on
+      standard error
   kiwi token list [--owner <id>] [--json]
   kiwi token revoke <id>
 

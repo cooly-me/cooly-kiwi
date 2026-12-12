@@ -12,6 +12,7 @@ import { MEMTABLE_SHARD } from "../builds/ingest.js";
 import { compileStamp } from "../builds/records.js";
 import { clientStamp } from "../identity/caller.js";
 import { SCOPES } from "../identity/scopes.js";
+import { readSchema, searchSchema } from "../mcp/schemas.js";
 import { BLOB_LAYOUT } from "../snapshots.js";
 import { AUDIT_SHARD } from "../telemetry/audit.js";
 import {
@@ -506,6 +507,40 @@ export function describeQueries(name: string, make: () => Promise<QueryHarness>)
       expect((await call(harness, alice, "kiwi_search", { literal: "Step", after })).isError).toBe(
         false,
       );
+    });
+
+    it("answers a `next` that is the next call's arguments as they are, for every tool", async () => {
+      const harness = await make();
+      await built(harness);
+      const alice = await token(harness, "alice");
+      // kiwi_read: `more.next` reads on.
+      const cut = await call(harness, alice, "kiwi_read", { ids: ["L-1"], budget: 50 });
+      const readNext = (cut.json.more as { next?: unknown } | undefined)?.next;
+      expect(readSchema.safeParse(readNext).success).toBe(true);
+      expect(
+        (await call(harness, alice, "kiwi_read", readNext as Record<string, unknown>)).isError,
+      ).toBe(false);
+      // kiwi_search with `literal`: `next` is the next page's arguments.
+      const page = await call(harness, alice, "kiwi_search", { literal: "Step", budget: 50 });
+      const literalNext = page.json.next;
+      expect(searchSchema.safeParse(literalNext).success).toBe(true);
+      const second = await call(
+        harness,
+        alice,
+        "kiwi_search",
+        literalNext as Record<string, unknown>,
+      );
+      expect(second.isError).toBe(false);
+      expect(second.json.matches).not.toEqual(page.json.matches);
+      // A ranked search and a map answer whole: they carry no `next` to copy.
+      for (const [name, args] of [
+        ["kiwi_search", { queries: ["step"] }],
+        ["kiwi_map", {}],
+      ] as const) {
+        const outcome = await call(harness, alice, name, args);
+        expect(outcome.isError).toBe(false);
+        expect(outcome.json.next).toBeUndefined();
+      }
     });
 
     it("falls back to lexical search when the embedder fails, and says so", async () => {

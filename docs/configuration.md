@@ -25,8 +25,10 @@ and paragraph checks are the same for LF and CRLF files.
 
 ## `.kiwi/kiwi.toml`
 
-The engine reads two tables; `[retrieval]`, `[signin]`, `[telemetry]` and `[records]`
-belong to the server, which validates them. Any other key is an error. A secret these
+The engine reads two tables; `[retrieval]`, `[signin]`, `[telemetry]`, `[tokens]` and
+`[records]` belong to the server. The engine checks them with the server's own rules, so
+`kiwi check`, a pull request's check and a build refuse a file the server would refuse.
+Any other key is an error. A secret these
 tables name (`client_secret`, `headers_secret`, a webhook's `secret`) starts with
 `KIWI_USER_`; no platform secret does, so governance cannot name the deployment's keys.
 
@@ -64,6 +66,7 @@ The query engine reads this table as it is (the server passes it as each corpus'
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `signin.provider` | `github` | How people sign in: `github` (through the deployment's forge: Kiwi Connect or its own GitHub App) or `oidc`. There is no page to choose on, so a deployment uses one. |
+| `signin.grant_days` | `30` | How long a sign-in (an OAuth grant) lasts, 1 to 365 days from when the person signed in, however often it is refreshed; nothing it issues outlives it. A grant ends at once when this is lowered below its age. |
 | `signin.oidc.issuer` | | The OIDC issuer, an https URL (required with `oidc`). |
 | `signin.oidc.client_id` | | The client id the deployment has at that issuer. |
 | `signin.oidc.client_secret` | none | The name of the secret holding its client secret (`KIWI_USER_…`). |
@@ -107,6 +110,12 @@ delivered on its own: CloudEvents 1.0 in batches (`application/cloudevents-batch
 signed with `webhook-id`, `webhook-timestamp` and `webhook-signature`, at least once,
 retried with backoff (twelve attempts over about 27 hours) and idempotent by event id.
 
+### `[tokens]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `tokens.agent_max_days` | `90` | The longest an agent's Kiwi token lives, 1 to 365 days. |
+
 ### `[records]`
 
 `[records.<corpus>]` declares a record corpus fed through the ingest API, governed by the
@@ -116,6 +125,10 @@ same files:
 | --- | --- | --- |
 | `records.<corpus>.prefixes` | (required) | Path prefixes, each ending in `/`; every record path is a `.md` path under one of them. |
 | `records.<corpus>.max_rows` | `100000` | The most records a reconcile session may count. |
+
+`<corpus>` is a corpus name (1 to 128 of `A-Z a-z 0-9 . _ -`, not starting with `.`), not
+the name of the corpus the deployment serves. An entry that is not valid is an error, like
+any other key of the file: it is never left out.
 
 ## `.kiwi/principals.yaml`
 
@@ -226,7 +239,7 @@ The deployment's own configuration: on Cloudflare, the Worker's `vars` and secre
 | Secret | Meaning |
 | --- | --- |
 | `KIWI_CONNECT_KEY` | The deployment's ES256 private key, a P-256 JWK, with `connect`: requests to Connect are signed with it. |
-| `KIWI_CONNECT_KEY_NEXT` | The key `kiwi connect` is registering: `/connect/verify` signs with it while it is set. `kiwi connect` makes it `KIWI_CONNECT_KEY` once Connect has registered it. |
+| `KIWI_CONNECT_KEY_NEXT` | The key `kiwi connect` is registering: `/connect/verify` signs with it while it is set and differs from `KIWI_CONNECT_KEY`. `kiwi connect` makes it `KIWI_CONNECT_KEY` once Connect has registered it, then removes it. |
 | `KIWI_GITHUB_APP_KEY`, `KIWI_GITHUB_CLIENT_SECRET`, `KIWI_GITHUB_WEBHOOK_SECRET` | Your own App's private key (PEM), client secret and webhook secret, with `github-app`. |
 | `KIWI_CURSOR_SECRET` | Optional: the key material cursors are sealed with, at least 32 bytes (a shorter one is refused). Without it, the corpus coordinator generates 32 random bytes once and keeps them, never logged; `kiwi_admin rotate_cursor_key` replaces them, and cursors sealed before still open for a day. Changing the secret ends every cursor in flight. |
 | `KIWI_USER_*` | The secrets `.kiwi/kiwi.toml` names. |
@@ -246,7 +259,8 @@ The Node process also reads:
 | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` | The deployment's own OpenTelemetry collector, and its headers (`name=value,…`, values URL-encoded). |
 | `KIWI_COMPONENTS` | A module whose default export is `(env) => components`, replacing the engine binding; by default the engine's wasm modules in `wasm/` beside the bundle's directory. |
 
-and takes `--port` (default `8787`) and `--host` (default `127.0.0.1`) for HTTP, or
+and takes `--port` (0 to 65535, default `8787`; anything else is a usage error) and
+`--host` (default `127.0.0.1`) for HTTP, or
 `--stdio --principal <id>` (with `--client`, default `cli`) for one person's session over
 stdio.
 
@@ -258,7 +272,7 @@ stdio.
 | `/authorize`, `/oauth/token`, `/oauth/callback` | OAuth 2.1: authorization (straight to sign-in, for a listed client only), tokens, and the sign-in provider's return. |
 | `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource` | The authorization server's metadata and the resource's (RFC 9728); `scopes_supported` lists the corpus's labels. |
 | `/ingest/<corpus>` | Record ingest, for a Kiwi token with `kiwi:ingest:<corpus>`. |
-| `/connect/signal`, `/connect/verify` | GitHub's signals (from Kiwi Connect, or your own App's webhook) and Connect's proof of key. |
+| `/connect/signal`, `/connect/verify` | GitHub's signals (from Kiwi Connect, or your own App's webhook) and Connect's proof of key. A signal is marked received only once its jobs are durable, so a delivery that failed is taken when it is delivered again; while Connect's keys cannot be fetched, a signal is answered `503` with `retry-after`. |
 | `/healthz` | `{"ok": true}`. |
 
 Every path but `/mcp` and `/healthz` is rate-limited per client address, and `/mcp` per
@@ -268,14 +282,17 @@ principal.
 
 - **OAuth 2.1** for people's agents: PKCE, client metadata documents (CIMD), audience
   binding to `<origin>/mcp`, rotating refresh tokens. An access token lives an hour; a
-  grant idles out after seven days and ends after thirty. A refresh checks the person and
+  grant idles out after seven days and ends `signin.grant_days` (thirty by default) after
+  the sign-in, however often it is refreshed. A refresh checks the person and
   the client against the current governance and the deny-list again. No dynamic client
   registration; only clients listed in `principals.yaml` authorize.
 - **Kiwi tokens** (`kiwi_<id>_<secret>`) for autonomous agents and clients without OAuth:
   shown once, stored hashed, scoped, expiring and revocable at once. A person issues their
   own with `kiwi_token` (1 to 90 days); an admin issues an agent's with `kiwi_admin`
-  (`issue_token`, 1 to 365 days, never with `kiwi:admin`). A token never holds more than
-  the credential that issued it, keeps that credential's client, and never outlives it.
+  (`issue_token`, 1 to `tokens.agent_max_days` days, ninety by default, never with
+  `kiwi:admin`, for a client `principals.yaml` lists, the admin's own by default). A token
+  never holds more than the credential that issued it and never outlives it; a personal
+  token keeps the issuing credential's client.
 
 | Scope | Grants |
 | --- | --- |
@@ -292,7 +309,8 @@ principal.
 expires after 24 hours), `register_client` (`client_name`, `redirect_uris`; answers the client id to
 list), `connect_audit` (every token Kiwi Connect minted for the deployment, and every
 registration change), `rotate_cursor_key` (a new generated cursor key; the previous one
-opens the cursors it sealed for a day), and `gaps` (the knowledge gaps, below; `after` and
+opens the cursors it sealed for a day; refused while `KIWI_CURSOR_SECRET` is set, which
+the operator rotates instead), and `gaps` (the knowledge gaps, below; `after` and
 `limit`, at most 100, default 50).
 
 ## Knowledge gaps
@@ -326,10 +344,10 @@ another), or with `--env-file <path>` on a Node deployment's environment file
 
 | Command | Does |
 | --- | --- |
-| `kiwi connect [--origin <url>] [--installation <id>] [--repository <owner/name>] [--connect-url <url>] [--data-dir <dir>] [--deploy] [--timeout <seconds>]` | Registers the deployment with Kiwi Connect: GitHub's device flow, the choice of an installation you administer and its repository, a new key as `KIWI_CONNECT_KEY_NEXT`, the forge variables, a wait (default 900 s) until `<origin>/connect/verify` answers with that key, the registration, and only then the key as `KIWI_CONNECT_KEY`. A Worker configuration whose jurisdictions disagree is refused first. `--deploy` runs `wrangler deploy` after writing the variables. |
-| `kiwi token create --agent <id> --scopes <a,b> --days <n> [--client <id>]` | Issues an agent's Kiwi token through `kiwi_admin` (1 to 365 days); the token alone on standard output. |
+| `kiwi connect [--origin <url>] [--installation <id>] [--repository <owner/name>] [--connect-url <url>] [--data-dir <dir>] [--deploy] [--timeout <seconds>]` | Registers the deployment with Kiwi Connect: GitHub's device flow, the choice of an installation you administer and its repository, a new key as `KIWI_CONNECT_KEY_NEXT`, the forge variables, a wait (default 900 s) until `<origin>/connect/verify` answers with that key, the registration, and only then the key as `KIWI_CONNECT_KEY`, removing `KIWI_CONNECT_KEY_NEXT` (on Cloudflare with `wrangler secret delete`, on Node its file). An origin on a name RFC 2606 reserves (`example.com`, `.org`, `.net`, and the `.example`, `.test`, `.invalid` and `.localhost` names) is refused, as is a Worker configuration whose jurisdictions disagree. `--deploy` runs `wrangler deploy` after writing the variables. |
+| `kiwi token create --agent <id> --scopes <a,b> --days <n> [--client <id>]` | Issues an agent's Kiwi token through `kiwi_admin` (within your scopes, at most `tokens.agent_max_days` days and never past your own sign-in, for `--client` or by default the client you sign in with); the token alone on standard output. |
 | `kiwi token list [--owner <id>] [--json]`, `kiwi token revoke <id>` | Lists or revokes tokens through `kiwi_admin`. |
-| `kiwi secret set <NAME> [--data-dir <dir>]` | Sets a secret from standard input or a prompt without echo: `KIWI_USER_*`, `KIWI_GITHUB_APP_KEY`, `KIWI_GITHUB_CLIENT_SECRET`, `KIWI_GITHUB_WEBHOOK_SECRET`, and on Node `KIWI_S3_SECRET_ACCESS_KEY`, `KIWI_EMBED_API_KEY`, `KIWI_RERANK_API_KEY`. On Node it writes `<data dir>/secrets/<NAME>`, owned by the data directory's owner (run it as that user or as root). |
+| `kiwi secret set <NAME> [--data-dir <dir>]` | Sets a secret from standard input or a prompt without echo: `KIWI_USER_*` (at most 64 characters, the limit of every secret name), `KIWI_GITHUB_APP_KEY`, `KIWI_GITHUB_CLIENT_SECRET`, `KIWI_GITHUB_WEBHOOK_SECRET`, and on Node `KIWI_S3_SECRET_ACCESS_KEY`, `KIWI_EMBED_API_KEY`, `KIWI_RERANK_API_KEY`. On Node it writes `<data dir>/secrets/<NAME>`, owned by the data directory's owner (run it as that user or as root). |
 | `kiwi serve [--env-file <path>] [--port 8787] [--host 127.0.0.1]`, `kiwi serve --stdio --principal <id> [--client cli]` | Runs the Node server; the file's variables fill in what the environment lacks. |
 | `kiwi upgrade [--tag vX.Y.Z] [--repository <owner/name>] [--allow-unrelated-histories]` | In a clean copy of the repository: fetches the release's tag (default the latest), merges it into a new branch `kiwi-upgrade/<tag>` and prints the release's changes. A copy without Kiwi's history is connected once with `--allow-unrelated-histories` (the release its files are from is recorded as merged). Never deploys; when git cannot merge, it goes back to the branch it started from. |
 

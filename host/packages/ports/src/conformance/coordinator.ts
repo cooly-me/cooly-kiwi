@@ -323,6 +323,29 @@ export function describeCorpusCoordinator(
         await expect(corpus.resolveRev("ABCDEF2")).rejects.toSatisfy((e) =>
           isPortError(e, "invalid_argument"),
         );
+        // However often one commit was published since, a second commit of the prefix still
+        // makes it ambiguous: every pointer of the lineage counts.
+        const d = `abcdef2${"3".repeat(33)}`;
+        await corpus.publish({ lease, from: c, commit: d, manifest: "manifests/d", lineage: [c] });
+        for (let round = 0; round < 70; round += 1) {
+          const published = await corpus.publish({
+            lease,
+            from: d,
+            commit: d,
+            manifest: `manifests/d${round}`,
+            lineage: [],
+          });
+          expect(published.ok).toBe(true);
+        }
+        expect(await corpus.resolveRev("abcdef2")).toBeNull();
+        expect(await corpus.resolveRev(d.slice(0, 12))).toEqual({
+          commit: d,
+          manifest: "manifests/d69",
+        });
+        expect(await corpus.resolveRev(c.slice(0, 12))).toEqual({
+          commit: c,
+          manifest: "manifests/c",
+        });
       });
 
       it("lets one of two racing writers publish", async () => {

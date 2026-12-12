@@ -520,8 +520,6 @@ const COORDINATOR_SCHEMA: readonly Migration[] = Object.freeze([
 ]);
 
 const SECRET_NAMES: readonly SecretName[] = Object.freeze(["cursor"]);
-/** Pointers one `rev` lookup reads at most: a prefix matching more is ambiguous anyway. */
-const REV_MATCHES = 64;
 const MAX_SECRET_KEEP_MS = 30 * 86_400_000;
 
 const LEASE_MIN_MS = 100;
@@ -805,20 +803,28 @@ export class CoordinatorCore {
         "SELECT coalesce(max(generation), 0) AS g FROM pointers WHERE reroot_reason IS NOT NULL",
       )[0]?.g,
     );
-    // Hex digits sort below `g`, so the range holds exactly the commits `rev` begins.
-    const rows = this.#sql.exec(
-      "SELECT commit_id, manifest FROM pointers WHERE commit_id >= ? AND commit_id < ? " +
-        "AND generation >= ? ORDER BY generation DESC LIMIT ?",
+    // Hex digits sort below `g`, so the range holds exactly the commits `rev` begins. Two
+    // distinct commits are enough to know `rev` is ambiguous, however often each was
+    // published; the (commit_id, generation) index walks them in commit order.
+    const commits = this.#sql.exec(
+      "SELECT DISTINCT commit_id FROM pointers WHERE commit_id >= ? AND commit_id < ? " +
+        "AND generation >= ? ORDER BY commit_id LIMIT 2",
       rev,
       `${rev}g`,
       floor,
-      REV_MATCHES,
     );
-    const commits = new Set(rows.map((row) => asString(row.commit_id)));
-    const newest = rows[0];
-    return commits.size !== 1 || newest === undefined
-      ? null
-      : { commit: asString(newest.commit_id), manifest: asString(newest.manifest) };
+    const only = commits.length === 1 ? commits[0] : undefined;
+    if (only === undefined) {
+      return null;
+    }
+    const commit = asString(only.commit_id);
+    const newest = this.#sql.exec(
+      "SELECT manifest FROM pointers WHERE commit_id = ? AND generation >= ? " +
+        "ORDER BY generation DESC LIMIT 1",
+      commit,
+      floor,
+    )[0];
+    return newest === undefined ? null : { commit, manifest: asString(newest.manifest) };
   }
 
   secret(name: SecretName): KeptSecret {

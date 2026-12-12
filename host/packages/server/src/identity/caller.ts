@@ -24,6 +24,11 @@ export const grantPropsSchema = z.object({
   email: z.string().nullable(),
   /** The principal matched at sign-in, for the audit trail. */
   principal: z.string(),
+  /**
+   * When the person signed in (ms since the epoch). The grant ends `[signin] grant_days`
+   * after it however often it is refreshed, and nothing it issues outlives that end.
+   */
+  signedInAt: z.number().int().nonnegative(),
 });
 
 export type GrantProps = z.infer<typeof grantPropsSchema>;

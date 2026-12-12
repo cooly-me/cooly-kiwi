@@ -496,7 +496,7 @@ complete when it passes every suite.
 | `Embedder`, `Reranker` | batch embed / rerank with quota signals | Workers AI, or an OpenAI-compatible endpoint | an OpenAI-compatible endpoint (`/embeddings`; `/rerank` in the shape vLLM, TEI and Jina serve) |
 | `Secrets` | named secrets | Worker secrets | environment |
 | `OAuthKV` | the OAuth library's storage | KV | SQLite |
-| `ForgeCredentials` | short-lived installation tokens and sign-in assertions | Kiwi Connect, or the deployment's own GitHub App | the same |
+| `ForgeCredentials` (in `connect-client`) | short-lived installation tokens, verified signals and GitHub sign-in | Kiwi Connect, or the deployment's own GitHub App | the same |
 | `Telemetry` | spans, structured logs, metrics | Workers logs and traces (OTLP export), OTLP metrics push | OpenTelemetry SDK |
 | `Clock`, `Random` | injected for determinism | runtime | runtime |
 
@@ -730,8 +730,8 @@ The protocol (`host/packages/connect-client`, which Connect and every deployment
   assertion, which names the installation. The assertion's `nonce` binds it to the
   deployment's `state` and PKCE challenge, so only the session that started the sign-in can
   use it.
-- `ForgeCredentials` is defined in `connect-client`, with both implementations, until
-  `host/packages/ports` takes it over.
+- `ForgeCredentials` is defined in `connect-client`, with both implementations; the server
+  and the adapters take it from there.
 
 ## Telemetry, audit and hooks
 

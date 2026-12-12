@@ -2,6 +2,7 @@ import type { ForgeCredentials } from "@kiwi/connect-client";
 import type { KiwiEngine } from "@kiwi/engine";
 import {
   PortError,
+  GOVERNANCE_SECRET_PREFIX,
   randomId,
   type BlobStore,
   type Clock,
@@ -31,7 +32,7 @@ import type {
   SignalRouter,
 } from "./orchestration.js";
 import { CursorSeal } from "./query/cursors.js";
-import { GOVERNANCE_SECRET_PREFIX, type OtlpDestination, type ServerSettings } from "./settings.js";
+import type { OtlpDestination, ServerSettings } from "./settings.js";
 import { Snapshots } from "./snapshots.js";
 import { AuditLog, type EventRecord } from "./telemetry/audit.js";
 
@@ -153,15 +154,27 @@ export class Runtime {
     return randomId(this.deps.random, 16);
   }
 
-  /** The forge credentials, built once per instance from the configuration and secrets. */
+  /**
+   * The forge credentials, built once per instance from the configuration and secrets. A
+   * build that fails (a secret not set yet, a malformed key) is not kept: the next call
+   * tries again, so setting the secret takes effect without a restart.
+   */
   forge(): Promise<ForgeCredentials | null> {
-    this.#forge ??= forgeCredentials(
-      this.deps.config,
-      this.deps.secrets,
-      new CoordinatorReplayGuard(this.coordinator),
-      this.deps.fetch,
-      this.deps.clock,
-    );
+    if (this.#forge === null) {
+      const building = forgeCredentials(
+        this.deps.config,
+        this.deps.secrets,
+        new CoordinatorReplayGuard(this.coordinator),
+        this.deps.fetch,
+        this.deps.clock,
+      );
+      this.#forge = building;
+      building.catch(() => {
+        if (this.#forge === building) {
+          this.#forge = null;
+        }
+      });
+    }
     return this.#forge;
   }
 

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { SECRET_NAME_MAX, SECRET_NAME_PATTERN } from "@kiwi/ports";
 import { EnvFileError, parseEnvFile, withEntries } from "../src/envfile.js";
 import { readVars, stripJsonc, withVars } from "../src/jsonc.js";
 import { HELP, runCli } from "../src/main.js";
@@ -163,6 +164,10 @@ describe("kiwi secret set", () => {
     for (const name of ["KIWI_CONNECT_KEY", "KIWI_ORIGIN", "AWS_SECRET", "KIWI_EMBED_API_KEY"]) {
       expect(await cli(io, ["secret", "set", name])).toBe(2);
     }
+    // Governance names keep the platforms' limit: one character over it is refused here too.
+    const longest = `KIWI_USER_${"A".repeat(SECRET_NAME_MAX - "KIWI_USER_".length)}`;
+    expect(SECRET_NAME_PATTERN.test(longest)).toBe(true);
+    expect(await cli(io, ["secret", "set", `${longest}A`])).toBe(2);
     io.stdin = "\n";
     expect(await cli(io, ["secret", "set", "KIWI_USER_X"])).toBe(2);
     expect(await cli(io, ["secret", "get", "KIWI_USER_X"])).toBe(2);

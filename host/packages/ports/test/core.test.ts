@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  GOVERNANCE_SECRET_PATTERN,
+  GOVERNANCE_SECRET_PREFIX,
+  SECRET_NAME_MAX,
+  SECRET_NAME_PATTERN,
+  assertSecretName,
   AiFailure,
   Blake3,
   blake3Hex,
@@ -44,6 +49,19 @@ import { ManualClock, SeededRandom } from "../src/testing/index.js";
 async function webSha256(bytes: Uint8Array): Promise<string> {
   return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", toArrayBuffer(bytes))));
 }
+
+describe("secret names", () => {
+  it("keep one limit for every secret, governance's included", () => {
+    const named = (length: number, prefix = "") => `${prefix}${"A".repeat(length - prefix.length)}`;
+    expect(SECRET_NAME_PATTERN.test(named(SECRET_NAME_MAX))).toBe(true);
+    expect(SECRET_NAME_PATTERN.test(named(SECRET_NAME_MAX + 1))).toBe(false);
+    const prefix = GOVERNANCE_SECRET_PREFIX;
+    expect(GOVERNANCE_SECRET_PATTERN.test(named(SECRET_NAME_MAX, prefix))).toBe(true);
+    expect(GOVERNANCE_SECRET_PATTERN.test(named(SECRET_NAME_MAX + 1, prefix))).toBe(false);
+    expect(GOVERNANCE_SECRET_PATTERN.test(prefix)).toBe(false);
+    expect(() => assertSecretName(named(SECRET_NAME_MAX, prefix))).not.toThrow();
+  });
+});
 
 describe("sha256", () => {
   it("matches Web Crypto for every length around block boundaries", async () => {
