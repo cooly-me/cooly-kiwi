@@ -52,8 +52,8 @@ import {
 } from "./identity/caller.js";
 import { SCOPES, grantedScopes, ingestCorpora, scopesSupported } from "./identity/scopes.js";
 import { SignInFailed } from "./identity/signin.js";
-import type { CallContext } from "./mcp/calls.js";
-import { buildMcpServer } from "./mcp/server.js";
+import { ToolRefusal, noSnapshot, type CallContext } from "./mcp/calls.js";
+import { buildMcpServer, requestSession } from "./mcp/server.js";
 import { Runtime, type ServerDeps } from "./runtime.js";
 import { LIFETIMES, type ServerSettings } from "./settings.js";
 import type { ServedSnapshot } from "./snapshots.js";
@@ -494,7 +494,7 @@ export class KiwiServer {
       oauth: env.OAUTH_PROVIDER ?? null,
       published: session?.session.published ?? null,
     };
-    const handler = createMcpHandler(() => buildMcpServer(context), {
+    const handler = createMcpHandler(() => buildMcpServer(requestSession(context)), {
       legacy: "stateless",
       logger: sdkLogger(telemetry),
       onerror: (error) =>
@@ -511,31 +511,61 @@ export class KiwiServer {
   }
 
   /**
-   * The MCP server of a local stdio session, for a principal the operator names. Every call
-   * is audited like an HTTP one; the deny-list applies.
+   * The MCP server of a local stdio session, for a principal the operator names. The session
+   * answers `initialize` and lists its tools whatever is served; each call reads the snapshot
+   * served at that moment and resolves the principal in its governance again, so the session
+   * follows every new snapshot. A call before the first snapshot, or for a principal its
+   * governance does not list or denies, is refused with a typed error. Every call is audited
+   * like an HTTP one.
    */
   async stdio(
     principal: string,
     client: string,
     waitUntil: RequestContext["waitUntil"],
   ): Promise<McpServer> {
-    const snapshot = await this.runtime.snapshots.current(this.runtime.config.corpus);
-    if (snapshot === null) {
-      throw new CallerRefused("unknown_principal");
+    const runtime = this.runtime;
+    const context = async (): Promise<CallContext> => {
+      const snapshot = await runtime.snapshots.current(runtime.config.corpus);
+      if (snapshot === null) {
+        throw noSnapshot(runtime.config);
+      }
+      let caller: Caller;
+      try {
+        caller = stdioCaller(snapshot.governance.directory, principal, client);
+      } catch (error) {
+        if (error instanceof CallerRefused) {
+          throw new ToolRefusal(
+            error.reason,
+            `${principal} is not a person or an agent of .kiwi/principals.yaml at ` +
+              `${snapshot.pointer.commit}: start the session with --principal <id> of one.`,
+          );
+        }
+        throw error;
+      }
+      if ((await runtime.coordinator.denied([`principal:${caller.principal.id}`])).length > 0) {
+        throw new ToolRefusal("denied", `${principal} is denied on this deployment.`);
+      }
+      return {
+        runtime,
+        caller,
+        snapshot,
+        telemetry: await runtime.telemetryFor(snapshot.settings),
+        waitUntil: (promise) =>
+          waitUntil(promise.catch((error: unknown) => this.#backgroundFailed(error))),
+        oauth: null,
+      };
+    };
+    // `kiwi_admin` is listed when the session starts as an admin's.
+    let admin = false;
+    try {
+      const first = await context();
+      admin = first.caller.admin && first.caller.scopes.includes(SCOPES.admin);
+    } catch (error) {
+      if (!(error instanceof ToolRefusal)) {
+        throw error;
+      }
     }
-    const caller = stdioCaller(snapshot.governance.directory, principal, client);
-    if ((await this.runtime.coordinator.denied([`principal:${caller.principal.id}`])).length > 0) {
-      throw new CallerRefused("denied");
-    }
-    return buildMcpServer({
-      runtime: this.runtime,
-      caller,
-      snapshot,
-      telemetry: await this.runtime.telemetryFor(snapshot.settings),
-      waitUntil: (promise) =>
-        waitUntil(promise.catch((error: unknown) => this.#backgroundFailed(error))),
-      oauth: null,
-    });
+    return buildMcpServer({ runtime, admin, context });
   }
 
   #backgroundFailed(error: unknown): void {

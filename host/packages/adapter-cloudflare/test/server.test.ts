@@ -9,6 +9,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { uniqueName } from "@kiwi/ports/testing";
 import {
   FakeConnect,
+  connectSession,
   describeKiwiServer,
   harnessSecrets,
   publishFakeSnapshot,
@@ -144,6 +145,13 @@ describeKiwiServer("Cloudflare", async (): Promise<ServerHarness> => {
       // The fan-out, then one attempt of each destination's delivery.
       await queue.step(handle);
       await queue.step(handle);
+    },
+    async session(principal, client = "cli") {
+      const { server } = workerServer(components(deployment(origin)), deployment(origin), {
+        fetch: outbound,
+        queue,
+      });
+      return connectSession(await server.stdio(principal, client, () => undefined));
     },
     async tick(task) {
       const { server } = workerServer(components(deployment(origin)), deployment(origin), {

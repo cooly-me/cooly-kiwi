@@ -43,6 +43,31 @@ const governance = new FakeEngine().governance({
 });
 
 describe("configuration", () => {
+  it("serves a local repository by its absolute path, with no forge", () => {
+    const local = readConfig({ KIWI_ORIGIN: "http://localhost:8787", KIWI_SOURCE: "/srv/kb" });
+    expect(local.source).toBe("/srv/kb");
+    expect(local.forge).toEqual({ kind: "none" });
+    expect(
+      readConfig({
+        KIWI_ORIGIN: "http://localhost:8787",
+        KIWI_SOURCE: "/srv/kb",
+        KIWI_FORGE: "none",
+      }).forge,
+    ).toEqual({ kind: "none" });
+    expect(() => readConfig({ KIWI_ORIGIN: "http://localhost:8787", KIWI_SOURCE: "kb" })).toThrow(
+      /absolute path/,
+    );
+    expect(() =>
+      readConfig({
+        KIWI_ORIGIN: "http://localhost:8787",
+        KIWI_SOURCE: "/srv/kb",
+        KIWI_FORGE: "connect",
+        KIWI_CONNECT_URL: "https://connect.example",
+        KIWI_INSTALLATION_ID: "7",
+      }),
+    ).toThrow(/KIWI_FORGE must be none/);
+  });
+
   it("reads a deployment behind Kiwi Connect, and refuses what is incomplete", () => {
     expect(
       readConfig({
@@ -58,6 +83,7 @@ describe("configuration", () => {
       branch: "main",
       shards: 1,
       serverTiming: false,
+      source: null,
     });
     expect(
       readConfig({

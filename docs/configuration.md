@@ -324,7 +324,8 @@ Node only:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `KIWI_DATA_DIR` | (required) | Where the SQLite files, the secret files and, without S3, the blobs live. |
+| `KIWI_DATA_DIR` | (required; `<source>/.kiwi/build/serve` with `KIWI_SOURCE`) | Where the SQLite files, the secret files and, without S3, the blobs live. |
+| `KIWI_SOURCE` | none | The absolute path of a local Git repository's top directory to serve instead of one on GitHub (`kiwi serve --corpus <dir>`): its checked-out commit is built on start and whenever it changes. The forge is then `none` (any other `KIWI_FORGE` is refused): no proposals, pull-request checks or GitHub sign-in. `KIWI_ORIGIN` defaults to `http://localhost:<port>`. ([deploy.md](deploy.md#serve-a-local-repository)) |
 | `KIWI_S3_BUCKET`, `KIWI_S3_ENDPOINT`, `KIWI_S3_REGION`, `KIWI_S3_PREFIX` | region `auto` | An S3-compatible bucket for the blobs, addressed path-style. With a bucket, the endpoint and both keys are required. |
 | `KIWI_S3_ACCESS_KEY_ID` | | Its access key id (the secret key is a [secret](#secrets)). |
 | `KIWI_EMBED_URL`, `KIWI_EMBED_MODEL`, `KIWI_EMBED_DIMENSIONS` | none | An OpenAI-compatible embedding endpoint (`POST <url>/embeddings`), its model and vector length (1 to 8192), required together with `KIWI_EMBEDDER=openai`, and refused without it. |
@@ -416,6 +417,11 @@ literal answers carry `budget` (`limit`, `used`); map, ranked search, read and t
 carry `warnings` where they apply (`review_overdue`, `unapproved`, `deprecated`, `redirected`,
 `degraded` with its tier `bm25`, `vec` or `rerank`); map, ranked search and read answers carry
 `redacted` in stub mode.
+
+A refused call is a tool error whose text says why and what to do, with `structuredContent`
+`{"error": <reason>, "message": <text>}`: for example `no_snapshot` (nothing is built yet),
+`insufficient_scope`, `not_enabled` (no proposals without a forge), `unknown_principal` (a
+stdio session's principal is not in the served `principals.yaml`).
 
 ### kiwi_map
 
@@ -592,7 +598,7 @@ version. Exit codes: 0 done, 1 failed, 2 a usage error.
 | `kiwi token create --agent <id> --scopes <a,b> --days <n> [--client <id>]` | Issues an agent's token (within your scopes, at most `[tokens] agent_max_days` days and never past your own sign-in, for `--client` or the client you sign in with); prints the token alone on standard output. |
 | `kiwi token list [--owner <id>] [--json]`, `kiwi token revoke <id>` | Lists or revokes tokens. |
 | `kiwi secret set <NAME> [--data-dir <dir>]` | Sets a secret from standard input, or a prompt without echo: `KIWI_USER_*` (at most 64 characters, every secret name's limit), your own App's three, and on Node `KIWI_S3_SECRET_ACCESS_KEY`, `KIWI_EMBED_API_KEY`, `KIWI_RERANK_API_KEY`. On Node it writes `<data dir>/secrets/<NAME>`, owned by the data directory's owner. |
-| `kiwi serve [--env-file <path>] [--port 8787] [--host 127.0.0.1]`, `kiwi serve --stdio --principal <id> [--client cli]` | Runs the Node server, over HTTP or as one person's MCP session over stdio; the file's variables fill in what the environment lacks. `--port` is 0 to 65535; anything else is a usage error. |
+| `kiwi serve [--env-file <path>] [--port 8787] [--host 127.0.0.1] [--corpus <dir>]`, `kiwi serve --stdio --principal <id> [--client cli] [--corpus <dir>]` | Runs the Node server, over HTTP or as one person's MCP session over stdio; the file's variables fill in what the environment lacks. `--corpus <dir>` serves a local Git repository with no other configuration (`KIWI_SOURCE`). `--port` is 0 to 65535; anything else is a usage error. |
 | `kiwi upgrade [--tag vX.Y.Z] [--repository <owner/name>] [--allow-unrelated-histories]` | In a clean copy of the repository: merges the release's tag (default the latest) into a new branch `kiwi-upgrade/<tag>` and prints the release's changes ([deploy.md](deploy.md#upgrades)). Never deploys. |
 
 The `token` commands call `kiwi_admin` at `<origin>/mcp` (`--origin`, else `KIWI_ORIGIN` from

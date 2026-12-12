@@ -5,10 +5,12 @@ import { adminTool, tokenTool } from "../admin.js";
 import { matchedNothing, recordGaps } from "../gaps.js";
 import { canRead, readLabels, SCOPES } from "../identity/scopes.js";
 import type { CallScope, QueryOrchestrator } from "../orchestration.js";
+import type { Runtime } from "../runtime.js";
 import {
   FEEDBACK_TOOL,
   ToolRefusal,
   callScope,
+  refusalResult,
   requireSnapshot,
   runCall,
   type CallContext,
@@ -88,21 +90,63 @@ async function visibleIds(
   return [...new Set(read.atoms.map((atom) => atom.id))];
 }
 
-/** Builds the MCP server of one request: every tool bound to the request's caller. */
-export function buildMcpServer(context: CallContext): McpServer {
+/**
+ * What one MCP server answers for. An HTTP request's caller and snapshot are fixed for the
+ * request; a stdio session lives longer, so it resolves them again on every call and
+ * follows each new snapshot (the first one included).
+ */
+export interface McpSession {
+  readonly runtime: Runtime;
+  /** Whether `kiwi_admin` is listed: an admin's credential that carries `kiwi:admin`. */
+  readonly admin: boolean;
+  /** The context of one call; a {@link ToolRefusal} it throws is the call's answer. */
+  context(): Promise<CallContext>;
+}
+
+/** Whether the caller administers the deployment through this credential. */
+function administers(context: CallContext): boolean {
+  return context.caller.admin && context.caller.scopes.includes(SCOPES.admin);
+}
+
+/** The session of one HTTP request, its context resolved once. */
+export function requestSession(context: CallContext): McpSession {
+  return { runtime: context.runtime, admin: administers(context), context: async () => context };
+}
+
+type Read = (
+  context: CallContext,
+  call: string,
+  telemetry: Parameters<typeof callScope>[2],
+) => Promise<CallOutcome>;
+
+/** Builds the MCP server of a request or a session: every tool bound to its caller. */
+export function buildMcpServer(session: McpSession): McpServer {
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
     { instructions: INSTRUCTIONS, capabilities: { tools: {}, resources: {} } },
   );
-  const query = context.runtime.deps.components.query;
-  const read = (
-    tool: string,
-    fn: (call: string, telemetry: Parameters<typeof callScope>[2]) => Promise<CallOutcome>,
-  ): Promise<ToolResult> =>
-    runCall(context, tool, (call, telemetry) => {
-      requireRead(context);
-      return fn(call, telemetry);
-    });
+  const query = session.runtime.deps.components.query;
+  const withContext = async (
+    fn: (context: CallContext) => Promise<ToolResult>,
+  ): Promise<ToolResult> => {
+    let context: CallContext;
+    try {
+      context = await session.context();
+    } catch (error) {
+      if (error instanceof ToolRefusal) {
+        return refusalResult(error);
+      }
+      throw error;
+    }
+    return fn(context);
+  };
+  const read = (tool: string, fn: Read): Promise<ToolResult> =>
+    withContext((context) =>
+      runCall(context, tool, (call, telemetry) => {
+        requireRead(context);
+        return fn(context, call, telemetry);
+      }),
+    );
 
   server.registerTool(
     "kiwi_map",
@@ -116,7 +160,9 @@ export function buildMcpServer(context: CallContext): McpServer {
       annotations: READ_ONLY,
     },
     (args) =>
-      read("kiwi_map", (call, telemetry) => query.map(callScope(context, call, telemetry), args)),
+      read("kiwi_map", (context, call, telemetry) =>
+        query.map(callScope(context, call, telemetry), args),
+      ),
   );
 
   server.registerTool(
@@ -134,7 +180,7 @@ export function buildMcpServer(context: CallContext): McpServer {
       annotations: READ_ONLY,
     },
     (args) =>
-      read("kiwi_search", async (call, telemetry) => {
+      read("kiwi_search", async (context, call, telemetry) => {
         const scope = callScope(context, call, telemetry);
         const answer = await query.search(scope, args);
         if (args.literal === undefined && matchedNothing(answer.answer)) {
@@ -168,7 +214,9 @@ export function buildMcpServer(context: CallContext): McpServer {
       annotations: READ_ONLY,
     },
     (args) =>
-      read("kiwi_read", (call, telemetry) => query.read(callScope(context, call, telemetry), args)),
+      read("kiwi_read", (context, call, telemetry) =>
+        query.read(callScope(context, call, telemetry), args),
+      ),
   );
 
   server.registerTool(
@@ -183,7 +231,7 @@ export function buildMcpServer(context: CallContext): McpServer {
       annotations: READ_ONLY,
     },
     (args) =>
-      read("kiwi_trace", (call, telemetry) =>
+      read("kiwi_trace", (context, call, telemetry) =>
         query.trace(callScope(context, call, telemetry), args),
       ),
   );
@@ -201,33 +249,46 @@ export function buildMcpServer(context: CallContext): McpServer {
       annotations: WRITE,
     },
     (args) =>
-      runCall(context, "kiwi_propose", (call, telemetry) => {
-        if (!context.caller.scopes.includes(SCOPES.propose)) {
-          throw new ToolRefusal(
-            "insufficient_scope",
-            `Proposing needs the ${SCOPES.propose} scope.`,
-          );
-        }
-        const proposals = context.runtime.deps.components.proposals;
-        if (proposals === null) {
-          throw new ToolRefusal("not_enabled", "This deployment does not take proposals.");
-        }
-        const { principal } = context.caller;
-        return proposals.propose(
-          callScope(context, call, telemetry),
-          {
-            principal: principal.id,
-            name: principal.name,
-            identity: {
+      withContext((context) =>
+        runCall(context, "kiwi_propose", (call, telemetry) => {
+          if (!context.caller.scopes.includes(SCOPES.propose)) {
+            throw new ToolRefusal(
+              "insufficient_scope",
+              `Proposing needs the ${SCOPES.propose} scope.`,
+            );
+          }
+          const proposals = context.runtime.deps.components.proposals;
+          const { config } = context.runtime;
+          if (config.source !== null) {
+            throw new ToolRefusal(
+              "not_enabled",
+              `Proposals are off: this server serves the local repository ${config.source}. ` +
+                "Edit and commit there; Kiwi serves the new commit.",
+            );
+          }
+          if (proposals === null || config.forge.kind === "none") {
+            throw new ToolRefusal(
+              "not_enabled",
+              "This deployment does not take proposals: it has no forge (`kiwi connect`).",
+            );
+          }
+          const { principal } = context.caller;
+          return proposals.propose(
+            callScope(context, call, telemetry),
+            {
               principal: principal.id,
-              client: context.caller.client,
-              channel: context.caller.channel,
-              labels: readLabels(context.caller.scopes),
+              name: principal.name,
+              identity: {
+                principal: principal.id,
+                client: context.caller.client,
+                channel: context.caller.channel,
+                labels: readLabels(context.caller.scopes),
+              },
             },
-          },
-          args,
-        );
-      }),
+            args,
+          );
+        }),
+      ),
   );
 
   server.registerTool(
@@ -242,42 +303,44 @@ export function buildMcpServer(context: CallContext): McpServer {
       annotations: WRITE,
     },
     (args) =>
-      runCall(context, FEEDBACK_TOOL, async (call, telemetry) => {
-        requireRead(context);
-        const snapshot = requireSnapshot(context);
-        const scope = callScope(context, call, telemetry);
-        if (args.verdict !== "useful") {
-          await recordGaps(context, scope, args.verdict, [args.query]);
-        }
-        // Only atoms the caller may see are kept: the feedback and the audit never carry an
-        // id of hidden content, nor one that names nothing.
-        const ids = await visibleIds(query, scope, args.ids ?? []);
-        const data: JsonValue = {
-          query: args.query,
-          ids,
-          verdict: args.verdict,
-          snapshot: snapshot.pointer.commit,
-          ...(args.note === undefined ? {} : { note: args.note }),
-        };
-        await context.runtime.coordinator.addFeedback({
-          id: call,
-          principal: context.caller.principal.id,
-          data,
-        });
-        return {
-          answer: { recorded: true, verdict: args.verdict },
-          queries: [args.query],
-          facts: {
+      withContext((context) =>
+        runCall(context, FEEDBACK_TOOL, async (call, telemetry) => {
+          requireRead(context);
+          const snapshot = requireSnapshot(context);
+          const scope = callScope(context, call, telemetry);
+          if (args.verdict !== "useful") {
+            await recordGaps(context, scope, args.verdict, [args.query]);
+          }
+          // Only atoms the caller may see are kept: the feedback and the audit never carry an
+          // id of hidden content, nor one that names nothing.
+          const ids = await visibleIds(query, scope, args.ids ?? []);
+          const data: JsonValue = {
+            query: args.query,
             ids,
-            docs: [],
-            results: 0,
-            blocked: 0,
-            degraded: false,
-            budget: null,
-            tokens: 0,
-          },
-        };
-      }),
+            verdict: args.verdict,
+            snapshot: snapshot.pointer.commit,
+            ...(args.note === undefined ? {} : { note: args.note }),
+          };
+          await context.runtime.coordinator.addFeedback({
+            id: call,
+            principal: context.caller.principal.id,
+            data,
+          });
+          return {
+            answer: { recorded: true, verdict: args.verdict },
+            queries: [args.query],
+            facts: {
+              ids,
+              docs: [],
+              results: 0,
+              blocked: 0,
+              degraded: false,
+              budget: null,
+              tokens: 0,
+            },
+          };
+        }),
+      ),
   );
 
   server.registerTool(
@@ -291,10 +354,11 @@ export function buildMcpServer(context: CallContext): McpServer {
       inputSchema: tokenSchema,
       annotations: WRITE,
     },
-    (args) => runCall(context, "kiwi_token", () => tokenTool(context, args)),
+    (args) =>
+      withContext((context) => runCall(context, "kiwi_token", () => tokenTool(context, args))),
   );
 
-  if (context.caller.admin && context.caller.scopes.includes(SCOPES.admin)) {
+  if (session.admin) {
     server.registerTool(
       "kiwi_admin",
       {
@@ -313,8 +377,14 @@ export function buildMcpServer(context: CallContext): McpServer {
         annotations: WRITE,
       },
       (args) =>
-        runCall(context, "kiwi_admin", (call, telemetry) =>
-          adminTool(context, args, () => callScope(context, call, telemetry)),
+        withContext((context) =>
+          runCall(context, "kiwi_admin", (call, telemetry) => {
+            // A session's caller is resolved on every call: one no longer an admin is refused.
+            if (!administers(context)) {
+              throw new ToolRefusal("not_admin", "kiwi_admin is for the deployment's admins.");
+            }
+            return adminTool(context, args, () => callScope(context, call, telemetry));
+          }),
         ),
     );
   }
@@ -331,7 +401,7 @@ export function buildMcpServer(context: CallContext): McpServer {
       const id = typeof variables.id === "string" ? decodeURIComponent(variables.id) : "";
       const rev = typeof variables.rev === "string" ? variables.rev : "";
       let text = "";
-      const result = await read("resource", async (call, telemetry) => {
+      const result = await read("resource", async (context, call, telemetry) => {
         try {
           return await query.resource(callScope(context, call, telemetry), { id, rev });
         } catch (error) {

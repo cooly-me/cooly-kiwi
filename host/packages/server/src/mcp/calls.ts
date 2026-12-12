@@ -11,6 +11,7 @@ import {
   type Telemetry,
 } from "@kiwi/ports";
 import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
+import type { DeploymentConfig } from "../config.js";
 import type { Caller } from "../identity/caller.js";
 import { readLabels } from "../identity/scopes.js";
 import { MEMTABLE_SHARD } from "../builds/ingest.js";
@@ -100,10 +101,46 @@ function text(value: JsonValue | string, isError = false): ToolResult {
   };
 }
 
+/**
+ * A refusal as the caller reads it: its message as text, and `{error, message}` as
+ * structured content, so a client can tell one refusal from another by its `error`.
+ */
+export function refusalResult(refusal: ToolRefusal): ToolResult {
+  return {
+    ...text(refusal.message, true),
+    structuredContent: { error: refusal.reason, message: refusal.message },
+  };
+}
+
+/**
+ * The refusal of a call made before the deployment serves any snapshot, saying where the
+ * first one comes from.
+ */
+export function noSnapshot(config: DeploymentConfig): ToolRefusal {
+  let how: string;
+  if (config.source !== null) {
+    how =
+      `Kiwi builds the commit checked out in ${config.source} when it starts and whenever ` +
+      "that commit changes; the first build is not published yet, so try again in a " +
+      "moment. Only committed files are served: a repository without a commit has nothing " +
+      "to build.";
+  } else if (config.forge.kind === "none" || config.repository === null) {
+    how =
+      "This deployment has no repository to build from: register it with `kiwi connect` " +
+      "(or configure your own GitHub App), or serve a local Git repository with " +
+      "`kiwi serve --corpus <dir>`.";
+  } else {
+    how =
+      `Kiwi builds ${config.repository} at the head of ${config.branch} once the ` +
+      "deployment reaches GitHub, and checks for a new head every five minutes.";
+  }
+  return new ToolRefusal("no_snapshot", `The knowledge base has not been built yet. ${how}`);
+}
+
 /** The served snapshot, or a refusal when nothing has been published yet. */
 export function requireSnapshot(context: CallContext): ServedSnapshot {
   if (context.snapshot === null) {
-    throw new ToolRefusal("no_snapshot", "The knowledge base has not been built yet.");
+    throw noSnapshot(context.runtime.config);
   }
   return context.snapshot;
 }
@@ -246,7 +283,7 @@ export async function runCall(
     } else if (error instanceof ToolRefusal) {
       status = "refused";
       reason = error.reason;
-      result = text(error.message, true);
+      result = refusalResult(error);
     } else {
       status = "failed";
       context.telemetry.log("error", "tool call failed", {

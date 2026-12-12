@@ -5,6 +5,7 @@ import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { IntervalScheduler, type NodeHost, type NodeHostConfig, createNodeHost } from "./index.js";
 import {
   KiwiServer,
+  RECONCILE_TASK,
   TELEMETRY_DELIVERY,
   readConfig,
   type DeploymentConfig,
@@ -21,11 +22,15 @@ import {
   type Telemetry,
 } from "@kiwi/ports";
 import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
+import { GitRepository } from "./git-source.js";
 import { assertPublicEndpoint, publicHttpAgents } from "./public-fetch.js";
 import { OtelTelemetry, otlpExporters } from "./telemetry.js";
 
 /** The directory under the data directory that holds secrets, one file per name. */
 export const SECRETS_DIR = "secrets";
+
+/** How often the checked-out commit of a served local repository is looked at. */
+export const SOURCE_POLL_MS = 1_000;
 
 /**
  * The components of a deployment on Node, with the engine its shards open. `attach` hands
@@ -94,12 +99,17 @@ export class KiwiNode {
   readonly config: DeploymentConfig;
   readonly host: NodeHost;
   readonly server: KiwiServer;
+  /** The local repository served (`KIWI_SOURCE`), which builds read instead of GitHub. */
+  readonly source: GitRepository | null;
   readonly #scheduler: IntervalScheduler;
   readonly #pending = new Set<Promise<unknown>>();
   #governance: string | null = null;
+  #watching: NodeJS.Timeout | null = null;
+  #watched = false;
 
-  private constructor(options: KiwiNodeOptions) {
+  private constructor(options: KiwiNodeOptions, source: GitRepository | null) {
     this.config = readConfig(options.env);
+    this.source = source;
     const telemetry = options.telemetry ?? defaultTelemetry(options.env);
     this.host = createNodeHost({
       dataDir: options.dataDir,
@@ -162,18 +172,60 @@ export class KiwiNode {
     );
   }
 
-  /** Builds the deployment and applies its telemetry destinations; call `run` to start its loops. */
+  /**
+   * Builds the deployment and applies its telemetry destinations; call `run` to start its
+   * loops. A local repository it serves must be a Git repository's top directory.
+   */
   static async create(options: KiwiNodeOptions): Promise<KiwiNode> {
-    const node = new KiwiNode(options);
+    const path = readConfig(options.env).source;
+    const node = new KiwiNode(options, path === null ? null : await GitRepository.open(path));
     options.components.attach?.(node);
     await node.refreshConsumers();
     return node;
   }
 
-  /** Starts the job, delivery and scheduler loops. */
+  /**
+   * Starts the job, delivery and scheduler loops, and with a local repository, builds its
+   * checked-out commit now and again whenever it changes.
+   */
   run(): void {
     this.host.run();
     this.#scheduler.run();
+    if (this.source !== null) {
+      this.#watched = true;
+      this.#watch(this.source, null);
+    }
+  }
+
+  /**
+   * Looks at the local repository's checked-out commit every {@link SOURCE_POLL_MS}, and runs
+   * the reconcile task (which builds a head not yet served) when it differs from the last
+   * one built; a reconcile that failed is run again on the next look.
+   */
+  #watch(source: GitRepository, built: string | null): void {
+    const reconcile = this.server.tasks().find((task) => task.name === RECONCILE_TASK);
+    const look = async (): Promise<string | null> => {
+      const head = await source.head();
+      if (head === null || head === built || reconcile === undefined) {
+        return built;
+      }
+      await reconcile.run({ task: RECONCILE_TASK, scheduledTime: this.host.clock.now() });
+      return head;
+    };
+    void look()
+      .catch((error: unknown) => {
+        this.host.telemetry.log("error", "the local repository could not be built", {
+          "exception.message": errorMessage(error),
+        });
+        return built;
+      })
+      .then((next) => {
+        if (!this.#watched) {
+          return;
+        }
+        this.#watching = setTimeout(() => this.#watch(source, next), SOURCE_POLL_MS);
+        this.#watching.unref();
+      });
   }
 
   /**
@@ -285,6 +337,11 @@ export class KiwiNode {
   }
 
   async stop(): Promise<void> {
+    this.#watched = false;
+    if (this.#watching !== null) {
+      clearTimeout(this.#watching);
+      this.#watching = null;
+    }
     this.#scheduler.stop();
     await this.idle();
     await this.server.runtime.flushTelemetry();

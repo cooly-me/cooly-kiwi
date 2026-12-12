@@ -18,6 +18,7 @@ import { z } from "zod";
  * | `KIWI_REPOSITORY` | the knowledge repository, `owner/name` (builds, PR checks, proposals) |
  * | `KIWI_BRANCH` | the branch served (default `main`) |
  * | `KIWI_SHARDS` | shards each corpus spreads its segments over (1 to 64, default 1) |
+ * | `KIWI_SOURCE` | a local Git repository whose checked-out commit is served instead of GitHub's (Node only; the forge is then `none`) |
  * | `KIWI_SERVER_TIMING` | `on` adds a `Server-Timing` header of each request's phases (default `off`) |
  *
  * Secrets: `KIWI_CONNECT_KEY` (the deployment's ES256 private JWK, with `connect`) and
@@ -34,6 +35,13 @@ export interface DeploymentConfig {
   readonly repository: string | null;
   /** The branch whose head is served. */
   readonly branch: string;
+  /**
+   * The absolute path of a local Git repository whose checked-out commit is served, built
+   * on start and whenever it changes; `null` to build from GitHub through the forge. Only
+   * the Node adapter reads one, and with it there is no forge: no proposals, no PR checks,
+   * no GitHub sign-in.
+   */
+  readonly source: string | null;
   /** Shards each corpus spreads its segments over: builds activate and queries read by it. */
   readonly shards: number;
   /**
@@ -89,6 +97,7 @@ const envSchema = z.object({
     .regex(/^[A-Za-z0-9._/-]{1,200}$/)
     .default("main"),
   KIWI_SHARDS: z.coerce.number().int().min(1).max(64).default(1),
+  KIWI_SOURCE: z.string().min(1).optional(),
   KIWI_SERVER_TIMING: z.enum(["on", "off"]).default("off"),
 });
 
@@ -116,6 +125,17 @@ export function readConfig(env: Readonly<Record<string, unknown>>): DeploymentCo
     throw new ConfigError(`invalid configuration: ${z.prettifyError(parsed.error)}`);
   }
   const vars = parsed.data;
+  if (vars.KIWI_SOURCE !== undefined) {
+    if (!vars.KIWI_SOURCE.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(vars.KIWI_SOURCE)) {
+      throw new ConfigError("KIWI_SOURCE is the absolute path of a local Git repository");
+    }
+    // A local repository is served without GitHub: the forge is `none` unless set otherwise,
+    // which is refused rather than left half used.
+    if (env.KIWI_FORGE !== undefined && env.KIWI_FORGE !== "none") {
+      throw new ConfigError("KIWI_SOURCE serves a local repository: KIWI_FORGE must be none");
+    }
+    vars.KIWI_FORGE = "none";
+  }
   const origin = parseDeploymentOrigin(vars.KIWI_ORIGIN) ?? localOrigin(vars.KIWI_ORIGIN);
   if (origin === null) {
     throw new ConfigError("KIWI_ORIGIN is an https origin (or http on localhost)");
@@ -131,6 +151,7 @@ export function readConfig(env: Readonly<Record<string, unknown>>): DeploymentCo
     forge: forgeOf(vars),
     repository: vars.KIWI_REPOSITORY ?? null,
     branch: vars.KIWI_BRANCH,
+    source: vars.KIWI_SOURCE ?? null,
     shards: vars.KIWI_SHARDS,
     serverTiming: vars.KIWI_SERVER_TIMING === "on",
   };

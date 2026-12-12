@@ -21,6 +21,7 @@ import { shardLayout } from "../layout.js";
 import { BLOB_LAYOUT } from "../snapshots.js";
 import { AuditLog, type EventRecord } from "../telemetry/audit.js";
 import { ForgeClient, parseRepository } from "./forge.js";
+import type { RepositorySource } from "./source.js";
 
 /** The job kinds the build orchestration runs. */
 export const JOB_KINDS = Object.freeze({
@@ -58,6 +59,11 @@ export interface BuildDeps {
   forge(): Promise<ForgeCredentials | null>;
   readonly fetch: typeof globalThis.fetch;
   readonly embedder: BuildEmbedder | null;
+  /**
+   * The local repository builds read when the deployment serves one (`KIWI_SOURCE`); the
+   * adapter that can read a local repository provides it.
+   */
+  readonly source?: RepositorySource;
   /** GitHub's REST base (tests point it at a fake). */
   readonly githubApi?: string;
   /** How long a writer holds the corpus lease without renewing it (default 15 minutes). */
@@ -167,6 +173,28 @@ export class BuildContext {
       });
     })();
     return this.#forge;
+  }
+
+  /**
+   * Where builds read the knowledge repository: the local repository the deployment serves,
+   * or GitHub through the forge. Fails the job when there is neither.
+   */
+  async source(): Promise<RepositorySource> {
+    if (this.deps.config.source === null) {
+      return this.forge();
+    }
+    if (this.deps.source === undefined) {
+      throw new NonRetryableError(
+        "KIWI_SOURCE names a local repository, which only the Node server reads",
+      );
+    }
+    return this.deps.source;
+  }
+
+  /** Whether the deployment has a repository to build: a local one, or one on its forge. */
+  get buildable(): boolean {
+    const { config } = this.deps;
+    return config.source !== null || (config.forge.kind !== "none" && config.repository !== null);
   }
 
   /** Takes (or takes again) the corpus lease for `holder`; throws while another holds it. */

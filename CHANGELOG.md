@@ -13,9 +13,25 @@ before 1.0, a minor version may break compatibility, and its section says how to
   four starter documents and a workflow running the pinned release's `kiwi check`; its README
   goes from a new repository to an agent answering in seven steps. CI checks, builds and
   queries the template with each commit's CLI, so the two cannot drift.
+- **A local repository served without GitHub.** `kiwi serve --corpus <dir>` (`KIWI_SOURCE`)
+  serves a local Git repository from the Node server with no App, Connect or environment
+  file: its checked-out commit is built on start and rebuilt whenever it changes, pinned to
+  the commit like a GitHub build. Builds read the repository through a new
+  `RepositorySource`, GitHub's REST API or `git`. Proposals, pull-request checks and GitHub
+  sign-in are off in this mode, and `kiwi_propose` says so. One command gives Claude Code a
+  knowledge base on your machine:
+  `claude mcp add kiwi-local -- npx -y <cooly-kiwi.tgz> serve --stdio --corpus "$PWD" --principal <login>`.
+- **Typed refusals.** A refused tool call carries `structuredContent`
+  `{"error": <reason>, "message": <text>}` beside its text.
 
 ### Fixed
 
+- **A stdio session before the first snapshot.** It answered every request, `initialize`
+  included, with an internal error. It now answers `initialize` and `tools/list`, refuses each
+  call with `no_snapshot` and a message saying where the first snapshot comes from, and reads
+  the snapshot once one is served. A session reads the snapshot served at each call, so it
+  follows new commits, and a principal the served governance does not list is refused per
+  call (`unknown_principal`) rather than failing the session.
 - **Changing the embedder of a running deployment takes effect without a commit.** The
   reconcile tick compares the embedder the served snapshot was built with to the
   deployment's (`KIWI_EMBEDDER` turned on, off or to another model) and backfills the

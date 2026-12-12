@@ -28,7 +28,8 @@ of your own. Every variable, secret and command named here is in
   ```
 
   Its [README](https://github.com/cooly-me/kiwi-template#start) puts you in `principals.yaml`
-  and protects `main` in two commands.
+  and protects `main` in two commands, and Claude Code can read it on your machine before
+  anything is deployed ([Serve a local repository](#serve-a-local-repository)).
 
   To write the files yourself instead, [configuration.md](configuration.md#files-of-a-corpus)
   describes each one, the [`kiwi-author`](../skills/kiwi-author/SKILL.md) skill sets them up,
@@ -373,6 +374,7 @@ node dist/kiwi-node.mjs --port 8787 --host 127.0.0.1    # HTTP, the defaults
 node dist/kiwi-node.mjs --stdio --principal alice       # one person's MCP session over stdio
 kiwi serve --env-file kiwi.env [--port 8787] [--host 127.0.0.1]
 kiwi serve --env-file kiwi.env --stdio --principal alice
+kiwi serve --stdio --corpus ~/my-kb --principal alice    # a local repository, no GitHub
 ```
 
 Over stdio, the person is the one `--principal` names and the client is `--client` (default
@@ -380,10 +382,37 @@ Over stdio, the person is the one `--principal` names and the client is `--clien
 grant. Whoever starts the process chooses the principal, so stdio is for a person's own
 machine, never a shared service.
 
-Either way, the server answers MCP calls only once it serves a snapshot, built from the
-repository once it reaches GitHub (`kiwi connect`, or your own GitHub App); until then
-`/healthz` answers and every call fails. To query a knowledge base on your machine without a
-deployment, use the authoring CLI's `kiwi build` and `kiwi query`.
+A session opened before the first snapshot answers `initialize` and lists its tools; each
+tool call is refused with the typed error `no_snapshot` (the tool result's
+`structuredContent.error`), which says where the first snapshot comes from, until one is
+served, and the same session then reads it. Every call reads the snapshot served at that
+moment, so a session follows each new commit.
+
+### Serve a local repository
+
+`--corpus <dir>` serves a local Git repository with no GitHub, no App and no environment file:
+the quickest way to try a knowledge base, on your own machine.
+
+```sh
+kiwi serve --stdio --corpus ~/my-kb --principal <your-login>
+```
+
+The server builds the commit checked out in `<dir>` when it starts and again whenever it
+changes; uncommitted edits are not served until you commit them. Its data goes in
+`<dir>/.kiwi/build/serve` (ignore `.kiwi/build/` in Git), and its origin is
+`http://localhost:<port>`. There is no forge, so `kiwi_propose`, pull-request checks and
+GitHub sign-in are off, and it says so. `KIWI_SOURCE` (an absolute path) does the same from
+the environment, and `KIWI_FORGE` must then be `none`.
+
+To give Claude Code the knowledge base this way, from the repository's directory:
+
+```sh
+claude mcp add kiwi-local -- npx -y https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz \
+  serve --stdio --corpus "$PWD" --principal "$(gh api user --jq .login)"
+```
+
+A local session's channel is `stdio`, so it reads what the policy grants a principal over
+`stdio` (the template's policy keeps restricted sections from it).
 
 Put the HTTP listener behind a reverse proxy that terminates TLS for `KIWI_ORIGIN` (Caddy,
 nginx, a load balancer) and rate-limits it. `KIWI_ORIGIN` must be https on the default port for

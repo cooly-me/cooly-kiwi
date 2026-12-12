@@ -2,6 +2,7 @@ import type { ForgeCredentials, InstallationToken } from "@kiwi/connect-client";
 import { NonRetryableError, gitBlobId, type Clock } from "@kiwi/ports";
 import { z } from "zod";
 import { extractArchive, type ArchiveFile } from "./archive.js";
+import type { RepositorySource } from "./source.js";
 
 /**
  * The knowledge repository on GitHub, through the REST API with installation tokens: what
@@ -165,7 +166,7 @@ function toBase64(bytes: Uint8Array): string {
 }
 
 /** A client of the knowledge repository for one invocation; it keeps its token until near expiry. */
-export class ForgeClient {
+export class ForgeClient implements RepositorySource {
   readonly repository: RepositoryName;
   readonly #credentials: ForgeCredentials;
   readonly #fetch: typeof globalThis.fetch;

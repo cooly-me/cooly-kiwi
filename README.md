@@ -114,7 +114,16 @@ content, a few starter documents to copy, and a workflow that checks every pull 
 README goes from an empty account to your agent answering in seven steps.
 
 ```sh
-gh repo create my-kb --private --template cooly-me/kiwi-template --clone
+gh repo create my-kb --private --template cooly-me/kiwi-template --clone && cd my-kb
+```
+
+Before any deploy, Claude Code can read it on your machine: Kiwi serves the repository's
+checked-out commit over stdio and rebuilds it on every commit, without GitHub (so without
+proposals or sign-in).
+
+```sh
+claude mcp add kiwi-local -- npx -y https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz \
+  serve --stdio --corpus "$PWD" --principal "$(gh api user --jq .login)"
 ```
 
 ## Deploy
