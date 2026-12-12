@@ -3,7 +3,7 @@
 Each release's notes start with its section here. Versions follow semantic versioning;
 before 1.0, a minor version may break compatibility, and its section says how to migrate.
 
-## [Unreleased]
+## [0.3.2]
 
 ### Added
 
@@ -41,6 +41,11 @@ before 1.0, a minor version may break compatibility, and its section says how to
 
 - The MCP server tells clients its release's version; 0.3.1 answered `initialize` with
   0.3.0.
+- `kiwi token create` signs the admin in for the scopes the new token holds as well as
+  `kiwi:admin`; it asked for `kiwi:admin` alone, so every token was refused as beyond what
+  the admin may hand on.
+- The README and the deploy guide name the client Claude's custom connectors sign in as,
+  `https://claude.ai/oauth/mcp-oauth-client-metadata`.
 
 ## [0.3.1]
 

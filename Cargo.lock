@@ -1859,7 +1859,7 @@ dependencies = [
 
 [[package]]
 name = "kiwi-cli"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1879,7 +1879,7 @@ dependencies = [
 
 [[package]]
 name = "kiwi-compile"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "blake3",
  "kiwi-core",
@@ -1896,7 +1896,7 @@ dependencies = [
 
 [[package]]
 name = "kiwi-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "blake3",
  "lz4_flex",
@@ -1909,7 +1909,7 @@ dependencies = [
 
 [[package]]
 name = "kiwi-engine"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "blake3",
  "kiwi-compile",
@@ -1928,7 +1928,7 @@ dependencies = [
 
 [[package]]
 name = "kiwi-index"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "blake3",
  "frostem",
@@ -1938,14 +1938,14 @@ dependencies = [
 
 [[package]]
 name = "kiwi-lint"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "kiwi-core",
 ]
 
 [[package]]
 name = "kiwi-policy"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "cedar-policy",
  "globset",
@@ -1958,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "kiwi-wasm"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "blake3",
  "js-sys",
