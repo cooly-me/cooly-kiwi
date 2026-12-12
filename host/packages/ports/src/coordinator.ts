@@ -126,6 +126,12 @@ export interface CorpusClient {
    * than {@link SESSION_DENIED_LIMIT} are, and the request asks {@link denied} instead.
    */
   session(token: { readonly id: string; readonly secretHash: string } | null): Promise<Session>;
+  /**
+   * Records that the record corpora `names` (of this primary corpus) have published a
+   * snapshot, so a session lists them ({@link Session.published}); with `complete`, that
+   * every record corpus that has published is now recorded. Idempotent.
+   */
+  notePublished(names: readonly string[], complete: boolean): Promise<void>;
 
   // --- Kiwi token hashes. ---
 
@@ -176,6 +182,12 @@ export interface Session {
   readonly pointer: Pointer | null;
   readonly token: TokenRecord | null;
   readonly denied: readonly string[] | null;
+  /**
+   * The record corpora of this primary corpus known to have published a snapshot, so a
+   * call reads only their pointers; `null` until every one that has is recorded (the
+   * reconcile tick), and the call then reads every declared record corpus's pointer.
+   */
+  readonly published: readonly string[] | null;
 }
 
 /** The most denied caller subjects a {@link Session} lists before it lists none. */
@@ -369,6 +381,7 @@ export interface CoordinatorOps {
     args: { token: { readonly id: string; readonly secretHash: string } | null };
     result: Session;
   };
+  notePublished: { args: { names: readonly string[]; complete: boolean }; result: null };
   revokeToken: { args: { id: string }; result: boolean };
   listTokens: { args: { owner: string | null }; result: readonly TokenRecord[] };
   deny: { args: { subject: string; until: number; reason: string }; result: null };
@@ -475,6 +488,9 @@ export class RpcCorpusClient implements CorpusClient {
   session(token: { readonly id: string; readonly secretHash: string } | null): Promise<Session> {
     return this.#call("session", { token });
   }
+  async notePublished(names: readonly string[], complete: boolean): Promise<void> {
+    await this.#call("notePublished", { names, complete });
+  }
   revokeToken(id: string): Promise<boolean> {
     return this.#call("revokeToken", { id });
   }
@@ -547,6 +563,13 @@ const COORDINATOR_SCHEMA: readonly Migration[] = Object.freeze([
     statements: Object.freeze([
       "CREATE TABLE gap_occurrences (id TEXT PRIMARY KEY) WITHOUT ROWID",
       "CREATE TABLE gaps (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, query TEXT NOT NULL, classes TEXT NOT NULL, missing INTEGER NOT NULL, wrong INTEGER NOT NULL, no_results INTEGER NOT NULL, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, snapshot TEXT NOT NULL)",
+    ]),
+  }),
+  Object.freeze({
+    version: 6,
+    statements: Object.freeze([
+      "CREATE TABLE published_records (name TEXT PRIMARY KEY) WITHOUT ROWID",
+      "CREATE TABLE published_records_known (id INTEGER PRIMARY KEY CHECK (id = 1))",
     ]),
   }),
 ]);
@@ -629,6 +652,8 @@ export class CoordinatorCore {
           return this.verifyToken(request.id, request.secretHash);
         case "session":
           return this.session(request.token);
+        case "notePublished":
+          return this.notePublished(request.names, request.complete);
         case "revokeToken":
           return this.revokeToken(request.id);
         case "listTokens":
@@ -1150,11 +1175,38 @@ export class CoordinatorCore {
       ...CALLER_SUBJECT_PREFIXES.flatMap((prefix) => [prefix.length, prefix]),
       SESSION_DENIED_LIMIT + 1,
     );
+    const known = this.#sql.exec("SELECT 1 AS known FROM published_records_known").length > 0;
     return {
       pointer,
       token: record,
       denied: rows.length > SESSION_DENIED_LIMIT ? null : rows.map((row) => asString(row.subject)),
+      published: known
+        ? this.#sql
+            .exec("SELECT name FROM published_records ORDER BY name")
+            .map((row) => asString(row.name))
+        : null,
     };
+  }
+
+  notePublished(names: readonly string[], complete: boolean): null {
+    check(Array.isArray(names) && names.length <= 256, "note at most 256 record corpora at once");
+    for (const name of names) {
+      assertCorpusName(name);
+    }
+    this.#sql.transaction(() => {
+      for (const name of names) {
+        this.#sql.exec(
+          "INSERT INTO published_records (name) VALUES (?) ON CONFLICT (name) DO NOTHING",
+          name,
+        );
+      }
+      if (complete) {
+        this.#sql.exec(
+          "INSERT INTO published_records_known (id) VALUES (1) ON CONFLICT (id) DO NOTHING",
+        );
+      }
+    });
+    return null;
   }
 
   revokeToken(id: string): boolean {

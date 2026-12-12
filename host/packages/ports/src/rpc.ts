@@ -1,4 +1,10 @@
-import { PortError, fromWireError, toWireError, type WirePortError } from "./errors.js";
+import {
+  PortError,
+  fromWireError,
+  isPortError,
+  toWireError,
+  type WirePortError,
+} from "./errors.js";
 
 /**
  * Versions of the request and response shapes the shard and corpus actors exchange.
@@ -54,6 +60,19 @@ export function assertRpcVersion(request: RpcRequest, reads: readonly number[] =
  */
 export function releasesInterlock(older: RpcRelease, newer: RpcRelease): boolean {
   return newer.reads.includes(older.sends) && older.reads.includes(newer.sends);
+}
+
+/**
+ * Whether `error` is an actor's refusal of an operation it does not know: an object still on
+ * the release before the one that added it (objects take new code lazily). A caller that
+ * sends a new operation in the release that adds it falls back to the operations the
+ * previous release reads, until the next release drops the fallback.
+ */
+export function isUnknownOperation(error: unknown): boolean {
+  return (
+    isPortError(error, "invalid_argument") &&
+    /^unknown (shard|coordinator) operation$/.test(error.message)
+  );
 }
 
 /** Runs an actor operation and folds a {@link PortError} into a transportable result. */

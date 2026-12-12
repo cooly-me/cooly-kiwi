@@ -18,6 +18,7 @@ import {
   ImmutableCache,
   errorMessage,
   isPortError,
+  isUnknownOperation,
   utf8,
   type CacheSpace,
   type EmbedResult,
@@ -716,7 +717,8 @@ export class ShardQueries implements QueryOrchestrator {
           .run(BLOB_LAYOUT.manifest(only.snapshot.id), input, prefetch),
       );
     } catch (error) {
-      if (isPortError(error, "unsupported")) {
+      // A shard that cannot, or one still on 0.3.0-rc.1 (objects take new code lazily).
+      if (isPortError(error, "unsupported") || isUnknownOperation(error)) {
         return undefined;
       }
       if (isPortError(error, "stale_manifest")) {

@@ -67,6 +67,11 @@ export interface CallContext {
   readonly waitUntil: (promise: Promise<unknown>) => void;
   /** The OAuth library's helpers (registering clients); `null` over stdio. */
   readonly oauth: OAuthHelpers | null;
+  /**
+   * The record corpora the coordinator knows to have published (`Session.published`), whose
+   * pointers alone a call reads; `null` or absent: every declared record corpus's.
+   */
+  readonly published?: readonly string[] | null;
 }
 
 /** What a tool answers: its JSON, and what the audit records of it. */
@@ -119,7 +124,11 @@ export function identityOf(context: CallContext): EngineIdentity {
  * corpus whose snapshot was built under another compile stamp than the one served now is
  * not read until the rewrite job has compiled it again.
  */
-async function corporaOf(runtime: Runtime, primary: ServedSnapshot): Promise<ScopeCorpus[]> {
+async function corporaOf(
+  runtime: Runtime,
+  primary: ServedSnapshot,
+  published: readonly string[] | null,
+): Promise<ScopeCorpus[]> {
   const out: ScopeCorpus[] = [
     {
       name: primary.corpus,
@@ -133,7 +142,10 @@ async function corporaOf(runtime: Runtime, primary: ServedSnapshot): Promise<Sco
   const stamp = compileStamp(primary.governanceFiles);
   const records = recordCorpora(primary.settings.records, primary.corpus);
   // Each record corpus has its own coordinator: their pointers are read together.
-  const names = [...records.keys()].sort();
+  // A record corpus that has never published is not served; its pointer is not read.
+  const names = [...records.keys()]
+    .filter((name) => published === null || published.includes(name))
+    .sort();
   const served = await Promise.all(names.map((name) => runtime.snapshots.current(name)));
   for (const [index, name] of names.entries()) {
     const snapshot = served[index] ?? null;
@@ -179,7 +191,7 @@ export function callScope(
           ? ((await runtime.snapshots.current(snapshot.corpus)) ?? snapshot)
           : snapshot;
         resolved = true;
-        return corporaOf(runtime, primary);
+        return corporaOf(runtime, primary, context.published ?? null);
       });
     },
   };

@@ -862,6 +862,8 @@ async function runFlush(context: BuildContext, input: JsonValue, job: JobContext
               `the flush of ${name} lost its base (${result.reason})`,
             );
           }
+          // Calls read the record corpus from now on (Session.published).
+          await context.coordinatorOf(context.corpus).notePublished([name], false);
           return String(result.pointer.generation);
         },
         { release: true },

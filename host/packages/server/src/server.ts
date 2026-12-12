@@ -21,6 +21,7 @@ import {
 import {
   errorMessage,
   fromUtf8,
+  isUnknownOperation,
   parseToken,
   utf8,
   type JsonValue,
@@ -244,9 +245,23 @@ export class KiwiServer {
   async #session(request: Request): Promise<RequestSession> {
     const bearer = /^Bearer[\t ]+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
     const parsed = bearer === undefined ? null : parseToken(bearer);
-    const session = await this.runtime.coordinator.session(
-      parsed === null ? null : { id: parsed.id, secretHash: parsed.secretHash },
-    );
+    const coordinator = this.runtime.coordinator;
+    let session: Session;
+    try {
+      session = await coordinator.session(
+        parsed === null ? null : { id: parsed.id, secretHash: parsed.secretHash },
+      );
+    } catch (error) {
+      if (!isUnknownOperation(error)) {
+        throw error;
+      }
+      // A coordinator still on 0.3.0-rc.1 (objects take new code lazily): the calls it reads.
+      const [pointer, token] = await Promise.all([
+        coordinator.head(),
+        parsed === null ? null : coordinator.verifyToken(parsed.id, parsed.secretHash),
+      ]);
+      session = { pointer, token, denied: null, published: null };
+    }
     return { bearer: parsed === null ? null : (bearer ?? null), session };
   }
 
@@ -429,6 +444,7 @@ export class KiwiServer {
       waitUntil: (promise) =>
         ctx.waitUntil(promise.catch((error: unknown) => this.#backgroundFailed(error))),
       oauth: env.OAUTH_PROVIDER ?? null,
+      published: session?.session.published ?? null,
     };
     const handler = createMcpHandler(() => buildMcpServer(context), {
       legacy: "stateless",

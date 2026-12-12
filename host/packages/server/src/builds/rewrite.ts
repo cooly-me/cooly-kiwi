@@ -315,6 +315,7 @@ async function runRewrite(
               `the rewrite of ${name} lost its base (${result.reason})`,
             );
           }
+          await context.coordinatorOf(context.corpus).notePublished([name], false);
           return String(result.pointer.generation);
         },
         { release: true },

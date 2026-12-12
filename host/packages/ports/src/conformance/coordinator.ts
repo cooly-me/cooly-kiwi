@@ -586,7 +586,13 @@ export function describeCorpusCoordinator(
       it("answers a request's session in one call: pointer, token, denied caller subjects", async () => {
         const { harness, corpus } = await setup();
         const empty = await corpus.session(null);
-        expect(empty).toEqual({ pointer: null, token: null, denied: [] });
+        expect(empty).toEqual({ pointer: null, token: null, denied: [], published: null });
+        // Which record corpora have published is known only once every one is recorded.
+        await corpus.notePublished(["tickets"], false);
+        expect((await corpus.session(null)).published).toBeNull();
+        await corpus.notePublished([], true);
+        await corpus.notePublished(["crm", "tickets"], false);
+        expect((await corpus.session(null)).published).toEqual(["crm", "tickets"]);
         const minted = mintToken(new SeededRandom(11));
         await corpus.putToken({
           id: minted.id,
