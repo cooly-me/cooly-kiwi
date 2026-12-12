@@ -17,10 +17,12 @@ import { BLOB_LAYOUT } from "../snapshots.js";
 import { AUDIT_SHARD } from "../telemetry/audit.js";
 import {
   BUILD_DOCS,
+  FakeEmbedder,
   flushed,
   governanceOf,
   head,
   ingest,
+  manifestInfo,
   push,
   tickets,
   type BuildHarness,
@@ -41,6 +43,12 @@ export interface QueryHarness extends BuildHarness {
   readonly reranker: FakeReranker;
   /** A request to the deployment, served over the harness's real components. */
   fetch(request: Request): Promise<Response>;
+  /**
+   * Deploys the deployment again over the same storage with `embedder` (`null`: none), as a
+   * change of `KIWI_EMBEDDER` does: its jobs, its reconcile tick and its queries use it from
+   * then on, and `embedder` is it (or stays the last one, without).
+   */
+  redeploy(embedder: FakeEmbedder | null): Promise<void>;
 }
 
 /** A reranker for tests: scores by length, and remembers every passage it was sent. */
@@ -170,6 +178,46 @@ async function audit(
   const batches = await harness.shards.shard({ corpus, shard: AUDIT_SHARD }).auditBatches(0, 100);
   lines.push(...batches.flatMap((batch) => batch.records.map(fromUtf8)));
   return [...new Set(lines)].map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+/** Whether any result of a search was found by its dense tier. */
+function dense(outcome: ToolOutcome): boolean {
+  const results = (outcome.json.results ?? []) as { why?: string[] }[];
+  return results.some((result) => result.why?.includes("vec") === true);
+}
+
+/** A search's results as their ids and the tiers that found each. */
+function ranked(outcome: ToolOutcome): [string, string[]][] {
+  const results = (outcome.json.results ?? []) as { id: string; why?: string[] }[];
+  return results.map((result) => [result.id, result.why ?? []]);
+}
+
+/** The search the model switches are checked with. */
+const SWITCH_SEARCH = Object.freeze({ queries: Object.freeze(["visible text", "guide"]) });
+
+/**
+ * Runs the reconcile tick after the deployment's embedder changed: it starts one backfill of
+ * the served snapshot to that embedder, which publishes the served commit again; the next
+ * tick starts none. Answers the new pointer.
+ */
+async function reconciled(harness: QueryHarness) {
+  const served = await head(harness);
+  const started = (await harness.orchestration.reconcile()).filter((id) =>
+    id.startsWith("backfill/"),
+  );
+  expect(started).toHaveLength(1);
+  const job = started[0] ?? "";
+  expect(job.startsWith(`backfill/${harness.corpus}/${served.manifest}/`)).toBe(true);
+  const outcome = await harness.settle(job);
+  expect(outcome.state).toBe("succeeded");
+  expect(outcome.output).toMatch(/^published /);
+  const pointer = await head(harness);
+  expect(pointer).toMatchObject({ commit: served.commit, generation: served.generation + 1 });
+  const again = (await harness.orchestration.reconcile()).filter((id) =>
+    id.startsWith("backfill/"),
+  );
+  expect(again).toEqual([]);
+  return pointer;
 }
 
 /** Builds the fixtures with a long guide; answers the commit. */
@@ -564,6 +612,84 @@ export function describeQueries(name: string, make: () => Promise<QueryHarness>)
       expect((event?.data as { namespaces?: string[] } | undefined)?.namespaces).toEqual([
         "default",
       ]);
+    });
+
+    it("turns an embedder on for the served snapshot on the reconcile tick, with no new commit", async () => {
+      const harness = await make();
+      await harness.redeploy(null);
+      await built(harness);
+      const lexical = await head(harness);
+      expect((await manifestInfo(harness, lexical.manifest)).embedder).toBeNull();
+      const bob = await token(harness, "bob");
+      expect(dense(await call(harness, bob, "kiwi_search", SWITCH_SEARCH))).toBe(false);
+      const embedder = new FakeEmbedder();
+      await harness.redeploy(embedder);
+      // Until the snapshot holds the embedder's vectors, queries stay lexical.
+      const before = await call(harness, bob, "kiwi_search", SWITCH_SEARCH);
+      expect(before.isError).toBe(false);
+      expect(dense(before)).toBe(false);
+      const pointer = await reconciled(harness);
+      const info = await manifestInfo(harness, pointer.manifest);
+      expect(info.embedder).toMatchObject({ model: embedder.model, dims: embedder.dimensions });
+      expect(info.vectorsMissing).toBe(0);
+      expect(embedder.passages).toBeGreaterThan(0);
+      const after = await call(harness, bob, "kiwi_search", SWITCH_SEARCH);
+      expect(after.isError).toBe(false);
+      expect(dense(after)).toBe(true);
+    });
+
+    it("moves the served snapshot to another model's vectors on the reconcile tick, never mixing them", async () => {
+      const harness = await make();
+      await built(harness);
+      const bob = await token(harness, "bob");
+      expect(dense(await call(harness, bob, "kiwi_search", SWITCH_SEARCH))).toBe(true);
+      const first = harness.embedder;
+      const next = new FakeEmbedder("fake-embed-next");
+      await harness.redeploy(next);
+      // The snapshot's vectors are the first model's: queries are lexical until it is
+      // backfilled, and the first model is asked nothing more.
+      const firstCalls = first.calls;
+      const between = await call(harness, bob, "kiwi_search", SWITCH_SEARCH);
+      expect(between.isError).toBe(false);
+      expect(dense(between)).toBe(false);
+      const pointer = await reconciled(harness);
+      const info = await manifestInfo(harness, pointer.manifest);
+      expect(info.embedder).toMatchObject({ model: next.model });
+      expect(info.vectorsMissing).toBe(0);
+      expect(next.passages).toBeGreaterThan(0);
+      const after = await call(harness, bob, "kiwi_search", SWITCH_SEARCH);
+      expect(dense(after)).toBe(true);
+      expect(first.calls).toBe(firstCalls);
+      // The answer is the one a deployment that always had the new model gives.
+      const answer = ranked(after);
+      const fresh = await make();
+      await fresh.redeploy(new FakeEmbedder("fake-embed-next"));
+      await built(fresh);
+      const oracle = await call(fresh, await token(fresh, "bob"), "kiwi_search", SWITCH_SEARCH);
+      expect(answer).toEqual(ranked(oracle));
+    });
+
+    it("answers lexically at once when the embedder is turned off, and drops its vectors on the tick", async () => {
+      const harness = await make();
+      await built(harness);
+      const bob = await token(harness, "bob");
+      expect(dense(await call(harness, bob, "kiwi_search", SWITCH_SEARCH))).toBe(true);
+      const old = harness.embedder;
+      const calls = old.calls;
+      await harness.redeploy(null);
+      const lexical = await call(harness, bob, "kiwi_search", SWITCH_SEARCH);
+      expect(lexical.isError).toBe(false);
+      expect(dense(lexical)).toBe(false);
+      expect(ids(lexical)).toContain("guide/a");
+      expect(JSON.stringify(lexical.json.warnings ?? [])).not.toContain("degraded");
+      const pointer = await reconciled(harness);
+      const info = await manifestInfo(harness, pointer.manifest);
+      expect(info.embedder).toBeNull();
+      expect(info.vectorsMissing).toBe(0);
+      const after = await call(harness, bob, "kiwi_search", SWITCH_SEARCH);
+      expect(dense(after)).toBe(false);
+      expect(ranked(after)).toEqual(ranked(lexical));
+      expect(old.calls).toBe(calls);
     });
 
     it("keeps knowledge gaps, one per query, and shows an admin only those it may read", async () => {

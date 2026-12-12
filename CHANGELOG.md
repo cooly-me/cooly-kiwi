@@ -21,6 +21,14 @@ before 1.0, a minor version may break compatibility, and its section says how to
 
 ### Fixed
 
+- **Changing the embedder of a running deployment takes effect without a commit.** The
+  reconcile tick compares the embedder the served snapshot was built with to the
+  deployment's (`KIWI_EMBEDDER` turned on, off or to another model) and backfills the
+  snapshot to it: vectors are written again from the segments, nothing compiles, and the same
+  commit is published again. Queries already used a snapshot's vectors only under the model
+  that made them, so turning the embedder off or changing its model answers lexically until
+  then, never mixing two models' vectors. The reranker keeps nothing in a snapshot and was not
+  affected. No step is needed to upgrade.
 - `kiwi bench --principals` is read: each principal must read its `must_see` ids and none of
   its `must_not_see`, no ranked or literal search answers it with a canary word of a section
   it may not read, and a literal search finds the canaries of sections it may read. A leak or

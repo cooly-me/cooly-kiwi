@@ -138,3 +138,38 @@ fn a_vector_of_the_wrong_size_is_refused() {
     .unwrap_err();
     assert!(err.to_string().contains("dimensions"), "{err}");
 }
+
+#[test]
+fn a_backfill_follows_the_embedder_on_off_and_to_another_model_as_a_fresh_build() {
+    let repo = corpus(EVERYTHING);
+    let mut store = Store::new(MergePolicy::default());
+    store.embedder = None;
+    store.build(&repo, "c1", "2026-12-01").unwrap();
+    assert_eq!(vectors(&store), 0);
+    // Each step backfills the served snapshot to the embedder a deployment has now, with no
+    // commit and no compile, and reaches the snapshot a fresh build under it makes.
+    for (step, spec) in [Some(embedder("m1")), Some(embedder("m2")), None]
+        .into_iter()
+        .enumerate()
+    {
+        let manifest = store.manifest.clone().unwrap();
+        let filled = backfill(&manifest, &store.blocks, spec.clone(), &HashVectors).unwrap();
+        assert_eq!(filled.manifest.commit, "c1");
+        assert_eq!(filled.report.vectors_missing, 0, "step {step}");
+        if let Some((_, bytes)) = filled.segment.clone() {
+            store.blocks.insert(bytes);
+        }
+        store.manifest = Some(filled.manifest);
+        let mut oracle = Store::new(MergePolicy::default());
+        oracle.embedder = spec.clone();
+        oracle.build(&repo, "c1", "2026-12-01").unwrap();
+        let (got, want) = (store.logical(), oracle.logical());
+        assert_eq!(got.embedder, want.embedder, "step {step}");
+        assert_eq!(got.vectors, want.vectors, "step {step}");
+        assert_eq!(
+            got.docs, want.docs,
+            "step {step}: no vector of another model is left"
+        );
+        assert_eq!(vectors(&store), if spec.is_some() { 8 } else { 0 }, "step {step}");
+    }
+}

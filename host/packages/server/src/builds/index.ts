@@ -188,8 +188,9 @@ export class BuildOrchestration {
 
   /**
    * The reconcile tick: a branch head that is not served is built (a lost signal, a failed
-   * build retried hourly), a served snapshot missing vectors is backfilled (once the AI gate
-   * lets backfills through), record memtables are flushed, shards behind their pointer are
+   * build retried hourly), a served snapshot missing vectors (once the AI gate lets backfills
+   * through) or built under another embedder than the deployment's is backfilled to the
+   * deployment's embedder, record memtables are flushed, shards behind their pointer are
    * activated, and the deployment's hooks run.
    * Answers the jobs it started.
    */
@@ -234,22 +235,25 @@ export class BuildOrchestration {
     if (governance !== null) {
       await context.coordinatorOf(context.corpus).notePublished(published, true);
     }
-    if (context.deps.embedder !== null) {
-      for (const corpus of corpora) {
-        const served = await context.coordinatorOf(corpus).head();
-        if (served === null) {
-          continue;
-        }
-        const info = engine.build.manifestInfo(await manifestBytes(context, served.manifest));
-        if (info.vectorsMissing > 0) {
-          const id = `backfill/${corpus}/${served.manifest}`;
-          const job = await this.#startOrRetry(JOB_KINDS.backfill, id, `${id}/${hour}`, {
-            corpus,
-          });
-          if (job !== null) {
-            started.push(job);
-          }
-        }
+    // A served snapshot built under another embedder than the deployment's now (one turned
+    // on, off or to another model) is backfilled to it, keyed by that embedder; one under
+    // the same embedder, only when it misses vectors.
+    for (const corpus of corpora) {
+      const served = await context.coordinatorOf(corpus).head();
+      if (served === null) {
+        continue;
+      }
+      const info = engine.build.manifestInfo(await manifestBytes(context, served.manifest));
+      const matches = context.embedderMatches(info.embedder);
+      if (matches && info.vectorsMissing === 0) {
+        continue;
+      }
+      const id = matches
+        ? `backfill/${corpus}/${served.manifest}`
+        : `backfill/${corpus}/${served.manifest}/${context.embedderKey()}`;
+      const job = await this.#startOrRetry(JOB_KINDS.backfill, id, `${id}/${hour}`, { corpus });
+      if (job !== null) {
+        started.push(job);
       }
     }
     // A shard serving an older generation than its pointer (an activation that never ran)

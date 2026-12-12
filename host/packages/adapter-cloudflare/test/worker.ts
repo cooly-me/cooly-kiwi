@@ -9,7 +9,13 @@ import buildModule from "@kiwi/engine-wasm/kiwi_build.wasm";
 import queryModule from "@kiwi/engine-wasm/kiwi_query.wasm";
 import { FakeShardEngineFactory, decodeFakeManifest } from "@kiwi/engine/testing";
 import { WasmShardEngines } from "@kiwi/engine-wasm";
-import type { Embedder, ShardEngine, ShardEngineContext, ShardEngineFactory } from "@kiwi/ports";
+import type {
+  Embedder,
+  ShardEngine,
+  ShardEngineContext,
+  ShardEngineFactory,
+  ShardPlugins,
+} from "@kiwi/ports";
 import { conformanceJobs } from "@kiwi/ports/conformance";
 import { ProbeEngineFactory } from "@kiwi/ports/testing";
 import {
@@ -44,21 +50,28 @@ export { AiGateDO, CorpusDO, JobIndexDO };
 export const buildState = {
   corpus: "default",
   github: new FakeGitHub(),
-  embedder: new FakeEmbedder(),
+  /** `null`: the deployment has no embedder. */
+  embedder: new FakeEmbedder() as FakeEmbedder | null,
   reranker: new FakeReranker(),
   /** Whether a read on one shard runs on its ShardDO (the default) or round by round. */
   onShard: true,
 };
 
-/** The embedder of the current test. */
+/**
+ * The embedder of the current test. A component made while it had one and used after it
+ * has none (a Durable Object made before) answers as an embedder that is down.
+ */
 const embedder: Embedder = {
   get model() {
-    return buildState.embedder.model;
+    return buildState.embedder?.model ?? "";
   },
   get dimensions() {
-    return buildState.embedder.dimensions;
+    return buildState.embedder?.dimensions ?? 0;
   },
-  embed: (texts: readonly string[]) => buildState.embedder.embed(texts),
+  embed: async (texts, options) =>
+    buildState.embedder === null
+      ? { status: "degraded", reason: "unavailable", retryAfterMs: null }
+      : buildState.embedder.embed(texts, options),
 };
 
 /** The components over the wasm modules, against the fake GitHub. */
@@ -72,7 +85,7 @@ export const buildComponents = (env: KiwiEnv) =>
     archiveThreshold: 3,
     rewriteBatch: 1,
     onShard: buildState.onShard,
-    embedder,
+    embedder: buildState.embedder === null ? null : embedder,
     reranker: {
       get model() {
         return buildState.reranker.model;
@@ -132,10 +145,31 @@ export const components = (env: KiwiEnv): WorkerComponents => {
   };
 };
 
+/**
+ * The plugins of the deployment the current test runs: made again once its embedder changed,
+ * as a deploy with another embedder starts every Durable Object again.
+ */
+function currentPlugins(env: KiwiEnv): ShardPlugins {
+  let made: { readonly embedder: FakeEmbedder | null; readonly plugins: ShardPlugins } | null =
+    null;
+  return {
+    begin(prefetch) {
+      if (made === null || made.embedder !== buildState.embedder) {
+        const plugins = buildComponents(env).shardPlugins;
+        if (plugins === undefined) {
+          throw new Error("the build components have no shard plugins");
+        }
+        made = { embedder: buildState.embedder, plugins };
+      }
+      return made.plugins.begin(prefetch);
+    },
+  };
+}
+
 export class ShardDO extends KiwiShardDO {
   constructor(ctx: DurableObjectState, env: KiwiEnv) {
     // A read on one shard runs here, with the build components' embedder and reranker.
-    super(ctx, env, components(env).shardEngines, buildComponents(env).shardPlugins);
+    super(ctx, env, components(env).shardEngines, currentPlugins(env));
   }
 }
 
