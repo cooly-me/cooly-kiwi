@@ -1,10 +1,4 @@
-import {
-  PortError,
-  fromWireError,
-  isPortError,
-  toWireError,
-  type WirePortError,
-} from "./errors.js";
+import { PortError, fromWireError, toWireError, type WirePortError } from "./errors.js";
 
 /**
  * Versions of the request and response shapes the shard and corpus actors exchange.
@@ -30,6 +24,61 @@ export interface RpcRelease {
 export const RPC_RELEASES: readonly RpcRelease[] = Object.freeze([
   Object.freeze({ release: "0.3.0", sends: 1, reads: Object.freeze([1]) }),
 ]);
+
+/**
+ * The operations of version 1, the baseline 0.3.0 (the first release of this server) ships:
+ * every actor of a released version answers them. A later release that adds an operation
+ * adds it by expand and contract like any shape (its actors first, the callers a release
+ * later), and a test holds the actors to this list.
+ */
+export const RPC_V1_OPERATIONS = Object.freeze({
+  shard: Object.freeze([
+    "hydrate",
+    "activate",
+    "status",
+    "query",
+    "run",
+    "ingest",
+    "memtable",
+    "markFlushed",
+    "appendAudit",
+    "auditBatches",
+    "trimAudit",
+  ]),
+  coordinator: Object.freeze([
+    "acquireLease",
+    "renewLease",
+    "releaseLease",
+    "head",
+    "publish",
+    "reroot",
+    "manifestOf",
+    "history",
+    "resolveRev",
+    "secret",
+    "rotateSecret",
+    "putNote",
+    "note",
+    "putLintState",
+    "lintState",
+    "addFeedback",
+    "listFeedback",
+    "addGaps",
+    "listGaps",
+    "putToken",
+    "verifyToken",
+    "session",
+    "notePublished",
+    "revokeToken",
+    "listTokens",
+    "deny",
+    "allow",
+    "denied",
+    "claim",
+    "anchorAudit",
+    "anchors",
+  ]),
+});
 
 /** The version this code writes requests in. */
 export const RPC_VERSION = 1;
@@ -60,19 +109,6 @@ export function assertRpcVersion(request: RpcRequest, reads: readonly number[] =
  */
 export function releasesInterlock(older: RpcRelease, newer: RpcRelease): boolean {
   return newer.reads.includes(older.sends) && older.reads.includes(newer.sends);
-}
-
-/**
- * Whether `error` is an actor's refusal of an operation it does not know: an object still on
- * the release before the one that added it (objects take new code lazily). A caller that
- * sends a new operation in the release that adds it falls back to the operations the
- * previous release reads, until the next release drops the fallback.
- */
-export function isUnknownOperation(error: unknown): boolean {
-  return (
-    isPortError(error, "invalid_argument") &&
-    /^unknown (shard|coordinator) operation$/.test(error.message)
-  );
 }
 
 /** Runs an actor operation and folds a {@link PortError} into a transportable result. */

@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { loadBuildModule, loadQueryModule } from "@kiwi/engine-wasm/node";
 import {
   CryptoRandom,
-  PortError,
   mintToken,
   type CorpusClient,
   type CorpusCoordinator,
@@ -51,16 +50,8 @@ const [module, queryModule] = await Promise.all([loadBuildModule(), loadQueryMod
 /** Operations of the audit chain, which a call's background anchoring and flush make. */
 const BACKGROUND = new Set(["anchorAudit", "anchors", "auditBatches", "trimAudit"]);
 
-/**
- * Counts every operation made through the clients `host` hands out, by `<corpus> <op>`; the
- * operations in `unknown` are refused as an object of the previous release refuses them.
- */
-function counting<C extends object>(
-  client: C,
-  name: string,
-  ops: string[],
-  unknown: ReadonlySet<string>,
-): C {
+/** Counts every operation made through the clients `host` hands out, by `<corpus> <op>`. */
+function counting<C extends object>(client: C, name: string, ops: string[]): C {
   return new Proxy(client, {
     get(target, property, receiver) {
       const value: unknown = Reflect.get(target, property, receiver);
@@ -69,10 +60,6 @@ function counting<C extends object>(
       }
       return (...args: unknown[]) => {
         ops.push(`${name} ${property}`);
-        if (unknown.has(property)) {
-          const kind = name.includes("/") ? "shard" : "coordinator";
-          return Promise.reject(new PortError("invalid_argument", `unknown ${kind} operation`));
-        }
         return (value as (...a: unknown[]) => unknown).apply(target, args);
       };
     },
@@ -92,8 +79,6 @@ async function harness(
     github?: FakeGitHub;
     corpus?: string;
     onShard?: boolean;
-    /** Operations the actors refuse as unknown, as objects of the previous release do. */
-    unknown?: readonly string[];
   } = {},
 ): Promise<Harness> {
   const corpus = options.corpus ?? uniqueName("corpus");
@@ -132,10 +117,8 @@ async function harness(
   const shards: ShardHost = node.host.shards;
   const corpusOf = coordinator.corpus.bind(coordinator);
   const shardOf = shards.shard.bind(shards);
-  const unknown = new Set(options.unknown ?? []);
-  coordinator.corpus = (name: string): CorpusClient => counting(corpusOf(name), name, ops, unknown);
-  shards.shard = (ref): ShardClient =>
-    counting(shardOf(ref), `${ref.corpus}/${ref.shard}`, ops, unknown);
+  coordinator.corpus = (name: string): CorpusClient => counting(corpusOf(name), name, ops);
+  shards.shard = (ref): ShardClient => counting(shardOf(ref), `${ref.corpus}/${ref.shard}`, ops);
   return {
     corpus,
     github,
@@ -283,31 +266,6 @@ describe("request cost", () => {
         tool,
       ).toBe(false);
       expect(here.text, tool).toBe(there.text);
-    }
-  });
-
-  it("answers through objects of the previous release, which know no session or run", async () => {
-    const github = new FakeGitHub();
-    const corpus = uniqueName("corpus");
-    const current = await harness({ KIWI_SHARDS: "1" }, { github, corpus });
-    const previous = await harness(
-      { KIWI_SHARDS: "1" },
-      { github, corpus, onShard: true, unknown: ["session", "run", "notePublished"] },
-    );
-    const sha = github.commit("main", { ...governanceOf(current), ...BUILD_DOCS });
-    expect((await push(current, sha)).state).toBe("succeeded");
-    // A build's own publish of the primary corpus asks nothing new of the coordinator.
-    expect((await push(previous, sha)).state).toBe("succeeded");
-    const [a, b] = await Promise.all([token(current), token(previous)]);
-    for (const [tool, args] of [
-      ["kiwi_search", { queries: ["visible text", "guide"] }],
-      ["kiwi_read", { ids: ["A-1"] }],
-    ] as const) {
-      const here = await call(current, a, tool, args);
-      const there = await call(previous, b, tool, args);
-      expect(there.text, tool).toBe(here.text);
-      expect(there.foreground, tool).toContain(`${corpus} head`);
-      expect(there.foreground, tool).toContain(`${corpus} verifyToken`);
     }
   });
 

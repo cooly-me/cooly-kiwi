@@ -21,7 +21,6 @@ import {
 import {
   errorMessage,
   fromUtf8,
-  isUnknownOperation,
   parseToken,
   utf8,
   type JsonValue,
@@ -245,23 +244,9 @@ export class KiwiServer {
   async #session(request: Request): Promise<RequestSession> {
     const bearer = /^Bearer[\t ]+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
     const parsed = bearer === undefined ? null : parseToken(bearer);
-    const coordinator = this.runtime.coordinator;
-    let session: Session;
-    try {
-      session = await coordinator.session(
-        parsed === null ? null : { id: parsed.id, secretHash: parsed.secretHash },
-      );
-    } catch (error) {
-      if (!isUnknownOperation(error)) {
-        throw error;
-      }
-      // A coordinator still on 0.3.0-rc.1 (objects take new code lazily): the calls it reads.
-      const [pointer, token] = await Promise.all([
-        coordinator.head(),
-        parsed === null ? null : coordinator.verifyToken(parsed.id, parsed.secretHash),
-      ]);
-      session = { pointer, token, denied: null, published: null };
-    }
+    const session = await this.runtime.coordinator.session(
+      parsed === null ? null : { id: parsed.id, secretHash: parsed.secretHash },
+    );
     return { bearer: parsed === null ? null : (bearer ?? null), session };
   }
 

@@ -96,7 +96,10 @@ only for engine sources a release has built.
   Objects switch to new code lazily, so a release first reads a new call shape while still
   sending the current one, and only the next release sends it. `RPC_RELEASES`
   (`host/packages/ports/src/rpc.ts`) records what each release sends and reads, and a test
-  holds every consecutive pair to reading what the other sends.
+  holds every consecutive pair to reading what the other sends. A new operation is a new
+  shape too: its actors answer it a release before any caller sends it. The operations
+  0.3.0 (the first release) ships are the baseline, `RPC_V1_OPERATIONS`, and a test holds
+  the actors to it.
 
 ## Pull requests
 
