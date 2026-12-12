@@ -426,7 +426,7 @@
               height="624"
               loading="lazy"
               decoding="async"
-              alt="The retrieval cascade inside the caller's view, in rounds over the shards: exact keys, query embeddings, phase 1 statistics and dense candidates, phase 2 BM25F and int8 rescoring with the graph neighbours, fusion, an adaptive rerank, the budget cut."
+              alt="The retrieval cascade inside the caller's view, in rounds over the shards: exact keys, query embeddings, phase 1 statistics and dense candidates, phase 2 BM25F and int8 rescoring with the graph neighbours, fusion in two levels (each query's own tiers, then the queries), an adaptive rerank, the budget cut."
             />
             <img
               class="on-dark"
@@ -435,7 +435,7 @@
               height="624"
               loading="lazy"
               decoding="async"
-              alt="The retrieval cascade inside the caller's view, in rounds over the shards: exact keys, query embeddings, phase 1 statistics and dense candidates, phase 2 BM25F and int8 rescoring with the graph neighbours, fusion, an adaptive rerank, the budget cut."
+              alt="The retrieval cascade inside the caller's view, in rounds over the shards: exact keys, query embeddings, phase 1 statistics and dense candidates, phase 2 BM25F and int8 rescoring with the graph neighbours, fusion in two levels (each query's own tiers, then the queries), an adaptive rerank, the budget cut."
             />
           </div>
           <p class="pan-hint">Scroll sideways to see the whole diagram.</p>
@@ -506,7 +506,7 @@
 
       <section class="wrap band" aria-labelledby="start">
         <div class="intro">
-          <h2 id="start">Start in four steps.</h2>
+          <h2 id="start">Start in five steps.</h2>
           <p>
             The <a href="https://github.com/cooly-me/kiwi-template#start">template's README</a>
             covers each step in full.
@@ -555,8 +555,29 @@
           </li>
           <li>
             <p>
-              Deploy Kiwi, install the Cooly Kiwi app on your repository, then connect the two from
-              a clone of your deployment.
+              Try it on your machine: Claude Code reads this repository through Kiwi, with no deploy
+              and no GitHub App.
+            </p>
+            <div class="term">
+              <div class="term-head">
+                <span>Claude Code</span>
+                <button
+                  class="copy"
+                  type="button"
+                  data-copy='claude mcp add kiwi-local -- npx -y https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz serve --stdio --corpus "$PWD" --principal "$(gh api user --jq .login)"'
+                  data-done="Copied"
+                  data-select="Select to copy"
+                >
+                  Copy
+                </button>
+              </div>
+              <pre><span class="p">$ </span>claude mcp add kiwi-local -- npx -y https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz serve --stdio --corpus "$PWD" --principal "$(gh api user --jq .login)"</pre>
+            </div>
+          </li>
+          <li>
+            <p>
+              Deploy Kiwi for your team, install the Cooly Kiwi app on your repository, then connect
+              the two from a clone of your deployment.
             </p>
             <div class="step-links">
               <a
@@ -586,7 +607,7 @@
             </div>
           </li>
           <li>
-            <p>Add Kiwi to your agent, then run <code>/mcp</code> and sign in with GitHub.</p>
+            <p>Connect your agent, then run <code>/mcp</code> and sign in with GitHub.</p>
             <div class="term">
               <div class="term-head">
                 <span>Claude Code</span>

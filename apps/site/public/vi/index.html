@@ -425,7 +425,7 @@
               height="624"
               loading="lazy"
               decoding="async"
-              alt="Chuỗi truy xuất chạy trong phạm vi đọc của người gọi, theo từng vòng qua các shard: khớp khoá chính xác, embedding câu hỏi, pha 1 với thống kê và ứng viên dense, pha 2 với BM25F, chấm lại int8 và các nút lân cận trong đồ thị, hợp nhất, rerank thích ứng, rồi cắt theo giới hạn token. Chữ trong sơ đồ bằng tiếng Anh."
+              alt="Chuỗi truy xuất chạy trong phạm vi đọc của người gọi, theo từng vòng qua các shard: khớp khoá chính xác, embedding câu hỏi, pha 1 với thống kê và ứng viên dense, pha 2 với BM25F, chấm lại int8 và các nút lân cận trong đồ thị, hợp nhất hai tầng (các tầng của từng câu hỏi, rồi giữa các câu hỏi), rerank thích ứng, rồi cắt theo giới hạn token. Chữ trong sơ đồ bằng tiếng Anh."
             />
             <img
               class="on-dark"
@@ -434,7 +434,7 @@
               height="624"
               loading="lazy"
               decoding="async"
-              alt="Chuỗi truy xuất chạy trong phạm vi đọc của người gọi, theo từng vòng qua các shard: khớp khoá chính xác, embedding câu hỏi, pha 1 với thống kê và ứng viên dense, pha 2 với BM25F, chấm lại int8 và các nút lân cận trong đồ thị, hợp nhất, rerank thích ứng, rồi cắt theo giới hạn token. Chữ trong sơ đồ bằng tiếng Anh."
+              alt="Chuỗi truy xuất chạy trong phạm vi đọc của người gọi, theo từng vòng qua các shard: khớp khoá chính xác, embedding câu hỏi, pha 1 với thống kê và ứng viên dense, pha 2 với BM25F, chấm lại int8 và các nút lân cận trong đồ thị, hợp nhất hai tầng (các tầng của từng câu hỏi, rồi giữa các câu hỏi), rerank thích ứng, rồi cắt theo giới hạn token. Chữ trong sơ đồ bằng tiếng Anh."
             />
           </div>
           <p class="pan-hint">Vuốt ngang để xem hết sơ đồ.</p>
@@ -505,7 +505,7 @@
 
       <section class="wrap band" aria-labelledby="start">
         <div class="intro">
-          <h2 id="start">Bắt đầu trong bốn bước.</h2>
+          <h2 id="start">Bắt đầu trong năm bước.</h2>
           <p>
             Chi tiết từng bước có trong
             <a href="https://github.com/cooly-me/kiwi-template#start">README của template</a>.
@@ -554,8 +554,28 @@
           </li>
           <li>
             <p>
-              Deploy Kiwi, cài app Cooly Kiwi vào repo kho tri thức, rồi nối hai bên từ bản clone
-              của repo deploy.
+              Dùng thử trên máy: Claude Code đọc repo này qua Kiwi, không cần deploy hay GitHub App.
+            </p>
+            <div class="term">
+              <div class="term-head">
+                <span>Claude Code</span>
+                <button
+                  class="copy"
+                  type="button"
+                  data-copy='claude mcp add kiwi-local -- npx -y https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz serve --stdio --corpus "$PWD" --principal "$(gh api user --jq .login)"'
+                  data-done="Đã sao chép"
+                  data-select="Hãy bôi đen để sao chép"
+                >
+                  Sao chép
+                </button>
+              </div>
+              <pre><span class="p">$ </span>claude mcp add kiwi-local -- npx -y https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz serve --stdio --corpus "$PWD" --principal "$(gh api user --jq .login)"</pre>
+            </div>
+          </li>
+          <li>
+            <p>
+              Deploy Kiwi cho team, cài app Cooly Kiwi vào repo kho tri thức, rồi nối hai bên từ bản
+              clone của repo deploy.
             </p>
             <div class="step-links">
               <a
@@ -585,7 +605,7 @@
             </div>
           </li>
           <li>
-            <p>Thêm Kiwi vào agent, rồi chạy <code>/mcp</code> và đăng nhập bằng GitHub.</p>
+            <p>Kết nối agent, rồi chạy <code>/mcp</code> và đăng nhập bằng GitHub.</p>
             <div class="term">
               <div class="term-head">
                 <span>Claude Code</span>
