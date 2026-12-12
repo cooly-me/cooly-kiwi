@@ -2,6 +2,13 @@ import type { ForgeCredentials, InstallationToken } from "@kiwi/connect-client";
 import { NonRetryableError, gitBlobId, type Clock } from "@kiwi/ports";
 import { z } from "zod";
 import { extractArchive, type ArchiveFile } from "./archive.js";
+import {
+  DOCUMENT_MAX_BYTES,
+  type Commit,
+  type Comparison,
+  type RepositorySource,
+  type TreeEntry,
+} from "./source.js";
 
 /**
  * The knowledge repository on GitHub, through the REST API with installation tokens: what
@@ -40,28 +47,6 @@ export class ForgeError extends Error {
   get retryable(): boolean {
     return this.status === 0 || this.status === 429 || this.status >= 500 || this.status === 403;
   }
-}
-
-export interface TreeEntry {
-  readonly path: string;
-  readonly sha: string;
-  readonly type: "blob" | "tree" | "commit";
-  readonly mode: string;
-}
-
-export interface Commit {
-  readonly sha: string;
-  readonly tree: string;
-  readonly parents: readonly string[];
-}
-
-export type CompareStatus = "ahead" | "behind" | "identical" | "diverged";
-
-export interface Comparison {
-  readonly status: CompareStatus;
-  /** The commits from `base` (excluded) to `head`, oldest first (GitHub lists at most 250). */
-  readonly commits: readonly string[];
-  readonly files: readonly string[];
 }
 
 export interface PullRequest {
@@ -134,7 +119,6 @@ const pullSchema = z.object({
 });
 const shaSchema = z.object({ sha: z.string() });
 
-const BLOB_MAX = 1024 * 1024;
 /** The longest wait for a rate limit the client sits out itself; past it the job retries. */
 export const RATE_LIMIT_WAIT_MAX_MS = 60_000;
 const RATE_LIMIT_ATTEMPTS = 4;
@@ -165,7 +149,7 @@ function toBase64(bytes: Uint8Array): string {
 }
 
 /** A client of the knowledge repository for one invocation; it keeps its token until near expiry. */
-export class ForgeClient {
+export class ForgeClient implements RepositorySource {
   readonly repository: RepositoryName;
   readonly #credentials: ForgeCredentials;
   readonly #fetch: typeof globalThis.fetch;
@@ -343,7 +327,7 @@ export class ForgeClient {
       throw new ForgeError(`blob ${sha} came as ${blob.encoding}`, 502);
     }
     const bytes = fromBase64(blob.content);
-    if (bytes.byteLength > BLOB_MAX * 10) {
+    if (bytes.byteLength > DOCUMENT_MAX_BYTES) {
       throw new NonRetryableError(`blob ${sha} is larger than a document may be`);
     }
     // The bytes are the blob's only when they hash to its id; anything else is retried.

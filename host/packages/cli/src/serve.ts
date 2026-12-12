@@ -7,10 +7,15 @@ export const SERVE_HELP = `kiwi serve: run a Kiwi deployment on Node, in this pr
 
   kiwi serve [--env-file <path>] [--port 8787] [--host 127.0.0.1]
   kiwi serve [--env-file <path>] --stdio --principal <id> [--client cli]
+  kiwi serve --stdio --corpus <dir> --principal <id>
 
 Serves HTTP behind your TLS proxy, or one person's MCP session over stdio. The deployment
 is configured by the environment; --env-file adds the variables of a file (those already in
-the environment win). docs/configuration.md lists every variable.`;
+the environment win). docs/configuration.md lists every variable.
+
+--corpus <dir> serves a local Git repository with no GitHub and no other configuration: its
+checked-out commit is built on start and again whenever it changes, with its data in
+<dir>/.kiwi/build/serve. Proposals, PR checks and GitHub sign-in are off.`;
 
 /** What `kiwi serve` runs: the Node adapter's entry, given its arguments and environment. */
 export type NodeRunner = (

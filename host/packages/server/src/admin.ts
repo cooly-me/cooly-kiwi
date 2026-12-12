@@ -212,9 +212,13 @@ async function status(context: CallContext): Promise<CallOutcome> {
         forge.kind === "none"
           ? { kind: "none" }
           : { kind: forge.kind, installation: forge.installationId },
+      source:
+        runtime.config.source === null
+          ? { kind: "forge", repository: runtime.config.repository, branch: runtime.config.branch }
+          : { kind: "local", path: runtime.config.source },
       signin: settings?.signin.provider ?? null,
       features: {
-        proposals: runtime.deps.components.proposals !== null,
+        proposals: runtime.deps.components.proposals !== null && forge.kind !== "none",
         ingest: runtime.deps.components.ingest !== null,
         builds: runtime.deps.components.signals !== null,
       },

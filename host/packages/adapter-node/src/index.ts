@@ -38,6 +38,7 @@ import { IntervalScheduler, NodeEventBus, NodeJobRunner } from "./workers.js";
 export * from "./actors.js";
 export * from "./blob-fs.js";
 export * from "./blob-s3.js";
+export * from "./git-source.js";
 export * from "./platform.js";
 export * from "./public-fetch.js";
 export * from "./serve.js";

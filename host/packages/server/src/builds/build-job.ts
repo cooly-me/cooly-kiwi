@@ -29,8 +29,9 @@ import {
  * retry after a lost race adds a suffix), one writer per corpus under the coordinator's
  * lease.
  *
- * 1. `plan`: the commit's tree from GitHub (walked by subtree when truncated), its governance
- *    files, and the engine's plan against the served manifest;
+ * 1. `plan`: the commit's tree from the repository source (GitHub, walked by subtree when
+ *    truncated, or a local repository), its governance files, and the engine's plan against
+ *    the served manifest;
  * 2. `compile-<n>`: each planned document is looked up in the compile cache by its compile
  *    key; only misses are fetched and compiled;
  * 3. `embed`: the passages of compiled documents the embedder's policy lets it read, through
@@ -81,20 +82,20 @@ export const GOVERNANCE_FILES = Object.freeze([
   "KIWIOWNERS",
 ]);
 
-/** A tree read from GitHub: every blob, and the governance files' text. */
+/** A commit's tree from the repository source: every blob, and the governance files' text. */
 export async function readTree(
   context: BuildContext,
   commit: string,
 ): Promise<{ tree: [string, string][]; governance: Record<string, string> }> {
-  const forge = await context.forge();
-  const entries = await forge.tree((await forge.commit(commit)).tree);
+  const source = await context.source();
+  const entries = await source.tree((await source.commit(commit)).tree);
   const tree: [string, string][] = entries
     .filter((entry) => entry.type === "blob")
     .map((entry) => [entry.path, entry.sha]);
   const governance: Record<string, string> = {};
   for (const [path, sha] of tree) {
     if (GOVERNANCE_FILES.includes(path)) {
-      governance[path] = fromUtf8(await forge.blob(sha));
+      governance[path] = fromUtf8(await source.blob(sha));
     }
   }
   return { tree, governance };
@@ -131,11 +132,11 @@ export async function compileMissing(
     }
     await blobs.put(BLOB_LAYOUT.compiled(entry.key), doc, { ifAbsent: true });
   };
-  const forge = await context.forge();
+  const source = await context.source();
   let pending = missing;
   if (options.archive !== undefined && missing.length >= options.archive.threshold) {
     const wanted = new Map(missing.map((entry) => [entry.path, entry]));
-    for await (const file of forge.archive(options.archive.commit, (path) => wanted.has(path))) {
+    for await (const file of source.archive(options.archive.commit, (path) => wanted.has(path))) {
       options.beat?.check();
       const entry = wanted.get(file.path);
       // A file is the one the tree names only when its Git blob id is; one that is not is
@@ -149,7 +150,7 @@ export async function compileMissing(
   }
   for (const entry of pending) {
     options.beat?.check();
-    await compileOne(entry, await forge.blob(entry.blob));
+    await compileOne(entry, await source.blob(entry.blob));
   }
   return [entries.length - missing.length, missing.length];
 }

@@ -20,9 +20,21 @@ of your own. Every variable, secret and command named here is in
 
 - **A knowledge repository on GitHub**: Markdown documents and the governance files
   `KIWIOWNERS`, `.kiwi/kiwi.toml`, `.kiwi/policy.cedar` (with `.kiwi/policy.tests.yaml`) and
-  `.kiwi/principals.yaml`. The [`kiwi-author`](../skills/kiwi-author/SKILL.md) skill sets them
-  up, and [`fixtures/acme-kb`](../fixtures/acme-kb) is a complete example. Check the
-  repository before the first push:
+  `.kiwi/principals.yaml`. Start from the template, which has all five, a few starter
+  documents and a workflow that runs `kiwi check` on every pull request:
+
+  ```sh
+  gh repo create my-kb --private --template cooly-me/kiwi-template --clone
+  ```
+
+  Its [README](https://github.com/cooly-me/kiwi-template#start) puts you in `principals.yaml`
+  and protects `main` in two commands, and Claude Code can read it on your machine before
+  anything is deployed ([Serve a local repository](#serve-a-local-repository)).
+
+  To write the files yourself instead, [configuration.md](configuration.md#files-of-a-corpus)
+  describes each one, the [`kiwi-author`](../skills/kiwi-author/SKILL.md) skill sets them up,
+  and [`fixtures/acme-kb`](../fixtures/acme-kb) is a complete example, a fictional marketplace.
+  Check the repository before the first push:
 
   ```sh
   kiwi check /path/to/kb    # it compiles, ids are unique, no lint errors, the policy tests pass
@@ -32,7 +44,8 @@ of your own. Every variable, secret and command named here is in
   errors; `kiwi check` in the repository's own CI fails on any lint error.
 
 - **People in `principals.yaml`**: each person who signs in has `sso: true` and their GitHub
-  numeric user id (`github`) or verified e-mails; list at least one person under `admins`.
+  numeric user id (`github`, which `gh api user --jq .id` prints) or verified e-mails; list
+  at least one person under `admins`.
 
 - **Branch protection on `main`** (or the branch you serve): require pull requests, so the
   only way knowledge changes is a reviewed pull request, whoever or whatever opened it.
@@ -361,12 +374,47 @@ node dist/kiwi-node.mjs --port 8787 --host 127.0.0.1    # HTTP, the defaults
 node dist/kiwi-node.mjs --stdio --principal alice       # one person's MCP session over stdio
 kiwi serve --env-file kiwi.env [--port 8787] [--host 127.0.0.1]
 kiwi serve --env-file kiwi.env --stdio --principal alice
+kiwi serve --stdio --corpus ~/my-kb --principal alice    # a local repository, no GitHub
 ```
 
 Over stdio, the person is the one `--principal` names and the client is `--client` (default
 `cli`): a client listed in `principals.yaml` gets its grant, any other the `default_client`
 grant. Whoever starts the process chooses the principal, so stdio is for a person's own
 machine, never a shared service.
+
+A session opened before the first snapshot answers `initialize` and lists its tools; each
+tool call is refused with the typed error `no_snapshot` (the tool result's
+`structuredContent.error`), which says where the first snapshot comes from, until one is
+served, and the same session then reads it. Every call reads the snapshot served at that
+moment, so a session follows each new commit. Its tool list lists `kiwi_admin` while the
+principal administers through the session's client, as over HTTP; when a new snapshot
+changes that, the client is sent `notifications/tools/list_changed`.
+
+### Serve a local repository
+
+`--corpus <dir>` serves a local Git repository with no GitHub, no App and no environment file:
+the quickest way to try a knowledge base, on your own machine.
+
+```sh
+kiwi serve --stdio --corpus ~/my-kb --principal <your-login>
+```
+
+The server builds the commit checked out in `<dir>` when it starts and again whenever it
+changes; uncommitted edits are not served until you commit them. Its data goes in
+`<dir>/.kiwi/build/serve` (ignore `.kiwi/build/` in Git), and its origin is
+`http://localhost:<port>`. There is no forge, so `kiwi_propose`, pull-request checks and
+GitHub sign-in are off, and it says so. `KIWI_SOURCE` (an absolute path) does the same from
+the environment, and `KIWI_FORGE` must then be `none`.
+
+To give Claude Code the knowledge base this way, from the repository's directory:
+
+```sh
+claude mcp add kiwi-local -- npx -y https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz \
+  serve --stdio --corpus "$PWD" --principal "$(gh api user --jq .login)"
+```
+
+A local session's channel is `stdio`, so it reads what the policy grants a principal over
+`stdio` (the template's policy keeps restricted sections from it).
 
 Put the HTTP listener behind a reverse proxy that terminates TLS for `KIWI_ORIGIN` (Caddy,
 nginx, a load balancer) and rate-limits it. `KIWI_ORIGIN` must be https on the default port for
