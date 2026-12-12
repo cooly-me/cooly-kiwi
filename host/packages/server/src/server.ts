@@ -445,6 +445,13 @@ export class KiwiServer {
     // A Kiwi token carries its scopes in its props; an OAuth token's are the grant's.
     const token = tokenPropsSchema.safeParse(ctx.props);
     const grant = grantPropsSchema.safeParse(ctx.props);
+    // A grant past its end (`grant_days` lowered below its age) is refused at once, not
+    // when its access token expires; the client's refresh then ends it.
+    if (grant.success && grantEnd(grant.data, snapshot.settings) <= this.#deps.clock.now()) {
+      return json({ error: "invalid_token", reason: "grant_ended" }, 401, {
+        "www-authenticate": `Bearer error="invalid_token", error_description="the sign-in has ended"`,
+      });
+    }
     let caller: Caller;
     try {
       caller = await trace.telemetry.span("kiwi.caller", {}, () =>

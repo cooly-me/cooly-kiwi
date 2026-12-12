@@ -241,6 +241,9 @@ export async function resolveCaller(
       }
     } else if (token.data.tokenKind !== "personal") {
       throw new CallerRefused("bad_credential");
+    } else if (!principal.sso) {
+      // A person's token stands for their sign-in: it stops when they may no longer sign in.
+      throw new CallerRefused("not_allowed_to_sign_in");
     }
     const stamp = tokenClient(token.data.scopes);
     const client =

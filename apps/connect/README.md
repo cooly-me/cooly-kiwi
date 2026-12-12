@@ -68,7 +68,10 @@ Every error is JSON, `{ "error": <code>, "message": <text> }`. The codes are `in
   deployment's state and to the PKCE verifier, which only the person's session holds. A stolen
   callback URL is useless without that session.
 - Connect also uses PKCE of its own with GitHub. It reads the identity with the GitHub user
-  token and never stores it; the token expires on its own (eight hours). It is not revoked:
+  token and never stores it. With the App's "Expire user authorization tokens" setting on
+  (it is for Cooly Kiwi, and an App that runs Connect keeps it on), the token expires on its
+  own after eight hours; without it, it lasts until the person revokes the App. It is not
+  revoked here:
   revoking a person's last token of the App ends their authorization, and GitHub would ask
   them to authorize the App on every sign-in. A registration's device-flow token is revoked
   once the registration is checked.

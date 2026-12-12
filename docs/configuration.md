@@ -390,6 +390,12 @@ RPC through the `KiwiIngest` entrypoint, naming a principal of `principals.yaml`
     with `kind: agent`, bounded by the admin who issues it: scopes within the admin's but
     never `kiwi:admin`, a listed client (the one the admin names, else the admin's own), 1 to
     `[tokens] agent_max_days` days (90 by default) and never past the admin's credential.
+    Once issued, it does not depend on its issuer: it outlives the admin's role and sign-in,
+    and stops at its expiry, when it is revoked or denied, or when its agent, the agent's
+    `owner` or its client leaves `principals.yaml`.
+  - Every use re-checks a token against the served `principals.yaml`: a person's token stops
+    once its person is gone or no longer has `sso: true`, and any token once its client is no
+    longer listed.
 
 | Scope | Grants |
 | --- | --- |

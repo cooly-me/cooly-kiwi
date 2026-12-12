@@ -536,6 +536,31 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
         expect(((await ended.json()) as { error: string }).error).toBe("invalid_grant");
       });
 
+      it("refuses a grant at once when grant_days is lowered below its age", async () => {
+        const harness = await ready();
+        if (harness.advance === null) {
+          return;
+        }
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const tokens = await signIn(harness, CIMD);
+        await harness.advance(25 * 3_600_000);
+        const refreshed = await refresh(harness, CIMD, tokens.refresh_token ?? "");
+        expect(refreshed.status).toBe(200);
+        const fresh = (await refreshed.json()) as Tokens;
+        const status = () =>
+          rpc((r) => harness.fetch(r), harness.origin, fresh.access_token, "tools/list").then(
+            (answer) => answer.status,
+          );
+        expect(await status()).toBe(200);
+        // A day is shorter than this grant's age: its access token stops working now.
+        await harness.publish(fakeCommit("c2"), {
+          ...SUITE_FILES,
+          ".kiwi/kiwi.toml": `${SUITE_TOML}\n[signin]\ngrant_days = 1\n`,
+        });
+        expect(await status()).toBe(401);
+        expect((await refresh(harness, CIMD, fresh.refresh_token ?? "")).status).toBe(400);
+      });
+
       it("binds tokens to this deployment's resource", async () => {
         const harness = await ready();
         harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
@@ -737,6 +762,29 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
           signin: "github",
           telemetry: { webhooks: [{ name: "siem", paused: false }] },
         });
+      });
+
+      it("stops a person's token once they may no longer sign in", async () => {
+        const harness = await ready();
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const session = await signIn(harness, CIMD);
+        const issued = await tool(harness, session.access_token, "kiwi_token", {
+          action: "issue",
+          scopes: ["kiwi:read"],
+          expires_in_days: 7,
+        });
+        const token = String(issued.json?.token);
+        const status = () =>
+          rpc((r) => harness.fetch(r), harness.origin, token, "tools/list").then((a) => a.status);
+        expect(await status()).toBe(200);
+        await harness.publish(fakeCommit("c2"), {
+          ...SUITE_FILES,
+          ".kiwi/principals.yaml": SUITE_PRINCIPALS.replace(
+            "    name: Alice\n    groups: [finance]\n    sso: true",
+            "    name: Alice\n    groups: [finance]\n    sso: false",
+          ),
+        });
+        expect(await status()).toBe(403);
       });
 
       it("stops accepting a token once it expires", async () => {

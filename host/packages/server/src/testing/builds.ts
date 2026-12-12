@@ -97,8 +97,8 @@ export const BUILD_GOVERNANCE = Object.freeze({
     'permit (principal, action == Kiwi::Action::"read", resource) when { context.client == "plugin" && resource.label == "internal" };\n',
   ".kiwi/principals.yaml":
     "principals:\n" +
-    "  - id: alice\n    name: Alice\n    groups: [staff, finance]\n" +
-    "  - id: bob\n    name: Bob\n    groups: [staff]\n" +
+    "  - id: alice\n    name: Alice\n    groups: [staff, finance]\n    sso: true\n" +
+    "  - id: bob\n    name: Bob\n    groups: [staff]\n    sso: true\n" +
     "  - id: ingest-bot\n    kind: agent\n    owner: alice\n    groups: [staff]\n" +
     "clients:\n  - id: cli\n",
   ".kiwi/kiwi.toml": '[records.tickets]\nprefixes = ["tickets/"]\nmax_rows = 3\n',

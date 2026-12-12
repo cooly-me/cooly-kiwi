@@ -631,8 +631,8 @@ export class ConnectDO extends DurableObject<Env> {
           : "server_error",
       );
     }
-    // The user token is read once here and never kept; it expires on its own (GitHub gives
-    // a GitHub App's user tokens eight hours). It is not revoked: revoking the person's last
+    // The user token is read once here and never kept; with the App's user-token expiration
+    // on (as for Cooly Kiwi), GitHub ends it after eight hours. It is not revoked: revoking the person's last
     // token of the App ends their authorization, and GitHub would ask them to authorize the
     // App again on every sign-in.
     let identity: { githubId: number; login: string; email: string };
