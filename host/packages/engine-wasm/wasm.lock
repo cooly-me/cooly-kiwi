@@ -1,11 +1,11 @@
 {
-  "version": "0.3.1",
-  "sources": "e08f2b9fd278f06d6acd66d68cea877725be53838df8994b7538aa64710ece83",
+  "version": "0.3.2",
+  "sources": "1735eb1c15e4d29e3f507034ab5145fbbef278605d5ad18cf0c4955459d7d0c0",
   "files": {
-    "kiwi_build.wasm": "234ed319f07cab68face45eec65e7cd0b42ee937cb582ef15f93a071bc593d70",
+    "kiwi_build.wasm": "bd452c0efcba7ec3b0253d96c4a3bda390a0b6ebbbaa905e4e59afac11d1877e",
     "kiwi_build.js": "5308db4faf7022d35c883f0c7439430009f36eda87e7823d3e72b3a9c5540cac",
     "kiwi_build.d.ts": "53441288ae7e93a77f27930849e7e3dac6488ebd177eb8f6bf2eadd50cc724a0",
-    "kiwi_query.wasm": "c8fa15a80917f38ad16bf116652b51a7c543318f5d0cb48f3e344dea82f43835",
+    "kiwi_query.wasm": "55f8b98066063cfe54d29f5273d5fddcd2156cae498f803971b5a3b3d6d2a3df",
     "kiwi_query.js": "0bc985bd6d1be003d9ffba8c142ec19e74f1a68a39cbcebc13f3fdec0b8be90a",
     "kiwi_query.d.ts": "c74f356ed90bad2ff513eae4a1efaafd86d519d28b995e888dde75a610e86e55"
   }
