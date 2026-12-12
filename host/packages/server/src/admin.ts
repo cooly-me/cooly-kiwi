@@ -5,6 +5,7 @@ import {
   type JsonValue,
   type TokenKind,
   type TokenRecord,
+  type TokenReuse,
   type TokenRotation,
 } from "@kiwi/ports";
 import { ToolRefusal, type CallContext, type CallOutcome } from "./mcp/calls.js";
@@ -61,7 +62,10 @@ function issuingCredential(caller: Caller): string | null {
 
 /**
  * Mints a token stamped with `client` (a listed client's id, or `null` for none), living
- * `days` days but never past `until`. An agent's token records the caller as its issuer.
+ * `days` days but never past `until`. An agent's token records the caller as its issuer,
+ * which is what lets it outlive the caller's credential; `unrecorded` is the bound it keeps
+ * instead where the coordinator does not record issuers yet (an older object while a
+ * deployment switches over), so nothing escapes both.
  */
 async function issue(
   context: CallContext,
@@ -71,6 +75,7 @@ async function issue(
   days: number,
   client: string | null,
   until: number | null,
+  unrecorded: number | null = null,
 ): Promise<CallOutcome> {
   const { runtime } = context;
   const now = runtime.deps.clock.now();
@@ -99,6 +104,14 @@ async function issue(
     expiresAt,
     ...(issuer === null ? {} : { issuer, issuedVia: issuingCredential(context.caller) }),
   });
+  if (issuer !== null && unrecorded !== null && expiresAt > unrecorded + 60_000) {
+    // An older coordinator answers a token without the `issuer` field at all.
+    const stored = (await runtime.coordinator.listTokens(owner)).find((t) => t.id === minted.id);
+    if (stored !== undefined && !("issuer" in stored)) {
+      await runtime.coordinator.revokeToken(minted.id);
+      return issue(context, owner, kind, scopes, days, client, unrecorded);
+    }
+  }
   return {
     answer: {
       id: minted.id,
@@ -201,6 +214,7 @@ async function rotate(context: CallContext): Promise<CallOutcome> {
       await runtime.emit("kiwi.token.rotated", {
         id: token.id,
         replaces: replaced.id,
+        superseded: rotation.superseded ?? null,
         owner: token.owner,
         issuer: token.issuer ?? null,
         adopted_issuer: caller.issuer === null,
@@ -225,13 +239,7 @@ async function rotate(context: CallContext): Promise<CallOutcome> {
       };
     }
     case "reused":
-      await runtime.emit("kiwi.token.reused", {
-        token: rotation.reuse.token,
-        owner: rotation.reuse.owner,
-        family: rotation.reuse.family,
-        revoked: [...rotation.reuse.revoked],
-        suspected: "theft",
-      });
+      await auditReuse(context.runtime, "kiwi.token.reused", rotation.reuse);
       throw new ToolRefusal(
         "token_reused",
         "This token was rotated already and its successor is in use: it and every token rotated from it are revoked as a suspected theft. An admin issues a new one.",
@@ -249,6 +257,54 @@ async function rotate(context: CallContext): Promise<CallOutcome> {
           )
         : new ToolRefusal("not_rotatable", "This token cannot rotate: it has stopped.");
   }
+}
+
+/**
+ * Audits a suspected theft of an agent token: a rotated token rotated again once its chain
+ * went on (`kiwi.token.reused`), or a superseded token presented
+ * (`kiwi.token.superseded_presented`). Its family is revoked already.
+ */
+export async function auditReuse(
+  runtime: CallContext["runtime"],
+  type: "kiwi.token.reused" | "kiwi.token.superseded_presented",
+  reuse: TokenReuse,
+): Promise<void> {
+  await runtime.emit(type, {
+    token: reuse.token,
+    owner: reuse.owner,
+    family: reuse.family,
+    revoked: [...reuse.revoked],
+    suspected: "theft",
+    severity: "error",
+  });
+}
+
+/**
+ * A retired token (rotated, its overlap over) presented to rotate: it no longer
+ * authenticates, but a rotation is where a second holder shows, so it is still judged. Once
+ * a later token of its chain has been used, the family is revoked and audited; resolves
+ * whether it was.
+ */
+export async function rotateRetired(
+  runtime: CallContext["runtime"],
+  token: string,
+): Promise<boolean> {
+  const minted = mintToken(runtime.deps.random);
+  const rotation = await runtime.coordinator.rotateToken({
+    id: token,
+    successor: {
+      id: minted.id,
+      secretHash: minted.secretHash,
+      expiresAt: runtime.deps.clock.now() + DAY_MS,
+    },
+    issuer: null,
+    ...ROTATION,
+  });
+  if (rotation.outcome !== "reused") {
+    return false;
+  }
+  await auditReuse(runtime, "kiwi.token.reused", rotation.reuse);
+  return true;
 }
 
 /** `kiwi_token`: a person's own Kiwi tokens, and an agent's token rotating itself. */
@@ -484,7 +540,16 @@ export async function adminTool(
         args.scopes,
         (scope) => scope !== SCOPES.admin && within(scope, caller.scopes, caller.admin),
       );
-      return issue(context, agent.id, "agent", scopes, args.expires_in_days, client.id, null);
+      return issue(
+        context,
+        agent.id,
+        "agent",
+        scopes,
+        args.expires_in_days,
+        client.id,
+        null,
+        caller.issuableUntil,
+      );
     }
     case "list_tokens":
       return {

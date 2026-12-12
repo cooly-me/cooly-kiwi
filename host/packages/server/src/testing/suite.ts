@@ -795,6 +795,44 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
           minutes: 60,
         });
         expect(await status()).toBe(403);
+        // Denying the issuer stops it; so does revoking the issuer's own token it was issued with.
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const alice = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
+        const personal = await tool(harness, alice.access_token, "kiwi_token", {
+          action: "issue",
+          scopes: ["kiwi:read", "kiwi:admin"],
+          expires_in_days: 7,
+        });
+        const through = await tool(harness, String(personal.json?.token), "kiwi_admin", {
+          action: "issue_token",
+          agent: "release-bot",
+          scopes: ["kiwi:read"],
+          expires_in_days: 60,
+        });
+        const viaToken = () =>
+          rpc(
+            (r) => harness.fetch(r),
+            harness.origin,
+            String(through.json?.token),
+            "tools/list",
+          ).then((a) => a.status);
+        expect(await viaToken()).toBe(200);
+        await tool(harness, other.access_token, "kiwi_admin", {
+          action: "deny",
+          subject: "principal:alice",
+          minutes: 5,
+        });
+        expect(await viaToken()).toBe(403);
+        await tool(harness, other.access_token, "kiwi_admin", {
+          action: "allow",
+          subject: "principal:alice",
+        });
+        expect(await viaToken()).toBe(200);
+        await tool(harness, other.access_token, "kiwi_admin", {
+          action: "revoke_token",
+          id: personal.json?.id,
+        });
+        expect(await viaToken()).toBe(403);
       });
 
       it("lets an agent rotate its own token, with no person, at most once a day", async () => {
@@ -863,10 +901,11 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
         const fresh = String(retried.json?.token);
         const status = (token: string) =>
           rpc((r) => harness.fetch(r), harness.origin, token, "tools/list").then((a) => a.status);
-        // The superseded token is refused as retired, and revokes nothing.
-        expect(await status(String(lost.json?.token))).toBe(401);
         expect(await status(fresh)).toBe(200);
-        expect(await status(old)).toBe(200);
+        // The superseded token never reached its holder: turning up, it revokes the family.
+        expect(await status(String(lost.json?.token))).toBe(401);
+        expect(await status(fresh)).toBe(401);
+        expect(await status(old)).toBe(401);
         // A new family, used: its old token rotated again is a second holder.
         const second = await tool(harness, admin.access_token, "kiwi_admin", {
           action: "issue_token",
@@ -883,13 +922,31 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
         expect(await status(String(next.json?.token))).toBe(401);
         expect(await status(first)).toBe(401);
         await harness.deliver();
-        const types = harness.webhooks.posts
-          .flatMap((post) => JSON.parse(post.body) as { type: string; data: { data: unknown } }[])
-          .filter((event) => event.type.startsWith("kiwi.token."))
-          .map((event) => event.type);
+        const events = harness.webhooks.posts
+          .flatMap(
+            (post) =>
+              JSON.parse(post.body) as { type: string; data: { data: Record<string, unknown> } }[],
+          )
+          .filter((event) => event.type.startsWith("kiwi.token."));
+        const types = events.map((event) => event.type);
         expect(types.filter((type) => type === "kiwi.token.rotated")).toHaveLength(3);
-        expect(types.filter((type) => type === "kiwi.token.reused")).toHaveLength(1);
-        // The superseded token, and the rotated one the reuse revoked, each noted once.
+        expect(
+          events.find(
+            (event) =>
+              event.type === "kiwi.token.rotated" && event.data.data.id === retried.json?.id,
+          )?.data.data.superseded,
+        ).toBe(lost.json?.id);
+        expect(
+          events
+            .filter((event) => event.type === "kiwi.token.superseded_presented")
+            .map((event) => event.data.data.severity),
+        ).toEqual(["error"]);
+        expect(
+          events
+            .filter((event) => event.type === "kiwi.token.reused")
+            .map((event) => event.data.data.severity),
+        ).toEqual(["error"]);
+        // The two rotated tokens presented after their families went, each noted once.
         expect(types.filter((type) => type === "kiwi.token.retired_presented")).toHaveLength(2);
       });
 
@@ -936,6 +993,66 @@ export function describeKiwiServer(name: string, make: () => Promise<ServerHarne
           .flatMap((post) => JSON.parse(post.body) as { type: string }[])
           .filter((event) => event.type === "kiwi.token.retired_presented");
         expect(notices).toHaveLength(1);
+      });
+
+      it("revokes the family when a retired token is rotated after a thief went on with its chain", async () => {
+        const harness = await ready();
+        if (harness.advance === null) {
+          return;
+        }
+        harness.connect.user = { githubId: 1001, login: "alice", email: "alice@acme.test" };
+        const admin = await signIn(harness, CIMD, "kiwi:read kiwi:admin");
+        const issued = await tool(harness, admin.access_token, "kiwi_admin", {
+          action: "issue_token",
+          agent: "release-bot",
+          scopes: ["kiwi:read"],
+          expires_in_days: 7,
+        });
+        const held = String(issued.json?.token);
+        // A thief with a copy rotates first and uses the new token.
+        const stolen = String(
+          (await tool(harness, held, "kiwi_token", { action: "rotate" })).json?.token,
+        );
+        const call = (token: string, method: string, params: Record<string, unknown> = {}) =>
+          harness.fetch(
+            new Request(`${harness.origin}/mcp`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                accept: "application/json, text/event-stream",
+                authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+            }),
+          );
+        expect((await call(stolen, "tools/list")).status).toBe(200);
+        await harness.advance(86_400_000 + 1_000);
+        // The holder's plain call is only refused; its rotation trips the reuse.
+        expect(await (await call(held, "tools/list")).json()).toEqual({
+          error: "invalid_token",
+          reason: "token_retired",
+        });
+        expect((await call(stolen, "tools/list")).status).toBe(200);
+        const rotate = await call(held, "tools/call", {
+          name: "kiwi_token",
+          arguments: { action: "rotate" },
+        });
+        expect(rotate.status).toBe(401);
+        expect(await rotate.json()).toEqual({ error: "invalid_token", reason: "token_reused" });
+        expect((await call(stolen, "tools/list")).status).toBe(401);
+        await harness.deliver();
+        const events = harness.webhooks.posts
+          .flatMap(
+            (post) =>
+              JSON.parse(post.body) as { type: string; data: { data: Record<string, unknown> } }[],
+          )
+          .filter((event) => event.type.startsWith("kiwi.token."));
+        expect(
+          events.find((event) => event.type === "kiwi.token.retired_presented")?.data.data.severity,
+        ).toBe("warning");
+        expect(events.find((event) => event.type === "kiwi.token.reused")?.data.data).toMatchObject(
+          { token: issued.json?.id, severity: "error" },
+        );
       });
 
       it("rotates only an agent's token", async () => {

@@ -392,14 +392,18 @@ denied. The agent then renews it with no person: `rotate` mints a successor for 
 agent, client, scopes and issuer, and retires the token presented, which keeps working for
 a day (what holds it in flight finishes) and never rotates again. This is OAuth's
 refresh-token rotation with reuse detection (RFC 9700, section 4.14) applied to a
-credential that is both the refresh and the access token. Only the refresh, rotating, is
-the theft signal: a token rotated again once its successor is in use means two parties hold
-one credential, and the whole family is revoked (`kiwi.token.reused`), cutting off the
-thief and the holder alike until an admin issues a new one. A retired token merely used
+credential that is both the refresh and the access token. The refresh, rotating, is the
+theft signal: a token rotated again once a later token of its chain has been used means two
+parties hold one credential, and the whole family is revoked (`kiwi.token.reused`), cutting
+off the thief and the holder alike until an admin issues a new one. It is judged even when
+the token has stopped working, so a thief who rotates first is caught the next time the
+holder rotates; a holder that only ever installs its newest token, and is told its token is
+retired, rotates it on purpose to trip this. A retired token merely used
 after its day is refused like an expired one (`token_retired`) and noted: sessions,
 connectors and gateways hold a token in memory for longer than a day, and one stale session
 must not cut an agent off. A lost answer is the one legitimate repeat, so a rotation
-repeated while the successor is still unused supersedes that successor instead. A family rotates at most once a day, so a stolen token cannot be
+repeated while the successor is still unused supersedes that successor instead; the
+superseded token never reached its holder, so presenting it is a theft too. A family rotates at most once a day, so a stolen token cannot be
 churned. ([configuration.md](configuration.md#credentials-and-scopes) has the rules.)
 
 **Refreshes are checked again.** A refresh re-checks the person and the client against the

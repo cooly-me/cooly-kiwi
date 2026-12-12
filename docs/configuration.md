@@ -393,19 +393,26 @@ RPC through the `KiwiIngest` entrypoint, naming a principal of `principals.yaml`
     1 to `[tokens] agent_max_days` days (90 by default), however soon the admin's own
     sign-in ends. It records that admin as its **issuer**, and the credential it was issued
     through, and answers to them on every use: it stops once the issuer is no longer an
-    admin of the served `principals.yaml`, when that credential is denied (`deny`
-    `credential:<grant or token id>`), at its expiry, when it is revoked or denied, or when
-    its agent, the agent's `owner` or its client leaves `principals.yaml`.
+    admin of the served `principals.yaml`, while the issuer is denied (`principal:<id>`),
+    when that credential is denied (`credential:<grant or token id>`) or, for a token, revoked,
+    at its expiry, when it is revoked or denied, or when its agent, the agent's `owner` or its
+    client leaves `principals.yaml`. While a deployment switches to a release that records
+    issuers, a token its older coordinator stores without one keeps the earlier bound, the
+    admin's own credential.
   - An agent **rotates its own token** with no person: `kiwi_token` `action: "rotate"`
     (`kiwi token rotate`) answers a new token for the same agent, client, scopes and issuer,
     living `agent_max_days` from then. The token presented keeps working for a day, so what
     holds it in flight finishes, and never rotates again. After its day it is **retired**:
     refused like an expired token (401, reason `token_retired`) and noted once a day
-    (`kiwi.token.retired_presented`), a stale holder rather than a theft, so its successor
-    keeps working. Presented to rotate again once its successor is in use, it revokes the
-    whole chain of tokens rotated from the same first one (its family) as a suspected theft
-    (`kiwi.token.reused`). A rotation whose answer was lost is repeated with the same token
-    while the new one is unused; that one is then superseded (and retired). A token a rotation made
+    (`kiwi.token.retired_presented`, a warning once a later token of its chain has been
+    used), a stale holder rather than a theft, so its successor keeps working. Presented to
+    `rotate` again, before or after its day, once a later token of its chain has been used,
+    it revokes the whole chain of tokens rotated from the same first one (its family) as a
+    suspected theft (`kiwi.token.reused`, an error; the answer is 401 `token_reused` once it
+    no longer works): whoever went on with the chain is not its holder. A rotation whose
+    answer was lost is repeated with the same token while the new one is unused; that one is
+    then superseded (`kiwi.token.rotated` names it), and since its holder never received it,
+    presenting it at all revokes the family (`kiwi.token.superseded_presented`). A token a rotation made
     rotates again a day later at the earliest, and revoking any token of a family revokes
     all of it.
   - An agent token issued before Kiwi recorded issuers keeps the rule it was issued under

@@ -12,10 +12,12 @@ before 1.0, a minor version may break compatibility, and its section says how to
   `KIWI_TOKEN`) answers a new token for the same agent, client, scopes and issuer, living
   `[tokens] agent_max_days` from then. The old token keeps working for a day and never
   rotates again. After its day it is refused like an expired token (401, reason
-  `token_retired`) and noted once a day (`kiwi.token.retired_presented`), revoking nothing;
-  presented to rotate again once its successor is in use, it revokes its whole family as a
-  suspected theft (`kiwi.token.reused`). A rotation whose answer was lost can be repeated
-  while the new token is unused. A token a rotation
+  `token_retired`) and noted once a day (`kiwi.token.retired_presented`), revoking nothing.
+  Presented to rotate again, before or after its day, once a later token of its chain has
+  been used, it revokes its whole family as a suspected theft (`kiwi.token.reused`). A
+  rotation whose answer was lost can be repeated while the new token is unused; the token it
+  supersedes revokes the family if it is ever presented
+  (`kiwi.token.superseded_presented`). A token a rotation
   made rotates again a day later at the earliest; `kiwi.token.rotated` audits each one.
 - **Several agents' tokens in one sign-in.** `kiwi token create --agent a,b,c` (or `--agent`
   repeated) issues one token per agent and prints one `<agent> <token>` line each; one agent
@@ -26,7 +28,8 @@ before 1.0, a minor version may break compatibility, and its section says how to
 - **An agent's token answers to its issuer instead of outliving it.** It records the admin
   who issued it and the credential they issued it through, may live the full
   `[tokens] agent_max_days` however soon that admin's sign-in ends, and stops once the
-  issuer is no longer an admin or that credential is denied (`credential:<id>`). Tokens
+  issuer is no longer an admin, while the issuer is denied, or once that credential is denied
+  or (a token) revoked. Tokens
   issued before keep the earlier rule until they expire; rotating one records the agent's
   `owner` as its issuer while that person is an admin. `list_tokens` shows each token's
   issuer and rotation, and revoking a token revokes every token rotated from the same one.

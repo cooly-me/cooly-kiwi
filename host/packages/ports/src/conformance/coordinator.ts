@@ -704,6 +704,7 @@ export function describeCorpusCoordinator(
             family: old.id,
             rotatedAt: rotated.replaced.rotatedAt,
             successor: next.id,
+            successorUsed: true,
           });
           expect(await corpus.verifyToken(old.id, old.secretHash)).toBeNull();
           expect(await corpus.verifyToken(next.id, next.secretHash)).not.toBeNull();
@@ -735,7 +736,7 @@ export function describeCorpusCoordinator(
           expect((await corpus.listTokens("bot")).every((t) => t.revokedAt !== null)).toBe(true);
         });
 
-        it("supersedes a successor never used (a lost answer), and refuses it as retired later", async () => {
+        it("supersedes a successor never used (a lost answer); presenting it later revokes the family", async () => {
           const { harness, corpus } = await setup();
           const old = await agentToken(harness, corpus, 28);
           const lost = rotation(old.id, 29, harness);
@@ -746,17 +747,77 @@ export function describeCorpusCoordinator(
             outcome: "rotated",
             token: { id: retried.next.id, family: old.id },
             replaced: { id: old.id, successor: retried.next.id },
+            superseded: lost.next.id,
           });
           expect(await corpus.verifyToken(retried.next.id, retried.next.secretHash)).not.toBeNull();
-          // The superseded successor turning up is refused as retired; the family stays.
+          // Its holder never received the superseded token: turning up, it is a theft.
           const session = await corpus.session({
             id: lost.next.id,
             secretHash: lost.next.secretHash,
           });
           expect(session.token).toBeNull();
-          expect(session.retired).toMatchObject({ token: lost.next.id, family: old.id });
-          expect(await corpus.verifyToken(retried.next.id, retried.next.secretHash)).not.toBeNull();
-          expect(await corpus.verifyToken(old.id, old.secretHash)).not.toBeNull();
+          expect(session.superseded).toEqual({
+            token: lost.next.id,
+            owner: "bot",
+            family: old.id,
+            revoked: [old.id, retried.next.id].sort(),
+          });
+          expect(await corpus.verifyToken(retried.next.id, retried.next.secretHash)).toBeNull();
+          // A repeat that finds the successor already used is a reuse, not a lost answer.
+          const other = await agentToken(harness, corpus, 40);
+          const used = rotation(other.id, 41, harness);
+          await corpus.rotateToken(used.input);
+          await corpus.verifyToken(used.next.id, used.next.secretHash);
+          expect((await corpus.rotateToken(rotation(other.id, 42, harness).input)).outcome).toBe(
+            "reused",
+          );
+        });
+
+        it("revokes the family when a retired token is rotated after its overlap, once its chain was used", async () => {
+          const { harness, corpus } = await setup();
+          const old = await agentToken(harness, corpus, 43);
+          const first = rotation(old.id, 44, harness, { overlapMs: 300 });
+          await corpus.rotateToken(first.input);
+          await harness.advance(450);
+          // No later token used yet: a retired token is merely refused.
+          expect(await corpus.rotateToken(rotation(old.id, 45, harness).input)).toEqual({
+            outcome: "refused",
+            reason: "not_rotatable",
+          });
+          const plain = await corpus.session({ id: old.id, secretHash: old.secretHash });
+          expect(plain.retired?.successorUsed).toBe(false);
+          // A thief rotated first and went on with the chain: the holder's rotation trips it.
+          const second = rotation(first.next.id, 46, harness);
+          expect((await corpus.rotateToken(second.input)).outcome).toBe("rotated");
+          await corpus.verifyToken(second.next.id, second.next.secretHash);
+          expect(
+            (await corpus.session({ id: old.id, secretHash: old.secretHash })).retired,
+          ).toMatchObject({ successorUsed: true });
+          expect(await corpus.rotateToken(rotation(old.id, 47, harness).input)).toEqual({
+            outcome: "reused",
+            reuse: {
+              token: old.id,
+              owner: "bot",
+              family: old.id,
+              revoked: [first.next.id, second.next.id].sort(),
+            },
+          });
+          expect(await corpus.verifyToken(second.next.id, second.next.secretHash)).toBeNull();
+        });
+
+        it("changes nothing when a repeated rotation is refused for want of an issuer", async () => {
+          const { harness, corpus } = await setup();
+          const legacy = await agentToken(harness, corpus, 48, {});
+          const lost = rotation(legacy.id, 49, harness, { issuer: "owner" });
+          expect((await corpus.rotateToken(lost.input)).outcome).toBe("rotated");
+          // The successor recorded an issuer; the presented token did not.
+          expect(await corpus.rotateToken(rotation(legacy.id, 50, harness).input)).toEqual({
+            outcome: "refused",
+            reason: "no_issuer",
+          });
+          expect(await corpus.verifyToken(lost.next.id, lost.next.secretHash)).not.toBeNull();
+          const [listed] = (await corpus.listTokens("bot")).filter((t) => t.id === lost.next.id);
+          expect(listed).toMatchObject({ revokedAt: null, supersededAt: null });
         });
 
         it("refuses a personal token, a token rotated too recently, and one without an issuer unless named", async () => {
@@ -833,6 +894,7 @@ export function describeCorpusCoordinator(
           pointer: null,
           token: null,
           retired: null,
+          superseded: null,
           denied: [],
           published: null,
         });

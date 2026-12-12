@@ -184,13 +184,20 @@ export function mayAdminister(
 }
 
 /**
- * The deny-list subject of the credential an agent token was issued through (`grant:<id>` or
- * `token:<id>`): denying that grant or token stops what it issued too. `null` for stdio or
- * none.
+ * The deny-list subjects an agent token answers to beside its own: its issuer
+ * (`principal:<issuer>`) and the credential it was issued through, a grant
+ * (`credential:<id>`) or a token (`token:<id>` and `credential:<id>`, so revoking the
+ * admin's token that issued it stops it too). Denying any of them stops the agent token.
  */
-export function issuingSubject(issuedVia: string | null): string | null {
-  const match = /^(?:grant|token):(.+)$/.exec(issuedVia ?? "");
-  return match?.[1] === undefined ? null : `credential:${match[1]}`;
+export function issuingSubjects(issuer: string | null, issuedVia: string | null): string[] {
+  const match = /^(grant|token):(.+)$/.exec(issuedVia ?? "");
+  const kind = match?.[1];
+  const id = match?.[2];
+  return [
+    ...(issuer === null ? [] : [`principal:${issuer}`]),
+    ...(id === undefined ? [] : [`credential:${id}`]),
+    ...(kind === "token" && id !== undefined ? [`token:${id}`] : []),
+  ];
 }
 
 function deniedSubjects(
@@ -198,13 +205,14 @@ function deniedSubjects(
   grant: string | null,
   issuedVia: string | null,
 ): string[] {
-  const issuing = issuingSubject(issuedVia);
   return [
-    `principal:${caller.principal.id}`,
-    `client:${caller.client}`,
-    ...(grant === null ? [] : [`credential:${grant}`]),
-    ...(caller.token === null ? [] : [`token:${caller.token}`, `credential:${caller.token}`]),
-    ...(issuing === null ? [] : [issuing]),
+    ...new Set([
+      `principal:${caller.principal.id}`,
+      `client:${caller.client}`,
+      ...(grant === null ? [] : [`credential:${grant}`]),
+      ...(caller.token === null ? [] : [`token:${caller.token}`, `credential:${caller.token}`]),
+      ...issuingSubjects(caller.issuer, issuedVia),
+    ]),
   ];
 }
 
