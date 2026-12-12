@@ -26,6 +26,44 @@ export interface AiGatewayOptions {
 }
 
 /**
+ * Which model serves a plugin (`KIWI_EMBEDDER`, `KIWI_RERANKER`): `off` (the default) or
+ * `workers-ai`. Models are opt-in: a deployment sends no text to a model unless it chose
+ * one, and answers lexically (and in the fused order) until it does.
+ */
+export type ModelChoice = "off" | "workers-ai";
+
+export class ModelChoiceError extends Error {
+  override readonly name = "ModelChoiceError";
+}
+
+/** The model `name` chooses; an unknown value fails closed. */
+export function modelChoiceOf(env: KiwiEnv, name: "KIWI_EMBEDDER" | "KIWI_RERANKER"): ModelChoice {
+  const value = (env as unknown as Readonly<Record<string, unknown>>)[name];
+  if (value === undefined || value === "" || value === "off") {
+    return "off";
+  }
+  if (value === "workers-ai") {
+    return value;
+  }
+  throw new ModelChoiceError(
+    value === "openai"
+      ? `${name} openai is the Node server's; on Cloudflare use workers-ai or off`
+      : `${name} is ${JSON.stringify(value)}; use workers-ai or off`,
+  );
+}
+
+/**
+ * The Workers AI binding for the plugin `name` chooses, `null` when it chose none, the
+ * Worker has no AI binding, or a jurisdiction turned Workers AI off (`residentEnv`).
+ */
+export function workersAiFor(
+  env: KiwiEnv,
+  name: "KIWI_EMBEDDER" | "KIWI_RERANKER",
+): WorkersAi | null {
+  return modelChoiceOf(env, name) === "workers-ai" ? workersAiOf(env) : null;
+}
+
+/**
  * How long an AI Gateway keeps a model's answer: a model gives the same input the same
  * embedding (and the same scores), so a week.
  */

@@ -17,7 +17,7 @@ import {
   readConfig,
   type BuildDeps,
 } from "@kiwi/server";
-import { workersAiEmbedder, workersAiOf, workersAiReranker } from "./ai.js";
+import { workersAiEmbedder, workersAiFor, workersAiReranker } from "./ai.js";
 import { DurableLaneGate } from "./ai-gate.js";
 import { R2BlobStore } from "./blob-r2.js";
 import { DurableCorpusCoordinator, DurableShardHost } from "./durable.js";
@@ -97,7 +97,7 @@ export function wasmWorkerComponents(
     const coordinator = new DurableCorpusCoordinator(env.KIWI_CORPUS);
     const secrets = new WorkerSecrets(variables);
     const fetch = composition.fetch ?? ((input, init) => globalThis.fetch(input, init));
-    const ai = workersAiOf(env);
+    const ai = workersAiFor(env, "KIWI_EMBEDDER");
     const port =
       composition.embedder !== undefined
         ? composition.embedder
@@ -146,7 +146,7 @@ export function wasmWorkerComponents(
     ...(composition.cache === undefined ? {} : { cache: composition.cache }),
     ...(composition.onShard === undefined ? {} : { onShard: composition.onShard }),
     plugins: () => {
-      const ai = workersAiOf(env);
+      const ai = workersAiFor(env, "KIWI_RERANKER");
       const reranker =
         composition.reranker !== undefined
           ? composition.reranker

@@ -83,7 +83,10 @@ pnpm on your machine for the operator CLI.
 The button reads [`wrangler.jsonc`](../wrangler.jsonc) at the repository's root, copies the
 repository into your GitHub account and builds it with Workers Builds, which then deploys
 every push to your copy. On its setup page you name the Worker and its resources, and set the
-variables (each is described there); keep `KIWI_FORGE` at `none` for now.
+variables (each is described there); keep `KIWI_FORGE` at `none` for now. Models are off
+until you choose them: set `KIWI_EMBEDDER` (dense search) and `KIWI_RERANKER` to `workers-ai`
+to use Workers AI, billed to your account; with both `off`, Kiwi answers lexically and sends
+no text to a model.
 
 | Binding           | Resource                                | Holds                                                                 | Created by                  |
 | ----------------- | --------------------------------------- | --------------------------------------------------------------------- | --------------------------- |
@@ -94,7 +97,7 @@ variables (each is described there); keep `KIWI_FORGE` at `none` for now.
 | `KIWI_AI_GATE`    | Durable Object `AiGateDO` (SQLite)      | the account-wide Workers AI budget of background work                 | the button (migration `v1`) |
 | `KIWI_EVENTS`     | Queue `kiwi-events`                     | audit and product events on their way to each destination             | the button                  |
 | `KIWI_OAUTH_KV`   | KV namespace                            | the OAuth grants and tokens                                           | the button                  |
-| `KIWI_AI`         | Workers AI                              | embeddings and rerank                                                 | the button                  |
+| `KIWI_AI`         | Workers AI                              | embeddings and rerank, once `KIWI_EMBEDDER` or `KIWI_RERANKER` chooses it | the button                  |
 | `KIWI_JOBS`       | Workflow `kiwi-jobs`                    | builds, checks and other durable jobs                                 | the deploy                  |
 | `KIWI_METRICS`    | Analytics Engine dataset `kiwi_metrics` | the deployment's metrics                                              | its first write             |
 | `KIWI_RATE_LIMIT` | Workers Rate Limiting                   | 300 requests a minute: per principal on `/mcp`, per address elsewhere | the deploy                  |

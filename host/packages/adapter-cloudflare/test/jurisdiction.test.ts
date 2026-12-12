@@ -3,10 +3,13 @@ import { describe, expect, it } from "vitest";
 import {
   AI_GATEWAY_CACHE_TTL_SECONDS,
   JurisdictionError,
+  ModelChoiceError,
   jurisdictionOf,
   locationHintOf,
+  modelChoiceOf,
   residentEnv,
   workerServer,
+  workersAiFor,
   workersAiOf,
   type KiwiEnv,
 } from "../src/index.js";
@@ -184,5 +187,40 @@ describe("the deployment's AI Gateway", () => {
         KIWI_AI_GATEWAY: "not a gateway!",
       } as KiwiEnv),
     ).toThrow(/KIWI_AI_GATEWAY/);
+  });
+});
+
+describe("the deployment's models", () => {
+  const binding = {} as Ai;
+  const deployment = (vars: Record<string, string>): KiwiEnv =>
+    ({ ...(env as KiwiEnv), KIWI_AI: binding, ...vars }) as KiwiEnv;
+
+  it("uses Workers AI only for the plugins that choose it", () => {
+    expect(workersAiFor(deployment({}), "KIWI_EMBEDDER")).toBeNull();
+    expect(workersAiFor(deployment({ KIWI_EMBEDDER: "off" }), "KIWI_EMBEDDER")).toBeNull();
+    expect(workersAiFor(deployment({ KIWI_EMBEDDER: "workers-ai" }), "KIWI_EMBEDDER")).toBe(
+      binding,
+    );
+    expect(workersAiFor(deployment({ KIWI_EMBEDDER: "workers-ai" }), "KIWI_RERANKER")).toBeNull();
+    const { ports } = workerServer(components(deployment({})), deployment({}));
+    expect(ports.embedder).toBeNull();
+    expect(ports.reranker).toBeNull();
+    const chosen = deployment({ KIWI_EMBEDDER: "workers-ai", KIWI_RERANKER: "workers-ai" });
+    const both = workerServer(components(chosen), chosen).ports;
+    expect(both.embedder).not.toBeNull();
+    expect(both.reranker).not.toBeNull();
+  });
+
+  it("keeps a jurisdiction's Workers AI off whatever is chosen, and refuses other models", () => {
+    const scoped = residentEnv(
+      bindings({ KIWI_JURISDICTION: "eu", KIWI_EMBEDDER: "workers-ai" }, []),
+    );
+    expect(workersAiFor(scoped, "KIWI_EMBEDDER")).toBeNull();
+    expect(() => modelChoiceOf(deployment({ KIWI_EMBEDDER: "openai" }), "KIWI_EMBEDDER")).toThrow(
+      ModelChoiceError,
+    );
+    expect(() => modelChoiceOf(deployment({ KIWI_RERANKER: "gpt" }), "KIWI_RERANKER")).toThrow(
+      ModelChoiceError,
+    );
   });
 });
