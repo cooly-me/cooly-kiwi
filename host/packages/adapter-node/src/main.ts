@@ -97,6 +97,7 @@ export function wasmNodeComponents(
         events: host.events,
         telemetry: host.telemetry,
         forge: composition.forge ?? (() => node.server.runtime.forge()),
+        ...(node.source === null ? {} : { source: node.source }),
         fetch: composition.fetch ?? ((input, init) => globalThis.fetch(input, init)),
         embedder: embedder === null ? null : { port: embedder, name: EMBEDDER_NAME, network: true },
         ...(composition.githubApi === undefined ? {} : { githubApi: composition.githubApi }),

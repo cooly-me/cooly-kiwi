@@ -5,7 +5,6 @@ import {
   type IngestAnswer,
   type RecordIngest,
   TELEMETRY_DELIVERY,
-  readConfig,
   type KiwiComponents,
   type OtlpTarget,
 } from "@kiwi/server";
@@ -15,6 +14,7 @@ import {
   type ShardEngineFactory,
   type ShardPlugins,
 } from "@kiwi/ports";
+import { workerConfig } from "./config.js";
 import type { KiwiEnv } from "./env.js";
 import { QueueEventBus, type KiwiQueueMessage, type QueueProducer } from "./events.js";
 import { createWorkerPorts, type WorkerPorts } from "./index.js";
@@ -90,7 +90,7 @@ export function workerServer(
   env: KiwiEnv,
   overrides: WorkerOverrides = {},
 ): { server: KiwiServer; ports: WorkerPorts } {
-  const config = readConfig(variables(env));
+  const config = workerConfig(variables(env));
   const ports = createWorkerPorts(env, { jobs: components.jobs.definitions, consumers: [] });
   const fetch = overrides.fetch ?? ((input, init) => globalThis.fetch(input, init));
   const queue = overrides.queue ?? env.KIWI_EVENTS;

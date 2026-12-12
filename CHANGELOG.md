@@ -5,6 +5,26 @@ before 1.0, a minor version may break compatibility, and its section says how to
 
 ## [Unreleased]
 
+### Added
+
+- **A template to start a knowledge base from.**
+  [cooly-me/kiwi-template](https://github.com/cooly-me/kiwi-template) holds the five
+  governance files, with a policy for public, internal and restricted content and its tests,
+  four starter documents and a workflow running the pinned release's `kiwi check`; its README
+  goes from a new repository to an agent answering in seven steps. CI checks, builds and
+  queries the template with each commit's CLI, so the two cannot drift.
+- **A local repository served without GitHub.** `kiwi serve --corpus <dir>` (`KIWI_SOURCE`)
+  serves a local Git repository from the Node server with no App, Connect or environment
+  file: its checked-out commit is built on start and rebuilt whenever it changes, pinned to
+  the commit like a GitHub build. Builds read the repository through a new
+  `RepositorySource`, GitHub's REST API or `git`. Proposals, pull-request checks and GitHub
+  sign-in are off in this mode, and `kiwi_propose` says so. A Cloudflare Worker refuses
+  `KIWI_SOURCE` when it reads its configuration. One command gives Claude Code a
+  knowledge base on your machine:
+  `claude mcp add kiwi-local -- npx -y <cooly-kiwi.tgz> serve --stdio --corpus "$PWD" --principal <login>`.
+- **Typed refusals.** A refused tool call carries `structuredContent`
+  `{"error": <reason>, "message": <text>}` beside its text.
+
 ### Changed
 
 - **Search ranking for several queries.** Fusion runs in two levels: each query ranks what
@@ -21,6 +41,16 @@ before 1.0, a minor version may break compatibility, and its section says how to
 
 ### Fixed
 
+- **A stdio session before the first snapshot.** It answered every request, `initialize`
+  included, with an internal error. It now answers `initialize` and `tools/list`, refuses each
+  call with `no_snapshot` and a message saying where the first snapshot comes from, and reads
+  the snapshot once one is served. A session reads the snapshot served at each call, so it
+  follows new commits, and a principal the served governance does not list is refused per
+  call (`unknown_principal`) rather than failing the session. Its tool list lists
+  `kiwi_admin` while the principal administers, as over HTTP, and the client is sent
+  `notifications/tools/list_changed` when a snapshot changes that. Over HTTP, a request accepted
+  while no snapshot is served answers `503` with the same code, `no_snapshot` (it was
+  `not_built`).
 - **Changing the embedder of a running deployment takes effect without a commit.** The
   reconcile tick compares the embedder the served snapshot was built with to the
   deployment's (`KIWI_EMBEDDER` turned on, off or to another model) and backfills the

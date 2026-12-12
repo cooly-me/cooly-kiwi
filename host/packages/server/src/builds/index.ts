@@ -30,6 +30,7 @@ export * from "./maintenance-jobs.js";
 export * from "./proposals.js";
 export * from "./publish.js";
 export * from "./records.js";
+export * from "./source.js";
 
 const COMMIT = /^[0-9a-f]{40}$/;
 const NO_COMMIT = /^0{40}$/;
@@ -115,6 +116,12 @@ export class LateJobRunner implements JobRunner {
   }
 }
 
+/**
+ * The scheduled task that builds a repository head not yet served, among the others; a
+ * deployment serving a local repository also runs it when that repository's head moves.
+ */
+export const RECONCILE_TASK = "kiwi.builds.reconcile";
+
 /** Something a deployment reconciles on every tick beside the forge (a record source). */
 export type ReconcileHook = (context: BuildContext) => Promise<void>;
 
@@ -141,7 +148,7 @@ export class BuildOrchestration {
     this.#hooks = options.hooks ?? [];
     const tasks: ScheduledTask[] = [
       {
-        name: "kiwi.builds.reconcile",
+        name: RECONCILE_TASK,
         periodMinutes: 5,
         run: async () => {
           await this.reconcile();
@@ -199,9 +206,9 @@ export class BuildOrchestration {
     const context = this.context;
     const { config, engine } = context.deps;
     const hour = context.hour();
-    if (config.forge.kind !== "none" && config.repository !== null) {
-      const forge = await context.forge();
-      const head = await forge.branch(config.branch);
+    if (context.buildable) {
+      const source = await context.source();
+      const head = await source.branch(config.branch);
       const served = await context.coordinatorOf(context.corpus).head();
       if (head !== null && served?.commit !== head) {
         const id = `${context.corpus}/${head}`;

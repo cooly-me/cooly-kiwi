@@ -14,13 +14,13 @@ import {
   LateJobRunner,
   ShardQueries,
   forgeCredentials,
-  readConfig,
   type BuildDeps,
 } from "@kiwi/server";
 import { workersAiEmbedder, workersAiFor, workersAiReranker } from "./ai.js";
 import { DurableLaneGate } from "./ai-gate.js";
 import { R2BlobStore } from "./blob-r2.js";
 import { DurableCorpusCoordinator, DurableShardHost } from "./durable.js";
+import { workerConfig } from "./config.js";
 import type { KiwiEnv } from "./env.js";
 import { QueueEventBus } from "./events.js";
 import { JobIndex } from "./job-index.js";
@@ -91,7 +91,7 @@ export function wasmWorkerComponents(
       ...(env as unknown as Record<string, unknown>),
       ...composition.vars,
     };
-    const config = readConfig(variables);
+    const config = workerConfig(variables);
     const clock = new SystemClock();
     const blobs = new R2BlobStore(env.KIWI_BLOBS);
     const coordinator = new DurableCorpusCoordinator(env.KIWI_CORPUS);

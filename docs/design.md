@@ -196,6 +196,14 @@ served snapshot moved while it ran, it starts again on the new one. Then the sha
 the new manifest, fenced by the pointer's generation so a late activation never moves a shard
 back.
 
+A build reads the repository through a `RepositorySource`: commits, trees and blobs by Git
+id, a comparison for the lineage, and the commit to serve. One reads GitHub's REST API; on
+Node, another reads a local Git repository with `git` (`KIWI_SOURCE`, `kiwi serve --corpus`).
+A local repository's checked-out commit is built when the server starts and whenever it
+changes (the server looks every second), and only committed files are read, so its snapshots
+are pinned to commits like GitHub's. It has no forge: no proposals, pull-request checks or
+GitHub sign-in.
+
 - **Reconcile.** Every five minutes a tick compares the forge's head with the served commit
   and rebuilds a lost signal, backfills a served snapshot that misses vectors or was built
   under another embedder than the deployment's, flushes record memtables and activates the
@@ -771,6 +779,7 @@ a deployment's own App, which both adapters share.
 | `Secrets` | named secrets | Worker secrets | the environment, or files under the data directory |
 | `OAuthKV` | the OAuth library's storage | KV | SQLite |
 | `ForgeCredentials` | installation tokens, verified signals, sign-in | Kiwi Connect, or the deployment's own GitHub App | the same |
+| `RepositorySource` | what a build reads: commits, trees, blobs, comparisons, the commit to serve | GitHub's REST API | the same, or a local Git repository (`git`) |
 | `Telemetry` | spans, structured logs, metrics | Workers logs and traces, OTLP metrics, Analytics Engine | the OpenTelemetry SDK |
 
 The shard actor, the corpus coordinator, the job table, the outbox and the model transports
