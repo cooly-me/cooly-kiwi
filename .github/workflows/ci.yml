@@ -40,7 +40,7 @@ jobs:
       # of its own, which this step then checks.
       - name: Check the template knowledge base
         env:
-          KIWI_TEMPLATE_COMMIT: 0cdfcb8e2e841b951faed3a68f28f11f30bd1799
+          KIWI_TEMPLATE_COMMIT: 00daaa121e7ab73f028272ba5a8dc674ce355e48
         run: |
           cargo build --locked -p kiwi-cli
           kiwi="$PWD/target/debug/kiwi"

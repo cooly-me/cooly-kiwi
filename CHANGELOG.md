@@ -3,6 +3,13 @@
 Each release's notes start with its section here. Versions follow semantic versioning;
 before 1.0, a minor version may break compatibility, and its section says how to migrate.
 
+## [Unreleased]
+
+### Fixed
+
+- The MCP server tells clients its release's version; 0.3.1 answered `initialize` with
+  0.3.0.
+
 ## [0.3.1]
 
 ### Added

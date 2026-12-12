@@ -30,7 +30,8 @@ import {
 } from "./schemas.js";
 
 export const SERVER_NAME = "kiwi";
-export const SERVER_VERSION = "0.3.0";
+/** The version MCP clients are told: the release this server is (a test keeps it equal to package.json). */
+export const SERVER_VERSION = "0.3.1";
 
 export const INSTRUCTIONS =
   "Kiwi serves a governed knowledge base compiled from Markdown in Git; take its facts from " +
