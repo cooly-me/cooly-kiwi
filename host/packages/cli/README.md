@@ -19,7 +19,7 @@ same tarball under its versioned name, `cooly-kiwi-<version>.tgz`, with its SHA-
 | --- | --- |
 | `kiwi connect` | Registers the deployment with Kiwi Connect: GitHub's device flow, a new deployment key, the forge variables, a wait until the deployment serves the key, the registration. |
 | `kiwi token create\|list\|revoke` | Agents' Kiwi tokens, through the deployment's `kiwi_admin` tool. |
-| `kiwi secret set <NAME>` | A secret `.kiwi/kiwi.toml` names (`KIWI_USER_*`), or your own GitHub App's. |
+| `kiwi secret set <NAME>` | A secret `.kiwi/kiwi.toml` names (`KIWI_USER_*`), your own GitHub App's, or on Node a storage or model key. |
 | `kiwi serve` | Runs the deployment on Node (HTTP, or one stdio session). |
 | `kiwi upgrade` | Merges a newer release into your copy of the repository, on a new branch. |
 
