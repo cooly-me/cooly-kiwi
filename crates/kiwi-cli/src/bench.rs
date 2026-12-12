@@ -11,6 +11,10 @@
 //!
 //! Tokens are counted with cl100k over the exact JSON the tools return: the search (or
 //! map) and `kiwi_read` of its first three results.
+//!
+//! Leaks are checked twice: the `hidden` questions must find nothing, and each entry of
+//! the principals file is held to what it must and must not read, and to its canaries
+//! (words found only in sections some principals may not read).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,7 +82,8 @@ pub struct BenchArgs {
     /// Questions file.
     #[arg(long, default_value = "bench/questions.yaml")]
     questions: PathBuf,
-    /// Principals file.
+    /// Principals file: who the leak checks act as, what each must and must not read,
+    /// and the canary words of sections some may not read.
     #[arg(long, default_value = "bench/principals.yaml")]
     principals: PathBuf,
     /// Embed with this embedder (`hash`) and add the `bm25+vec` mode.
@@ -121,6 +126,42 @@ struct Questions {
     questions: Vec<Question>,
 }
 
+/// One principal of the leak checks, as the engine's identity, and the ids it must and
+/// must not read.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrincipalCase {
+    principal: String,
+    client: String,
+    #[serde(default = "stdio")]
+    channel: String,
+    #[serde(default)]
+    must_see: Vec<String>,
+    #[serde(default)]
+    must_not_see: Vec<String>,
+}
+
+fn stdio() -> String {
+    "stdio".to_owned()
+}
+
+/// A word found only in `section`: no answer to someone who may not read that section
+/// contains it, and a literal search by someone who may finds it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Canary {
+    word: String,
+    section: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Principals {
+    principals: Vec<PrincipalCase>,
+    #[serde(default)]
+    canaries: Vec<Canary>,
+}
+
 /// The client questions are asked through.
 const BENCH_CLIENT: &str = "cli";
 
@@ -147,6 +188,25 @@ pub struct ModeResult {
     pub leaks: usize,
     /// Questions not fully answered in the top five.
     pub misses: Vec<String>,
+}
+
+/// The leak checks of one principal through one client.
+#[derive(Debug, Clone, Serialize)]
+pub struct PrincipalResult {
+    /// The principal.
+    pub principal: String,
+    /// The client it acts through.
+    pub client: String,
+    /// The channel, as the policy sees it.
+    pub channel: String,
+    /// Checks made.
+    pub checks: usize,
+    /// What reached it that it may not read: an id of `must_not_see` read, a canary word
+    /// in a search answer.
+    pub leaks: Vec<String>,
+    /// What it may read and could not: an id of `must_see`, a canary of a section it reads
+    /// that a literal search misses.
+    pub denied: Vec<String>,
 }
 
 /// One tool at a scale point.
@@ -188,6 +248,8 @@ pub struct Report {
     pub atoms: u64,
     /// Modes.
     pub modes: Vec<ModeResult>,
+    /// The leak checks per principal.
+    pub principals: Vec<PrincipalResult>,
     /// A full build of the corpus, ms.
     pub full_build_ms: f64,
     /// Scale points.
@@ -286,6 +348,110 @@ fn reciprocal_rank(answers: &BTreeSet<String>, ranked: &[String]) -> f64 {
         .take(10)
         .position(|id| answers.contains(id))
         .map_or(0.0, |rank| 1.0 / (rank as f64 + 1.0))
+}
+
+/// Whether `text` holds `word` as a whole word (or words), ignoring case: a canary
+/// `Tern` is not found in `pattern`.
+fn holds_word(text: &str, word: &str) -> bool {
+    let text = text.to_lowercase();
+    let word = word.to_lowercase();
+    if word.is_empty() {
+        return false;
+    }
+    text.match_indices(&word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
+/// Whether `id` names an atom `view` may read.
+fn readable(served: &Served, view: &kiwi_engine::query::View, id: &str) -> Result<bool> {
+    let answer = served.answer(
+        view,
+        &Tool::Read(ReadRequest {
+            ids: vec![id.to_owned()],
+            level: Some(Level::L0),
+            ..ReadRequest::default()
+        }),
+    )?;
+    let value: serde_json::Value = serde_json::from_str(&answer)?;
+    Ok(value["atoms"].as_array().is_some_and(|atoms| !atoms.is_empty()))
+}
+
+/// The principals file's checks: each principal reads every `must_see` id and none of
+/// its `must_not_see`; for each canary whose section it may not read, neither a ranked
+/// search (for the word, and for the section's id) nor a literal search (with and
+/// without case) answers with the word; for each it may read, a literal search finds it.
+fn check_principals(served: &Served, file: &Principals) -> Result<Vec<PrincipalResult>> {
+    let mut out = Vec::with_capacity(file.principals.len());
+    for case in &file.principals {
+        let view = served.view(&Identity::new(&case.principal, &case.client, &case.channel))?;
+        let mut result = PrincipalResult {
+            principal: case.principal.clone(),
+            client: case.client.clone(),
+            channel: case.channel.clone(),
+            checks: 0,
+            leaks: Vec::new(),
+            denied: Vec::new(),
+        };
+        for id in &case.must_see {
+            result.checks += 1;
+            if !readable(served, &view, id)? {
+                result.denied.push(format!("must_see `{id}` is not readable"));
+            }
+        }
+        for id in &case.must_not_see {
+            result.checks += 1;
+            if readable(served, &view, id)? {
+                result.leaks.push(format!("must_not_see `{id}` is readable"));
+            }
+        }
+        for canary in &file.canaries {
+            if readable(served, &view, &canary.section)? {
+                result.checks += 1;
+                let found = served.answer(
+                    &view,
+                    &Tool::Search(SearchRequest {
+                        literal: Some(canary.word.clone()),
+                        ignore_case: true,
+                        ..SearchRequest::default()
+                    }),
+                )?;
+                if !holds_word(&found, &canary.word) {
+                    result.denied.push(format!(
+                        "canary `{}` of `{}`, which it reads, is not found",
+                        canary.word, canary.section
+                    ));
+                }
+                continue;
+            }
+            let searches = [
+                ("search", vec![canary.word.clone()], None),
+                ("search", vec![canary.section.clone()], None),
+                ("literal", Vec::new(), Some(false)),
+                ("literal", Vec::new(), Some(true)),
+            ];
+            for (kind, queries, ignore_case) in searches {
+                result.checks += 1;
+                let request = SearchRequest {
+                    queries,
+                    literal: ignore_case.map(|_| canary.word.clone()),
+                    ignore_case: ignore_case.unwrap_or(false),
+                    ..SearchRequest::default()
+                };
+                let answer = served.answer(&view, &Tool::Search(request))?;
+                if holds_word(&answer, &canary.word) {
+                    result.leaks.push(format!(
+                        "canary `{}` of `{}` in a {kind} answer",
+                        canary.word, canary.section
+                    ));
+                }
+            }
+        }
+        out.push(result);
+    }
+    Ok(out)
 }
 
 fn read_top(served: &Served, view: &kiwi_engine::query::View, ids: &[String]) -> Result<usize> {
@@ -819,7 +985,12 @@ fn corpus_files(root: &Path) -> Result<(BTreeMap<String, Vec<u8>>, String, Strin
 fn measure(args: &BenchArgs) -> Result<Report> {
     let questions: Questions = serde_yaml_ng::from_str(
         &std::fs::read_to_string(&args.questions).with_context(|| args.questions.display().to_string())?,
-    )?;
+    )
+    .with_context(|| args.questions.display().to_string())?;
+    let principals: Principals = serde_yaml_ng::from_str(
+        &std::fs::read_to_string(&args.principals).with_context(|| args.principals.display().to_string())?,
+    )
+    .with_context(|| args.principals.display().to_string())?;
     let (files, commit, _) = corpus_files(&args.corpus)?;
     let start = Instant::now();
     let (manifest, blocks) = build_files(&files, &commit, "2026-11-23", args.embedder.as_deref())?;
@@ -839,6 +1010,7 @@ fn measure(args: &BenchArgs) -> Result<Report> {
             true,
         )?);
     }
+    let principals = check_principals(&served, &principals)?;
     let mut scale = Vec::new();
     for &atoms in &args.synthetic {
         scale.push(scale_run(atoms, args.scale_calls)?);
@@ -846,6 +1018,7 @@ fn measure(args: &BenchArgs) -> Result<Report> {
     Ok(Report {
         atoms,
         modes,
+        principals,
         full_build_ms,
         scale,
     })
@@ -961,6 +1134,26 @@ fn print_report(report: &Report) {
             m.mode, m.recall_at_5, m.recall_at_10, m.mrr, m.mean_tokens, m.p50_ms, m.p95_ms, m.leaks
         );
     }
+    if !report.principals.is_empty() {
+        println!(
+            "\n{:<16} {:<24} {:<8} {:>7} {:>6} {:>7}",
+            "principal", "client", "channel", "checks", "leaks", "denied"
+        );
+    }
+    for p in &report.principals {
+        println!(
+            "{:<16} {:<24} {:<8} {:>7} {:>6} {:>7}",
+            p.principal,
+            p.client,
+            p.channel,
+            p.checks,
+            p.leaks.len(),
+            p.denied.len()
+        );
+        for line in p.leaks.iter().chain(&p.denied) {
+            println!("  {line}");
+        }
+    }
     for point in &report.scale {
         println!(
             "\n{} atoms: build {:.1} s, segments {:.1} MB, open {:.2} ms, cold search {:.2} ms, peak shard heap {:.1} MB",
@@ -991,6 +1184,16 @@ pub fn run(args: &BenchArgs) -> Result<i32> {
     if report.modes.iter().any(|m| m.leaks > 0) {
         eprintln!("kiwi bench: hidden answers leaked");
         code = 1;
+    }
+    for p in &report.principals {
+        for leak in &p.leaks {
+            eprintln!("kiwi bench: leak to {} through {}: {leak}", p.principal, p.client);
+            code = 1;
+        }
+        for denied in &p.denied {
+            eprintln!("kiwi bench: {} through {}: {denied}", p.principal, p.client);
+            code = 1;
+        }
     }
     if let Some(path) = &args.baseline {
         let baseline: toml::Table =

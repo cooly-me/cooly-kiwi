@@ -208,8 +208,8 @@ and does not protect.
 ## Results
 
 On the example corpus (146 atoms, 48 questions, 7 principal and client pairs), BM25 scores
-0.848 recall@5 and 0.678 MRR at about 3,000 tokens a question for the search and three reads,
-and returns no hidden answer. On one shard of 100,000 atoms a lexical search takes 17.3 ms at
+0.913 recall@5 and 0.894 MRR at about 3,000 tokens a question for the search and three reads,
+and returns no hidden answer. On one shard of 100,000 atoms a lexical search takes 19.5 ms at
 p95, and a one-document change builds in 16.5 ms. [docs/design.md](docs/design.md#results) has
 every table and the machine.
 

@@ -138,8 +138,8 @@ corpora's records again.
 | `search_limit` | `10` | 1 to 50 | `kiwi_search` results for each query when a call names none. |
 | `read_budget` | `12000` | 50 to 32,000 | `kiwi_read` tokens, and a literal page's, when a call names none. |
 | `hidden` | `invisible` | `invisible`, `stub` | How atoms the caller may not see are shown: not at all, or as stubs that name the owner, with `redacted` counts. |
-| `rrf_k` | `60` | 0 to 10,000 | The `k` of reciprocal rank fusion. |
-| `approved_boost` | `1.02` | 0 to 1,000 | Score multiplier for atoms of approved documents. |
+| `rrf_k` | `60` | 0 to 10,000 | The `k` of the reciprocal rank fusion of each query's own lists (its tiers); the queries' rankings are then fused with a `k` of 5. |
+| `approved_boost` | `1.02` | 0 to 1,000 | Score multiplier, within each query's ranking, for atoms of approved documents. |
 | `lexical_weight` | none | 0 to 1 | The lexical share of a convex fusion of the lexical and dense lists; none fuses them by rank. |
 | `rerank_top_k` | `0` | 0 to 200 | Results from the top a reranker reorders; 0 is off. |
 | `rerank_margin` | `1.5` | 0 to 1,000 | The rerank is skipped when the first fused score is this many times the second's. |
@@ -614,7 +614,7 @@ says how to install it).
 | `kiwi check [corpus]` | Checks a snapshot as a pull-request check does, counting every lint error rather than only new ones: it compiles, its ids are unique, it has no lint errors and the policy passes its tests; exit code 1 otherwise. |
 | `kiwi policy test [corpus]` | Runs `.kiwi/policy.tests.yaml`; exit code 1 on a failed case. |
 | `kiwi query [corpus] --tool <map\|search\|read\|trace\|resource> --request <json> --principal <id> [--client cli] [--channel stdio] [--store <dir>] [--shards <n>]` | Answers a tool call on the store's snapshot as that principal gets it, through the same coordinator and shards a server runs. A resource request is `{"uri": "kiwi://atom/{id}@{rev}"}`. |
-| `kiwi bench [corpus] [--questions <file>] [--principals <file>] [--embedder hash] [--repeat <n>] [--shards <n>] [--synthetic <atoms>]… [--scale-calls <n>] [--json] [--baseline <file>]` | Kiwi-Bench: quality per mode on a corpus and its questions (default `fixtures/acme-kb` and `bench/*.yaml`), and latency, bytes read and shard memory per tool at synthetic scale points; exit code 1 on a regression beyond the baseline's tolerances. |
+| `kiwi bench [corpus] [--questions <file>] [--principals <file>] [--embedder hash] [--repeat <n>] [--shards <n>] [--synthetic <atoms>]… [--scale-calls <n>] [--json] [--baseline <file>]` | Kiwi-Bench: quality per mode on a corpus and its questions (default `fixtures/acme-kb` and `bench/*.yaml`), the leak checks of each principal of the principals file (what it must and must not read, and its canary words), and latency, bytes read and shard memory per tool at synthetic scale points; exit code 1 on a leak, a principal denied what it must read, or a regression beyond the baseline's tolerances. |
 
 `build`, `lint`, `check` and `policy test` take the corpus directory (default `.`) and:
 
