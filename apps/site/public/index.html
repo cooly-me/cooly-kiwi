@@ -6,65 +6,88 @@
     <title>Kiwi by Cooly: governed knowledge for AI agents</title>
     <meta
       name="description"
-      content="Kiwi serves the Markdown in your Git repository to AI agents over MCP, with each person's permissions applied before anything is ranked. Every answer is pinned to a commit; every change is a pull request. Open source, on Cloudflare or one Node process."
+      content="Kiwi serves your team's Markdown in Git to AI agents over MCP, with each person's permissions applied before anything is ranked. Open source, on Cloudflare or one Node process."
     />
+    <script>
+      try {
+        const theme = localStorage.getItem("theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#090a0c" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#0a0b0d" media="(prefers-color-scheme: dark)" />
     <link rel="canonical" href="https://kiwi.cooly.me/" />
+    <link rel="alternate" hreflang="en" href="https://kiwi.cooly.me/" />
+    <link rel="alternate" hreflang="vi" href="https://kiwi.cooly.me/vi/" />
+    <link rel="alternate" hreflang="x-default" href="https://kiwi.cooly.me/" />
     <link rel="icon" href="/kiwi.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <link
-      rel="preload"
-      href="/fonts/bevietnampro-latin.woff2"
-      as="font"
-      type="font/woff2"
-      crossorigin
-    />
     <link rel="stylesheet" href="/site.css" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Kiwi by Cooly" />
     <meta property="og:title" content="Kiwi: governed knowledge for AI agents" />
     <meta
       property="og:description"
-      content="Your team's Markdown in Git, served to agents over MCP with each person's permissions applied before ranking. Every answer pinned to a commit; every change a pull request."
+      content="Your team's Markdown in Git, served to AI agents over MCP with each person's permissions applied before ranking."
     />
     <meta property="og:url" content="https://kiwi.cooly.me/" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:locale:alternate" content="vi_VN" />
     <meta property="og:image" content="https://kiwi.cooly.me/kiwi-512.png" />
     <meta property="og:image:alt" content="The Kiwi logo: a pair of eyes at the core of a kiwi" />
     <meta name="twitter:card" content="summary" />
-    <script src="/copy.js" defer></script>
+    <script src="/site.js" defer></script>
   </head>
   <body>
     <a class="skip" href="#main">Skip to content</a>
     <header class="wrap top">
       <a class="brand" href="/" aria-label="Kiwi by Cooly, home">
         <img src="/kiwi.svg" width="32" height="32" alt="" />
-        <b>Kiwi</b>
-        <span>by Cooly</span>
+        Kiwi
       </a>
-      <nav aria-label="Main">
-        <ul class="nav">
-          <li class="local"><a href="#start">Quickstart</a></li>
-          <li>
-            <a href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/deploy.md">Docs</a>
-          </li>
-          <li><a href="https://github.com/cooly-me/cooly-kiwi">GitHub</a></li>
-        </ul>
-      </nav>
+      <div class="tools">
+        <a class="lang" href="/vi/" hreflang="vi" lang="vi">Tiếng Việt</a>
+        <button
+          class="theme"
+          type="button"
+          aria-label="Theme"
+          data-system="Theme: system"
+          data-light="Theme: light"
+          data-dark="Theme: dark"
+        >
+          <svg class="is-system" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.6" />
+            <path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor" />
+          </svg>
+          <svg class="is-light" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.6" />
+            <path
+              d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+            />
+          </svg>
+          <svg class="is-dark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M19.5 14.6A8 8 0 0 1 9.4 4.5a8 8 0 1 0 10.1 10.1Z"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+      </div>
     </header>
 
     <main id="main">
-      <section class="wrap hero" aria-labelledby="hero-title">
+      <section class="wrap hero" aria-labelledby="name">
         <div>
-          <h1 id="hero-title">Governed knowledge for <strong>AI agents</strong>.</h1>
-          <p class="lead">
-            Kiwi serves the Markdown in your Git repository to agents over MCP. Each person's
-            permissions apply before anything is ranked, every answer is pinned to a commit, and
-            every change an agent makes is a pull request.
-          </p>
+          <h1 class="name" id="name">Kiwi <small>by Cooly</small></h1>
+          <p class="what">Governed knowledge for AI&nbsp;agents, over&nbsp;MCP.</p>
           <div class="actions">
             <a
-              class="button"
+              class="button primary"
               href="https://deploy.workers.cloudflare.com/?url=https://github.com/cooly-me/cooly-kiwi"
             >
               Deploy to Cloudflare
@@ -78,390 +101,122 @@
                 />
               </svg>
             </a>
-            <a class="link" href="#self-host">Or run one Node process</a>
+            <a class="button secondary" href="https://github.com/cooly-me/cooly-kiwi">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
+                />
+              </svg>
+              GitHub
+            </a>
           </div>
         </div>
 
-        <figure class="panel" aria-label="An example search answered by Kiwi">
-          <div class="panel-head">
-            <span>kiwi · /mcp</span>
-            <span>alice · claude-code</span>
+        <figure class="term" aria-label="Adding Kiwi to Claude Code, then one search">
+          <div class="term-head">
+            <span>Claude Code</span>
+            <button
+              class="copy"
+              type="button"
+              data-copy="claude mcp add --transport http kiwi https://kiwi.example.com/mcp"
+              data-done="Copied"
+              data-select="Select to copy"
+            >
+              Copy
+            </button>
           </div>
-          <div class="panel-body">
-            <p class="call">
-              <b>kiwi_search</b> {"queries": ["double charge prevention", "idempotency key"]}
+          <pre><span class="p">$ </span>claude mcp add --transport http kiwi https://kiwi.example.com/mcp</pre>
+          <div class="call">
+            <p>
+              <span class="k">kiwi_search</span>
+              <span class="m">{"queries": ["retry duplicate charge"], "limit": 2}</span>
             </p>
-            <ol class="hits">
-              <li class="hit">
-                <span class="lvl">L1</span>
-                <span class="id">glossary#idempotency-key</span>
-                <span class="sum"
-                  >A unique value the client generates once per logical write operation and sends
-                  with every retry of it.</span
-                >
+            <ul class="hits">
+              <li>
+                <span class="ok">L1</span>
+                <p>
+                  ADR-005 · Idempotency keys on every write API › Consequences
+                  <span class="m"
+                    >Retries are now safe everywhere, and clients can retry automatically without
+                    asking the user.</span
+                  >
+                </p>
               </li>
-              <li class="hit">
-                <span class="lvl">L1</span>
-                <span class="id">ADR-005 · Idempotency keys on every write API</span>
-                <span class="sum"
-                  >Required on every write API, stored for 24 hours and used to replay the original
-                  response, so retries never create duplicate charges.</span
-                >
+              <li>
+                <span class="ok">L1</span>
+                <p>
+                  RFC-010 · Checkout as a saga over Kafka › Idempotency
+                  <span class="m">Kafka delivers messages at least once, and buyers retry.</span>
+                </p>
               </li>
-              <li class="hit">
-                <span class="lvl">L1</span>
-                <span class="id">product/checkout/prd#failure-handling</span>
-                <span class="sum"
-                  >What the checkout does when a payment times out, fails or is retried.</span
-                >
-              </li>
-            </ol>
+            </ul>
+            <p class="m">snapshot cd705a8 · 119 of 1,000 tokens</p>
           </div>
-          <figcaption class="panel-foot">
-            <span>snapshot <b>7615fc5</b></span>
-            <span class="meter">
-              <i aria-hidden="true"></i>
-              1,189 of 2,000 tokens
-            </span>
-          </figcaption>
         </figure>
       </section>
 
-      <section class="facts" aria-label="Kiwi in numbers">
-        <div class="wrap">
-          <ul>
+      <section class="wrap" aria-labelledby="permissions">
+        <div class="section">
+          <h2 id="permissions">Permissions before ranking.</h2>
+          <p>
+            Kiwi applies each person's access, set by a Cedar policy in your repository, before it
+            ranks anything, so hidden sections never shape an answer.
+          </p>
+        </div>
+      </section>
+
+      <section class="wrap" aria-labelledby="start">
+        <div class="section">
+          <h2 id="start">Start.</h2>
+          <ul class="steps">
             <li>
-              <b>3</b>
-              <span>zoom levels for every section: its title, an abstract, the full text.</span>
+              <span>Deploy the Worker to your Cloudflare account.</span>
+              <a
+                href="https://deploy.workers.cloudflare.com/?url=https://github.com/cooly-me/cooly-kiwi"
+                >Deploy to Cloudflare</a
+              >
             </li>
             <li>
-              <b>1</b>
-              <span>commit behind every answer, named in the answer and citable later.</span>
+              <span>Install the GitHub App on your knowledge repository.</span>
+              <a href="https://github.com/apps/cooly-kiwi">Cooly Kiwi App</a>
             </li>
             <li>
-              <b>1</b>
-              <span>Worker on Cloudflare, or one Node process, holds the whole server.</span>
-            </li>
-            <li>
-              <b>0</b>
-              <span>bytes of telemetry sent to the Kiwi project. It goes where you send it.</span>
+              <span>Run this in your copy of the Kiwi repository to register the deployment.</span>
+              <div class="term">
+                <div class="term-head">
+                  <span>Terminal</span>
+                  <button
+                    class="copy"
+                    type="button"
+                    data-copy="npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin https://kiwi.example.com"
+                    data-done="Copied"
+                    data-select="Select to copy"
+                  >
+                    Copy
+                  </button>
+                </div>
+                <pre><span class="p">$ </span>npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin https://kiwi.example.com</pre>
+              </div>
             </li>
           </ul>
         </div>
       </section>
 
-      <section class="section" aria-labelledby="why-title">
-        <div class="wrap">
-          <div class="section-head">
-            <h2 id="why-title">Made for agents that work for people.</h2>
-            <p>
-              An agent needs the team's requirements, designs and decisions, with exactly the access
-              its person has, without spending thousands of tokens on whole documents.
-            </p>
-          </div>
-
-          <ol class="rows">
-            <li class="row">
-              <div>
-                <h3>Permissions before ranking.</h3>
-                <p>
-                  <code>KIWIOWNERS</code>, frontmatter and heading attributes place every section in
-                  an access class. A Cedar policy decides which classes the person, the agent's
-                  client and the token's scopes may all read, and search runs only inside that view.
-                </p>
-                <p>
-                  Hidden content changes nothing an agent receives: not results, snippets, scores or
-                  counts.
-                </p>
-              </div>
-              <figure class="figure">
-                <figcaption class="figure-caption">
-                  One search for “checkout take rate”, as two people.
-                </figcaption>
-                <div class="views">
-                  <div class="view">
-                    <p class="view-who">Alice <span>engineering</span></p>
-                    <ol>
-                      <li>product/checkout/prd#basket-flow</li>
-                      <li>product/checkout/prd#metrics</li>
-                      <li>adr/adr-006-integer-money</li>
-                    </ol>
-                  </div>
-                  <div class="view">
-                    <p class="view-who">Fiona <span>finance</span></p>
-                    <ol>
-                      <li class="only">product/checkout/prd#pricing</li>
-                      <li>product/checkout/prd#basket-flow</li>
-                      <li>product/checkout/prd#metrics</li>
-                    </ol>
-                  </div>
-                </div>
-              </figure>
-            </li>
-
-            <li class="row">
-              <div>
-                <h3>Zoom levels and budgets.</h3>
-                <p>
-                  Each section between headings is an atom with a title (L0), an abstract (L1) and
-                  its text (L2), each with a token count. Agents map, search, then read whole
-                  documents.
-                </p>
-                <p>
-                  Every answer fits a budget the agent can raise, and a read the budget cut says
-                  what it left out and how to read on.
-                </p>
-              </div>
-              <figure class="figure">
-                <figcaption class="figure-caption">ADR-005, at each level.</figcaption>
-                <ul class="levels">
-                  <li>
-                    <code>L0</code><span>Idempotency keys on every write API</span
-                    ><small>title</small>
-                  </li>
-                  <li>
-                    <code>L1</code><span>Requires an idempotency key on every write API…</span
-                    ><small>abstract</small>
-                  </li>
-                  <li>
-                    <code>L2</code><span>Context, decision, consequences, alternatives</span
-                    ><small>full text</small>
-                  </li>
-                </ul>
-                <div class="budget">
-                  <div class="bar" aria-hidden="true"><i></i></div>
-                  A read within 300 tokens returns 267, then names the 3 sections it left out.
-                </div>
-              </figure>
-            </li>
-
-            <li class="row">
-              <div>
-                <h3>Every answer pinned to a snapshot.</h3>
-                <p>
-                  Each commit becomes an immutable snapshot, built incrementally from what changed.
-                  Every answer names the commit it came from, and a citation resolves to one section
-                  exactly as it was.
-                </p>
-              </div>
-              <figure class="figure">
-                <figcaption class="figure-caption">The served snapshot moves with main.</figcaption>
-                <ol class="commits">
-                  <li class="served"><code>7615fc5</code><span>served · ADR-007 accepted</span></li>
-                  <li><code>a91c0e2</code><span>glossary: settlement</span></li>
-                  <li><code>3f2b8d4</code><span>checkout PRD: metrics</span></li>
-                </ol>
-                <p class="cite">kiwi://atom/adr/adr-005-idempotency-keys#decision@7615fc5</p>
-              </figure>
-            </li>
-
-            <li class="row">
-              <div>
-                <h3>Writes are pull requests.</h3>
-                <p>
-                  <code>kiwi_propose</code> opens a branch and a pull request on GitHub, linted and
-                  judged on the caller's own view, so a proposal cannot probe hidden content. The
-                  policy decides who may propose a change to each section and who reviews it.
-                </p>
-              </div>
-              <figure class="figure">
-                <p class="pr-title">Checkout PRD: retry window for card payments</p>
-                <p class="pr-meta">into main · proposed by alice through Claude Code</p>
-                <pre class="diff"><span class="del">- Retries stop after 3 attempts.</span>
-<span class="add">+ Retries stop after 3 attempts or 10 minutes,</span>
-<span class="add">+ whichever comes first (ADR-007).</span></pre>
-                <ul class="checks">
-                  <li>
-                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path
-                        d="m3.5 8.5 3 3 6-7"
-                        stroke="currentColor"
-                        stroke-width="1.8"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      /></svg
-                    >No lint findings
-                  </li>
-                  <li class="pending"><i aria-hidden="true"></i>Owner review requested</li>
-                </ul>
-              </figure>
-            </li>
-          </ol>
-        </div>
-      </section>
-
-      <section class="section subtle" id="start" aria-labelledby="start-title">
-        <div class="wrap">
-          <div class="section-head">
-            <h2 id="start-title">Start on Cloudflare.</h2>
-            <p>
-              One Worker holds the server, with R2, Durable Objects, Queues, Workflows, KV and
-              Workers AI, all in your own account.
-            </p>
-          </div>
-
-          <div class="start">
-            <ol class="steps">
-              <li>
-                <h3>Deploy the Worker</h3>
-                <p>
-                  The button copies the repository into your GitHub account and provisions every
-                  resource the Worker uses.
-                </p>
-                <a
-                  class="button"
-                  href="https://deploy.workers.cloudflare.com/?url=https://github.com/cooly-me/cooly-kiwi"
-                  >Deploy to Cloudflare</a
-                >
-              </li>
-              <li>
-                <h3>Install the Cooly Kiwi App</h3>
-                <p>
-                  Install
-                  <a href="https://github.com/apps/cooly-kiwi">the GitHub App</a> on your knowledge
-                  repository, and protect its <code>main</code> branch.
-                </p>
-              </li>
-              <li>
-                <h3>Connect the deployment</h3>
-                <p>
-                  In your copy of the repository, <code>kiwi connect</code> (the operator CLI each
-                  release attaches, run with npx) signs you in to GitHub with a device code, gives
-                  the Worker its key, waits until it serves the key, and registers your deployment
-                  with Kiwi Connect.
-                </p>
-              </li>
-              <li>
-                <h3>Add Kiwi to your agent</h3>
-                <p>
-                  Only clients listed in <code>.kiwi/principals.yaml</code> may sign in: list Claude
-                  Code by its client metadata URL, then add the deployment's <code>/mcp</code> URL.
-                  For claude.ai or another agent, list that client's metadata URL the same way.
-                  People sign in with GitHub.
-                </p>
-              </li>
-            </ol>
-
-            <div class="consoles">
-              <figure class="panel console">
-                <figcaption class="panel-head"><span>Register the deployment</span></figcaption>
-                <pre
-                  data-copy="npx https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz connect --origin https://kiwi.example.com"
-                ><span class="p">$ </span>npx \
-    https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz \
-    connect --origin https://kiwi.example.com</pre>
-              </figure>
-              <figure class="panel console">
-                <figcaption class="panel-head"><span>Claude Code</span></figcaption>
-                <pre
-                  data-copy="claude mcp add --transport http kiwi https://kiwi.example.com/mcp"
-                ><span class="p">$ </span>claude mcp add --transport http kiwi \
-    https://kiwi.example.com/mcp</pre>
-              </figure>
-              <figure class="panel console">
-                <figcaption class="panel-head"><span>.kiwi/principals.yaml</span></figcaption>
-                <pre
-                  data-copy="principals:&#10;  - id: alice&#10;    sso: true&#10;    github: 583231&#10;    groups: [eng]&#10;clients:&#10;  - id: https://claude.ai/oauth/claude-code-client-metadata&#10;admins: [alice]"
-                ><span class="c"># who may sign in, and through which clients</span>
-principals:
-  - id: alice
-    sso: true
-    github: 583231
-    groups: [eng]
-clients:
-  - id: https://claude.ai/oauth/claude-code-client-metadata
-admins: [alice]</pre>
-              </figure>
-              <p class="note">
-                Kiwi Connect relays GitHub's signals and mints short-lived tokens, so you never hold
-                the App's keys. It never sees your content;
-                <a href="/privacy">here is what it handles</a>. You can use a GitHub App of your own
-                instead.
-              </p>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section class="section" id="self-host" aria-labelledby="self-title">
-        <div class="wrap split">
+      <section class="wrap" aria-labelledby="self-host">
+        <div class="section">
+          <h2 id="self-host">Self-host.</h2>
           <div>
-            <h2 id="self-title">Run it yourself.</h2>
             <p>
-              The same server runs as one Node process (Node 22.5 or later), on a machine or in a
-              container. It keeps its data in a directory or an S3 bucket, and calls any
-              OpenAI-compatible endpoint for embeddings and rerank, or none: lexical search needs no
-              model.
+              The same server runs as one Node process or a container, with its data in a directory
+              or an S3 bucket.
             </p>
-            <ul class="checklist">
-              <li>SQLite for the shards, jobs and events; nothing else to run</li>
-              <li>HTTP for remote agents, or stdio for a local one</li>
-              <li>OpenTelemetry for logs, traces and metrics</li>
-            </ul>
-            <p>
-              <a class="link" href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/deploy.md"
-                >Self-hosting guide</a
-              >
-            </p>
+            <a
+              class="go"
+              href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/deploy.md#self-host-with-node"
+              >Self-hosting guide</a
+            >
           </div>
-          <figure class="panel console">
-            <figcaption class="panel-head"><span>One process</span></figcaption>
-            <pre><span class="c"># variables: deploy/node/kiwi.env.example</span>
-<span class="p">$ </span>npx \
-    https://github.com/cooly-me/cooly-kiwi/releases/latest/download/cooly-kiwi.tgz \
-    serve --env-file kiwi.env
-<span class="c"># or the container</span>
-<span class="p">$ </span>docker build -t kiwi .
-<span class="p">$ </span>docker run -p 8787:8787 -v kiwi-data:/data \
-    --env-file kiwi.env kiwi</pre>
-          </figure>
-        </div>
-      </section>
-
-      <section class="section subtle" aria-labelledby="gov-title">
-        <div class="wrap split">
-          <div>
-            <h2 id="gov-title">Governance is code.</h2>
-            <p>
-              Who may read, propose and merge lives in the knowledge repository, beside the content,
-              and is reviewed like any change. A new policy applies with the next snapshot, without
-              a redeploy. There is no admin console to drift from it.
-            </p>
-            <h3>Telemetry you own</h3>
-            <p>
-              Logs, traces and metrics go over OpenTelemetry to your collector. Audit records and
-              product events go out as CloudEvents, signed per Standard Webhooks, and to an archive
-              in your own storage. Audit is never sampled.
-            </p>
-          </div>
-          <div class="figure">
-            <ul class="tree" aria-label="Governance files in the knowledge repository">
-              <li class="dir"><code>.kiwi/</code></li>
-              <li class="in"><code>kiwi.toml</code><span>corpus, sign-in, telemetry</span></li>
-              <li class="in"><code>principals.yaml</code><span>people, agents, clients</span></li>
-              <li class="in"><code>policy.cedar</code><span>who reads, proposes, merges</span></li>
-              <li class="in"><code>policy.tests.yaml</code><span>the policy's unit tests</span></li>
-              <li><code>KIWIOWNERS</code><span>access and owners by path</span></li>
-            </ul>
-          </div>
-        </div>
-      </section>
-
-      <section class="wrap closing" aria-labelledby="oss-title">
-        <div>
-          <h2 id="oss-title">Open source, Apache-2.0.</h2>
-          <p>
-            Kiwi is built by Cooly and developed in the open. Read the architecture, run the tests,
-            and report a permission leak as the security bug it is.
-          </p>
-        </div>
-        <div class="actions">
-          <a class="link" href="https://github.com/cooly-me/cooly-kiwi">View on GitHub</a>
-          <a
-            class="link"
-            href="https://github.com/cooly-me/cooly-kiwi/blob/main/docs/architecture.md"
-            >Architecture</a
-          >
         </div>
       </section>
     </main>

@@ -17,7 +17,7 @@ Each change (1 to 20 per proposal) takes one of four forms:
 | Form | Use it to |
 | --- | --- |
 | `{"section": "adr/adr-005-idempotency-keys#decision", "content": "..."}` | rewrite the body of one section; its heading line, anchor and access attributes are kept |
-| `{"path": "adr/adr-003-sync-capture.md", "set": {"status": "deprecated"}}` | set frontmatter keys (status, review_by, owner, supersedes...) without touching the rest |
+| `{"path": "adr/adr-003-sync-capture.md", "set": {"status": "deprecated"}}` | set frontmatter keys (status, review_by, owner, supersedes...); other keys keep their values |
 | `{"path": "adr/adr-009-retry-budgets.md", "content": "---\nid: ADR-009..."}` | create a document, or replace a whole file |
 | `{"path": "notes/old.md"}` | delete a file (rarely right: prefer `deprecated`) |
 
@@ -121,14 +121,15 @@ directory one (`kiwi_read` shows a document's owner).
 
 - Paths are relative to the corpus root and end in `.md`; `.kiwi/`, `KIWIOWNERS` and the
   root `README.md` cannot be proposed.
-- `set` values are JSON: strings, numbers, booleans or lists (`{"tags": ["payments"]}`).
+- `set` values are JSON (`{"tags": ["payments"]}`); `null` removes a key. The frontmatter is
+  written again as YAML, so comments inside it are not kept.
 - The rationale is what reviewers read: what changed, why, and where the facts come from
   (a meeting, an incident, a question nobody could answer).
 
 ## After proposing
 
-The answer is `proposal` (`link`, `number`, `branch`, `title`, `files`, `merge`,
-`owner_review`) and `lint`, sometimes with a `note`.
+The answer is `proposal` (`link`, `number`, `branch`, `base`, `title`, `files`, `merge`,
+`owner_review`) and `lint`.
 
 - Give the user the `link`, and say whether they may merge it themselves
   (`merge: "direct"`) or a reviewer must approve it (`merge: "review"`). With
@@ -138,3 +139,6 @@ The answer is `proposal` (`link`, `number`, `branch`, `title`, `files`, `merge`,
   term) with a new proposal; mention warnings.
 - Do not tell the user the knowledge base changed: it changes once the pull request
   merges and Kiwi builds the new commit.
+- If `kiwi_propose` fails with a timeout or a network error, do not call it again at once:
+  each call opens its own branch and pull request. Ask the user to look for the pull request
+  first.

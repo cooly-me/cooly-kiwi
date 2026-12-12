@@ -1,13 +1,14 @@
 # Kiwi Connect
 
 Kiwi Connect is the small service the Kiwi project runs so that self-hosted deployments can use
-one shared GitHub App (see [docs/architecture.md](../../docs/architecture.md), "GitHub and Kiwi
-Connect"). It is one Cloudflare Worker and one SQLite Durable Object class, `ConnectDO`, with one
+one shared GitHub App (see [docs/design.md](../../docs/design.md#github-and-kiwi-connect)). It is one Cloudflare Worker and one SQLite Durable Object class, `ConnectDO`, with one
 object per App installation. The object's name is an HMAC of the installation id, so names are
 opaque. Connect does three things for the deployment registered on an installation:
 
-- **Signal relay.** It verifies each GitHub webhook and forwards a minimal signed signal: ids,
-  refs, shas, the PR number and the event kind. It never forwards content, commit messages or
+- **Signal relay.** It verifies each GitHub webhook and forwards a minimal signed signal: the
+  event and its action, the installation, the repository's id and name, refs and shas, the
+  pull request's number, base branch and merge state, and the repositories an installation
+  gained or lost. It never forwards content, commit messages or
   authors. Delivery is retried with backoff and happens once per GitHub delivery id.
 - **Installation tokens.** It mints one-hour installation tokens for the deployment's signed
   requests, narrowed to the repositories and permissions asked for. Each mint is recorded.
@@ -50,7 +51,7 @@ Every error is JSON, `{ "error": <code>, "message": <text> }`. The codes are `in
 
 - Header: `typ: kiwi-signal+jwt`.
 - Claims: `iss` (Connect), `aud` (the deployment's origin), `jti` (the GitHub delivery id),
-  `exp` (5 minutes) and `signal`, with the fields `delivery`, `kind`, `action`,
+  `iat`, `exp` (5 minutes) and `signal`, with the fields `delivery`, `kind`, `action`,
   `installationId`, `repository {id, name}`, `ref`, `sha`, `before`, `forced`, `pullRequest`,
   `baseRef`, `merged`, `repositoriesAdded` and `repositoriesRemoved`.
 - Any 2xx answer counts as delivered. A 4xx answer other than 408, 425 or 429 is final.
@@ -100,7 +101,7 @@ registered: a request naming an installation nobody registered stores nothing.
 | Limit | Key | Where |
 | --- | --- | --- |
 | 300 requests a minute (`RL_IP`) | client IP | every endpoint but `/webhook` and `/.well-known/*`, before routing |
-| 30 refusals a minute (`RL_AUTH_FAIL`) | client IP | each refusal an unauthenticated caller provokes (bad signature, unknown key, replay, unknown installation, unknown sign-in…) |
+| 30 refusals a minute (`RL_AUTH_FAIL`) | client IP | each refusal of a signed request or a sign-in callback an unauthenticated caller provokes (bad signature, unknown key, replay, unknown installation, unknown sign-in…) |
 | 30 sign-ins a minute (`RL_LOGIN`) | client IP | `/login`; nobody can lock an installation's people out |
 | 5 registrations a minute (`RL_REGISTER`) | verified GitHub user | `/register`, after the token is verified |
 | 60 tokens and 60 audit reads a minute | installation | in the object, after the request's signature, key and `jti` are verified |

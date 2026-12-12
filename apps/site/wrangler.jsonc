@@ -9,8 +9,9 @@
   "workers_dev": false,
   "assets": {
     "directory": "./public",
-    // /privacy serves privacy.html; /privacy.html redirects to /privacy.
-    "html_handling": "drop-trailing-slash",
+    // /privacy serves privacy.html and /vi/ serves vi/index.html; /privacy.html redirects to
+    // /privacy and /vi to /vi/.
+    "html_handling": "auto-trailing-slash",
     "not_found_handling": "404-page",
   },
   // Static pages log nothing.
