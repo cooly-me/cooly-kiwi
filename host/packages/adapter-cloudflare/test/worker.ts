@@ -46,6 +46,8 @@ export const buildState = {
   github: new FakeGitHub(),
   embedder: new FakeEmbedder(),
   reranker: new FakeReranker(),
+  /** Whether a read on one shard runs on its ShardDO (the default) or round by round. */
+  onShard: true,
 };
 
 /** The embedder of the current test. */
@@ -69,6 +71,7 @@ export const buildComponents = (env: KiwiEnv) =>
     githubApi: FAKE_GITHUB_API,
     archiveThreshold: 3,
     rewriteBatch: 1,
+    onShard: buildState.onShard,
     embedder,
     reranker: {
       get model() {
@@ -131,7 +134,8 @@ export const components = (env: KiwiEnv): WorkerComponents => {
 
 export class ShardDO extends KiwiShardDO {
   constructor(ctx: DurableObjectState, env: KiwiEnv) {
-    super(ctx, env, components(env).shardEngines);
+    // A read on one shard runs here, with the build components' embedder and reranker.
+    super(ctx, env, components(env).shardEngines, buildComponents(env).shardPlugins);
   }
 }
 

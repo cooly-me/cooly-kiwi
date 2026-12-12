@@ -6,9 +6,12 @@ import {
   getVerified,
   sha256Hex,
   utf8,
+  ImmutableCache,
   type BlobStore,
+  type CacheSpace,
   type CorpusCoordinator,
   type Pointer,
+  type TelemetryScope,
 } from "@kiwi/ports";
 import { z } from "zod";
 import type { CorpusSnapshot } from "./orchestration.js";
@@ -106,6 +109,29 @@ export async function readManifest(blobs: BlobStore, id: string): Promise<Uint8A
   return bytes;
 }
 
+/** A snapshot's parsed governance: what a request reads to learn who may call. */
+interface ParsedGovernance {
+  readonly governance: Governance;
+  readonly settings: ServerSettings;
+  readonly files: Readonly<Record<string, string>>;
+}
+
+/**
+ * Parsed governance, by the hash its pointer names (or the manifest it was read from): the
+ * same files parse to the same governance, so one parse serves every request.
+ */
+export const GOVERNANCE_SPACE: CacheSpace<ParsedGovernance> = Object.freeze({
+  name: "governance",
+  size: (parsed: ParsedGovernance) =>
+    3 * Object.values(parsed.files).reduce((sum, text) => sum + text.length, 0),
+});
+
+/** A manifest's bytes by its id, checked against it once when read. */
+export const MANIFEST_SPACE: CacheSpace<Uint8Array> = Object.freeze({
+  name: "manifest",
+  size: (bytes: Uint8Array) => bytes.byteLength,
+});
+
 /** A corpus's served snapshot with the server's settings from its governance. */
 export interface ServedSnapshot extends CorpusSnapshot {
   readonly settings: ServerSettings;
@@ -115,39 +141,44 @@ export interface ServedSnapshot extends CorpusSnapshot {
 
 /**
  * Resolves a corpus's served snapshot: the coordinator's pointer, then the governance of
- * the manifest it names. Every request resolves it again, so a governance change applies to
- * the next request; the parsed governance of a manifest is remembered by this instance (one
- * request on Cloudflare, the process on Node), and its files are kept beside the manifest so
- * a request never reads a whole manifest to learn who may call.
+ * the manifest it names. Every request resolves the pointer again, so a governance change
+ * applies to the next request. What the pointer names is content-addressed, so the parsed
+ * governance and the manifest's bytes are kept in the {@link ImmutableCache} given (the
+ * isolate's on Cloudflare, the process's on Node; this instance's own by default), and a
+ * request reads them from the blob store only the first time.
  */
 export class Snapshots {
   readonly #coordinator: CorpusCoordinator;
   readonly #blobs: BlobStore;
   readonly #engine: KiwiEngine;
-  readonly #parsed = new Map<
-    string,
-    {
-      governance: Governance;
-      settings: ServerSettings;
-      files: Readonly<Record<string, string>>;
-    }
-  >();
+  readonly #cache: ImmutableCache;
 
-  constructor(coordinator: CorpusCoordinator, blobs: BlobStore, engine: KiwiEngine) {
+  constructor(
+    coordinator: CorpusCoordinator,
+    blobs: BlobStore,
+    engine: KiwiEngine,
+    cache: ImmutableCache = new ImmutableCache(),
+  ) {
     this.#coordinator = coordinator;
     this.#blobs = blobs;
     this.#engine = engine;
+    this.#cache = cache;
   }
 
   /** The served snapshot of `corpus`, or `null` before its first publish. */
-  async current(corpus: string): Promise<ServedSnapshot | null> {
-    const pointer = await this.#coordinator.corpus(corpus).head();
-    return pointer === null ? null : this.at(corpus, pointer);
+  async current(corpus: string, scope?: TelemetryScope): Promise<ServedSnapshot | null> {
+    const head = (): Promise<Pointer | null> => this.#coordinator.corpus(corpus).head();
+    const pointer = await (scope === undefined ? head() : scope.span("kiwi.pointer", {}, head));
+    return pointer === null ? null : this.at(corpus, pointer, scope);
   }
 
-  async at(corpus: string, pointer: Pointer): Promise<ServedSnapshot> {
-    const parsed = await this.#governanceOf(pointer);
+  async at(corpus: string, pointer: Pointer, scope?: TelemetryScope): Promise<ServedSnapshot> {
+    const governance = (): ReturnType<Snapshots["governanceOf"]> => this.governanceOf(pointer);
+    const parsed = await (scope === undefined
+      ? governance()
+      : scope.span("kiwi.governance", {}, governance));
     const blobs = this.#blobs;
+    const cache = this.#cache;
     let manifest: Uint8Array | null = null;
     return {
       corpus,
@@ -156,25 +187,23 @@ export class Snapshots {
       settings: parsed.settings,
       governanceFiles: parsed.files,
       async manifest(): Promise<Uint8Array> {
-        manifest ??= await readManifest(blobs, pointer.manifest);
+        manifest ??= await cache.load(MANIFEST_SPACE, pointer.manifest, () =>
+          readManifest(blobs, pointer.manifest),
+        );
         return manifest;
       },
     };
   }
 
-  async #governanceOf(pointer: Pointer): Promise<{
-    governance: Governance;
-    settings: ServerSettings;
-    files: Readonly<Record<string, string>>;
-  }> {
-    const known = this.#parsed.get(pointer.manifest);
-    if (known !== undefined) {
-      return known;
-    }
-    const files = await governanceFiles(this.#blobs, this.#engine, pointer);
-    const governance = this.#engine.governance(files);
-    const parsed = { governance, settings: readSettings(governance.kiwiToml), files };
-    this.#parsed.set(pointer.manifest, parsed);
-    return parsed;
+  /** The parsed governance a pointer serves. */
+  governanceOf(pointer: Pointer): Promise<ParsedGovernance> {
+    // The governance JSON's hash names its files; a pointer without one reads them from
+    // its manifest, whose id names them as well.
+    const key = pointer.governance ?? `manifest:${pointer.manifest}`;
+    return this.#cache.load(GOVERNANCE_SPACE, key, async () => {
+      const files = await governanceFiles(this.#blobs, this.#engine, pointer);
+      const governance = this.#engine.governance(files);
+      return { governance, settings: readSettings(governance.kiwiToml), files };
+    });
   }
 }

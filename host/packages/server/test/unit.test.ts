@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { parse as parseToml } from "smol-toml";
 import { describe, expect, it } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { NoopTelemetry } from "@kiwi/ports";
 import { ManualClock } from "@kiwi/ports/testing";
 import { FakeEngine } from "@kiwi/engine/testing";
 import {
@@ -22,6 +23,8 @@ import {
   readLabels,
   readSettings,
   recordCorpora,
+  ServerTimings,
+  TimingTelemetry,
   scopesSupported,
   signWebhook,
   stdioCaller,
@@ -54,6 +57,7 @@ describe("configuration", () => {
       repository: null,
       branch: "main",
       shards: 1,
+      serverTiming: false,
     });
     expect(
       readConfig({
@@ -374,5 +378,28 @@ describe("OIDC sign-in", () => {
     await expect(
       ok.signIn.complete("https://kiwi.example.com/oauth/callback?state=forged&code=c", ok.secrets),
     ).rejects.toThrow(SignInFailed);
+  });
+});
+
+describe("server timing", () => {
+  it("sums each phase, counts repeats, and names notes without durations", async () => {
+    let now = 1_000;
+    const timings = new ServerTimings({ now: () => now }, async () => {});
+    const telemetry = new TimingTelemetry(new NoopTelemetry(), timings);
+    await telemetry.span("kiwi.session", {}, async () => {
+      now += 120;
+    });
+    for (const ms of [10, 15]) {
+      await telemetry.span("kiwi.tool kiwi_search", {}, (span) =>
+        span.span("kiwi.call.shard.query", {}, async () => {
+          now += ms;
+        }),
+      );
+    }
+    timings.note("kiwi.cache", 'hits 1 misses "2"');
+    expect(timings.header()).toBe(
+      'kiwi.session;dur=120, kiwi.call.shard.query;dur=25;desc="x2", ' +
+        'kiwi.tool-kiwi_search;dur=25;desc="x2", kiwi.cache;desc="hits 1 misses 2"',
+    );
   });
 });

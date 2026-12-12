@@ -15,6 +15,7 @@ import {
   type ShardClient,
   type ShardEngineFactory,
   type ShardHost,
+  type ShardPlugins,
   type ShardRef,
   type ShardRequest,
 } from "@kiwi/ports";
@@ -31,17 +32,24 @@ export interface KiwiActorStub<Request> {
 /**
  * The `ShardDO` class over an engine factory: one object per `(corpus, shard)`, holding the
  * shard's segments, memtable and audit chain in its SQLite storage. The Worker entry
- * subclasses it with a two-argument constructor that names its engine.
+ * subclasses it with a two-argument constructor that names its engine, and the plugins a
+ * read run on the shard reaches (without them, every read is answered round by round).
  */
 export class KiwiShardDO extends DurableObject<KiwiEnv> implements KiwiActorStub<ShardRequest> {
   readonly #core: ShardCore;
 
-  constructor(ctx: DurableObjectState, env: KiwiEnv, engines: ShardEngineFactory) {
+  constructor(
+    ctx: DurableObjectState,
+    env: KiwiEnv,
+    engines: ShardEngineFactory,
+    plugins: ShardPlugins | null = null,
+  ) {
     super(ctx, env);
     this.#core = new ShardCore(
       new DurableSqlStore(ctx.storage),
       new R2BlobStore(env.KIWI_BLOBS),
       engines,
+      plugins,
     );
   }
 

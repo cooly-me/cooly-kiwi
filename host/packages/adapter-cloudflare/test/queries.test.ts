@@ -19,7 +19,9 @@ import {
 } from "../src/index.js";
 import { buildComponents, buildState } from "./worker.js";
 
-describeQueries("Cloudflare", async (): Promise<QueryHarness> => {
+/** The read tools on one shard: run on its ShardDO in one call, or round by round. */
+const harness = (onShard: boolean) => async (): Promise<QueryHarness> => {
+  buildState.onShard = onShard;
   buildState.corpus = uniqueName("corpus");
   buildState.github = new FakeGitHub();
   buildState.embedder = new FakeEmbedder();
@@ -73,4 +75,7 @@ describeQueries("Cloudflare", async (): Promise<QueryHarness> => {
       throw new Error(`job ${id} did not settle`);
     },
   };
-});
+};
+
+describeQueries("Cloudflare, on the shard", harness(true));
+describeQueries("Cloudflare, round by round", harness(false));

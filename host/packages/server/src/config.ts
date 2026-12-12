@@ -18,6 +18,7 @@ import { z } from "zod";
  * | `KIWI_REPOSITORY` | the knowledge repository, `owner/name` (builds, PR checks, proposals) |
  * | `KIWI_BRANCH` | the branch served (default `main`) |
  * | `KIWI_SHARDS` | shards each corpus spreads its segments over (1 to 64, default 1) |
+ * | `KIWI_SERVER_TIMING` | `on` adds a `Server-Timing` header of each request's phases (default `off`) |
  *
  * Secrets: `KIWI_CONNECT_KEY` (the deployment's ES256 private JWK, with `connect`) and
  * `KIWI_CONNECT_KEY_NEXT` (the key being registered, which `/connect/verify` proves);
@@ -35,6 +36,11 @@ export interface DeploymentConfig {
   readonly branch: string;
   /** Shards each corpus spreads its segments over: builds activate and queries read by it. */
   readonly shards: number;
+  /**
+   * Whether responses carry a `Server-Timing` header of the request's phases. It names
+   * phases and durations only; MCP answers are then sent whole rather than streamed.
+   */
+  readonly serverTiming: boolean;
 }
 
 export type ForgeConfig =
@@ -83,6 +89,7 @@ const envSchema = z.object({
     .regex(/^[A-Za-z0-9._/-]{1,200}$/)
     .default("main"),
   KIWI_SHARDS: z.coerce.number().int().min(1).max(64).default(1),
+  KIWI_SERVER_TIMING: z.enum(["on", "off"]).default("off"),
 });
 
 export class ConfigError extends Error {
@@ -125,6 +132,7 @@ export function readConfig(env: Readonly<Record<string, unknown>>): DeploymentCo
     repository: vars.KIWI_REPOSITORY ?? null,
     branch: vars.KIWI_BRANCH,
     shards: vars.KIWI_SHARDS,
+    serverTiming: vars.KIWI_SERVER_TIMING === "on",
   };
 }
 

@@ -26,7 +26,11 @@ afterAll(async () => {
 
 const [module, queryModule] = await Promise.all([loadBuildModule(), loadQueryModule()]);
 
-describeQueries("Node", async (): Promise<QueryHarness> => {
+/**
+ * The read tools over two shards a corpus (round by round), and over one (each read run on
+ * its shard in one call).
+ */
+const harness = (shards: "1" | "2") => async (): Promise<QueryHarness> => {
   const corpus = uniqueName("corpus");
   const github = new FakeGitHub();
   const embedder = new FakeEmbedder();
@@ -52,9 +56,9 @@ describeQueries("Node", async (): Promise<QueryHarness> => {
       KIWI_GITHUB_CLIENT_ID: "client",
       KIWI_INSTALLATION_ID: "42",
       KIWI_REPOSITORY: github.repository,
-      // No cursor secret: cursors use the one the coordinator generates. Two shards a corpus:
-      // builds activate and queries read by the one setting.
-      KIWI_SHARDS: "2",
+      // No cursor secret: cursors use the one the coordinator generates. Builds activate and
+      // queries read by the one setting.
+      KIWI_SHARDS: shards,
     },
     dataDir: join(root, corpus),
     components,
@@ -89,4 +93,7 @@ describeQueries("Node", async (): Promise<QueryHarness> => {
       throw new Error(`job ${id} did not settle`);
     },
   };
-});
+};
+
+describeQueries("Node, two shards", harness("2"));
+describeQueries("Node, one shard", harness("1"));

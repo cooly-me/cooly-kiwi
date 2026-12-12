@@ -216,14 +216,23 @@ export class BuildOrchestration {
     started.push(...(await scheduleRewrites(context)));
     const corpora = [context.corpus];
     const governance = await servedGovernance(context);
+    const published: string[] = [];
     for (const name of governance?.records.keys() ?? []) {
       corpora.push(name);
+      if ((await context.coordinatorOf(name).head()) !== null) {
+        published.push(name);
+      }
       const status = await context.deps.shards
         .shard({ corpus: name, shard: MEMTABLE_SHARD })
         .status();
       if (status.memtableRows > 0) {
         started.push(await startFlush(context, name));
       }
+    }
+    // Calls read only the record corpora that have published (Session.published); a flush
+    // records its own, and this records every one, once and again each tick.
+    if (governance !== null) {
+      await context.coordinatorOf(context.corpus).notePublished(published, true);
     }
     if (context.deps.embedder !== null) {
       for (const corpus of corpora) {

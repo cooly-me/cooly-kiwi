@@ -19,7 +19,9 @@ export type PortErrorCode =
   /** A write carried a generation older than the one the actor already holds. */
   | "superseded"
   /** The actor holds all it may for now (a full memtable): retry once it has flushed. */
-  | "busy";
+  | "busy"
+  /** The actor cannot do this (an engine or plugins it was not given): ask another way. */
+  | "unsupported";
 
 export class PortError extends Error {
   override readonly name = "PortError";

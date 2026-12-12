@@ -7,6 +7,7 @@ export * from "./clock.js";
 export * from "./coordinator.js";
 export * from "./errors.js";
 export * from "./events.js";
+export * from "./immutable-cache.js";
 export * from "./jobs.js";
 export * from "./json.js";
 export * from "./platform.js";

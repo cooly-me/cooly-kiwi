@@ -1,6 +1,7 @@
 import type { ForgeCredentials } from "@kiwi/connect-client";
 import type { KiwiEngine } from "@kiwi/engine";
 import {
+  ImmutableCache,
   PortError,
   GOVERNANCE_SECRET_PREFIX,
   randomId,
@@ -48,6 +49,11 @@ export interface KiwiComponents {
   readonly signals: SignalRouter | null;
   /** The job kinds the job runner registers (builds and the like). */
   readonly jobs: JobCatalog;
+  /**
+   * The isolate's (or process's) cache of content-addressed values: parsed governance,
+   * manifests, views. A runtime without one keeps its own, for its lifetime.
+   */
+  readonly cache?: ImmutableCache;
 }
 
 /**
@@ -109,12 +115,15 @@ export interface ServerDeps {
 /**
  * The per-instance helpers every part of the server shares: on Cloudflare one instance
  * serves one request (or one batch, one tick), on Node the process. Nothing here outlives
- * its instance, so there is no module state.
+ * its instance but the components' {@link ImmutableCache} of content-addressed values,
+ * which the isolate (or process) shares.
  */
 export class Runtime {
   readonly deps: ServerDeps;
   readonly snapshots: Snapshots;
   readonly audit: AuditLog;
+  /** Content-addressed values, kept beyond this instance when the components share them. */
+  readonly cache: ImmutableCache;
   /** The secrets `kiwi.toml` may name. */
   readonly governanceSecrets: GovernanceSecrets;
   /** Seals the cursors answers carry. */
@@ -131,7 +140,13 @@ export class Runtime {
       deps.coordinator.corpus(deps.config.corpus),
       () => deps.clock.now(),
     );
-    this.snapshots = new Snapshots(deps.coordinator, deps.blobs, deps.components.engine);
+    this.cache = deps.components.cache ?? new ImmutableCache();
+    this.snapshots = new Snapshots(
+      deps.coordinator,
+      deps.blobs,
+      deps.components.engine,
+      this.cache,
+    );
     this.audit = new AuditLog({
       shards: deps.shards,
       coordinator: deps.coordinator,

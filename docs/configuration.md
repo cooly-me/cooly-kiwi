@@ -306,12 +306,17 @@ at start.
 | `KIWI_GITHUB_APP_ID`, `KIWI_GITHUB_CLIENT_ID` | | Your own App's id (or client id) and client id, with `github-app`. |
 | `KIWI_REPOSITORY` | | The knowledge repository, `owner/name`: builds, checks and proposals need it. |
 | `KIWI_BRANCH` | `main` | The branch whose head is served. |
-| `KIWI_SHARDS` | `1` | Shards each corpus spreads its segments over, 1 to 64. Answers do not depend on it. |
+| `KIWI_SHARDS` | `1` | Shards each corpus spreads its segments over, 1 to 64. Answers do not depend on it. With one, a read runs on its shard in one round trip. |
+| `KIWI_EMBEDDER` | `off` | The query and build embedder: `off` (answers are lexical and no text reaches a model), `workers-ai` (Cloudflare) or `openai` (Node, the endpoint `KIWI_EMBED_URL` names). |
+| `KIWI_RERANKER` | `off` | The reranker: `off` (the fused order stands), `workers-ai` (Cloudflare) or `openai` (Node, `KIWI_RERANK_URL`). |
+| `KIWI_SERVER_TIMING` | `off` | `on` adds a `Server-Timing` header to every response: each phase of the request (the coordinator's session, governance, the snapshots, the read on the shard or each round's calls, the audit append) with its milliseconds and count, and the isolate cache's hits and misses. It names phases only, never a principal or a query; MCP answers are then sent whole rather than streamed. |
 
 Cloudflare only:
 
 | Variable | Meaning |
 | --- | --- |
+| `KIWI_LOCATION_HINT` | Where every Kiwi Durable Object is created: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `oc`, `afr` or `me`, near the people who read the knowledge base. Unset to create each near the first request that names it. Set before the first deploy, with the `KIWI_BLOBS` bucket created in the same location; it places only objects not yet created, and a jurisdiction wins over it ([deploy.md](deploy.md#2-choose-where-data-lives-optional)). |
+| `KIWI_AI_GATEWAY` | An AI Gateway's id on the account: every Workers AI call goes through it, cached for a week. |
 | `KIWI_JURISDICTION` | `eu`, `us` or `fedramp`: every Kiwi Durable Object is created and stores its data in that jurisdiction. Unset for none; any other value fails every request. Set before the first deploy, with the same `jurisdiction` on the `KIWI_BLOBS` bucket and the `KIWI_JOBS` Workflow ([deploy.md](deploy.md#2-choose-where-data-lives-optional)). |
 | `KIWI_WORKERS_AI` | With a jurisdiction, `on` keeps Workers AI, which is otherwise off. |
 
@@ -322,9 +327,9 @@ Node only:
 | `KIWI_DATA_DIR` | (required) | Where the SQLite files, the secret files and, without S3, the blobs live. |
 | `KIWI_S3_BUCKET`, `KIWI_S3_ENDPOINT`, `KIWI_S3_REGION`, `KIWI_S3_PREFIX` | region `auto` | An S3-compatible bucket for the blobs, addressed path-style. With a bucket, the endpoint and both keys are required. |
 | `KIWI_S3_ACCESS_KEY_ID` | | Its access key id (the secret key is a [secret](#secrets)). |
-| `KIWI_EMBED_URL`, `KIWI_EMBED_MODEL`, `KIWI_EMBED_DIMENSIONS` | none | An OpenAI-compatible embedding endpoint (`POST <url>/embeddings`), its model and vector length (1 to 8192), required together. Without them, answers are lexical. |
+| `KIWI_EMBED_URL`, `KIWI_EMBED_MODEL`, `KIWI_EMBED_DIMENSIONS` | none | An OpenAI-compatible embedding endpoint (`POST <url>/embeddings`), its model and vector length (1 to 8192), required together with `KIWI_EMBEDDER=openai`, and refused without it. |
 | `KIWI_EMBED_QUERY_PREFIX`, `KIWI_EMBED_DOCUMENT_PREFIX` | empty | Text put before each query and each passage, for models with task prompts (e5's `query: `). |
-| `KIWI_RERANK_URL`, `KIWI_RERANK_MODEL` | none | A rerank endpoint (`POST <url>/rerank`, `{model, query, documents, top_n}` as vLLM, TEI and Jina serve) and its model, required together. |
+| `KIWI_RERANK_URL`, `KIWI_RERANK_MODEL` | none | A rerank endpoint (`POST <url>/rerank`, `{model, query, documents, top_n}` as vLLM, TEI and Jina serve) and its model, required together with `KIWI_RERANKER=openai`, and refused without it. |
 | `KIWI_INTERNAL_HOSTS` | none | Comma-separated `host[:port]`s (`[v6]:port`; no port means 80 and 443) on a private network that any outbound request may reach. Every other request reaches public addresses only; the S3, embedding and rerank clients reach their own endpoints without it. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` | none | The deployment's own OpenTelemetry collector, and its headers (`name=value,…`, values URL-encoded). |
 | `KIWI_COMPONENTS` | the bundled engine | A module whose default export is `(env) => components`, replacing the engine binding. |

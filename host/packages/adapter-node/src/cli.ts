@@ -27,6 +27,7 @@ import type { KiwiNodeOptions, NodeComponents } from "./serve.js";
  * | `KIWI_COMPONENTS` | a module whose default export is `(env) => components`; by default the engine's wasm modules next to the entry |
  * | `KIWI_CONNECT_KEY`, `KIWI_CONNECT_KEY_NEXT` | the Connect key, and the one being registered |
  * | `KIWI_S3_ENDPOINT`, `KIWI_S3_BUCKET`, `KIWI_S3_REGION`, `KIWI_S3_PREFIX`, `KIWI_S3_ACCESS_KEY_ID`, `KIWI_S3_SECRET_ACCESS_KEY` | an S3 bucket instead of the filesystem |
+ * | `KIWI_EMBEDDER`, `KIWI_RERANKER` | `off` (default) or `openai`: whether the endpoints below serve queries and builds |
  * | `KIWI_EMBED_URL`, `KIWI_EMBED_MODEL`, `KIWI_EMBED_DIMENSIONS`, `KIWI_EMBED_API_KEY`, `KIWI_EMBED_QUERY_PREFIX`, `KIWI_EMBED_DOCUMENT_PREFIX` | an OpenAI-compatible embedding endpoint |
  * | `KIWI_RERANK_URL`, `KIWI_RERANK_MODEL`, `KIWI_RERANK_API_KEY` | a rerank endpoint (`/rerank`, the shape vLLM, TEI and Jina serve) |
  * | `KIWI_INTERNAL_HOSTS` | `host[:port]`s on the private network every outbound request may reach (comma-separated; no port: 80 and 443) |
@@ -102,11 +103,37 @@ export function blobsOf(env: NodeEnv): NodeHostConfig["blobs"] {
   };
 }
 
+/**
+ * Whether the plugin `name` (`KIWI_EMBEDDER`, `KIWI_RERANKER`) is served: `off` by default,
+ * `openai` through the endpoint `url` names. Models are opt-in, and an endpoint configured
+ * while its plugin is off is refused rather than ignored.
+ */
+function modelChosen(env: NodeEnv, name: string, url: string): boolean {
+  const value = optional(env, name) ?? "off";
+  if (value === "openai") {
+    if (optional(env, url) === undefined) {
+      throw new UsageError(`${name}=openai needs ${url}`);
+    }
+    return true;
+  }
+  if (value !== "off") {
+    throw new UsageError(
+      value === "workers-ai"
+        ? `${name} workers-ai is Cloudflare's; on Node use openai or off`
+        : `${name} is off or openai`,
+    );
+  }
+  if (optional(env, url) !== undefined) {
+    throw new UsageError(`${url} is set while ${name} is off: set ${name}=openai to use it`);
+  }
+  return false;
+}
+
 /** The OpenAI-compatible embedding endpoint, or `undefined` for lexical answers only. */
 export function embedderOf(
   env: NodeEnv,
 ): (OpenAIEmbeddingOptions & { readonly dimensions: number }) | undefined {
-  if (optional(env, "KIWI_EMBED_URL") === undefined) {
+  if (!modelChosen(env, "KIWI_EMBEDDER", "KIWI_EMBED_URL")) {
     return undefined;
   }
   const dimensions = Number(required(env, "KIWI_EMBED_DIMENSIONS"));
@@ -129,7 +156,7 @@ export function embedderOf(
 
 /** The rerank endpoint, or `undefined` for none. */
 export function rerankerOf(env: NodeEnv): OpenAICompatibleOptions | undefined {
-  if (optional(env, "KIWI_RERANK_URL") === undefined) {
+  if (!modelChosen(env, "KIWI_RERANKER", "KIWI_RERANK_URL")) {
     return undefined;
   }
   const baseUrl = httpUrl(env, "KIWI_RERANK_URL");

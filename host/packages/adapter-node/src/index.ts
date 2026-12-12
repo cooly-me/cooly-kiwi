@@ -24,6 +24,7 @@ import {
   type ScheduledTask,
   type Secrets,
   type ShardEngineFactory,
+  type ShardPlugins,
   type ShardHost,
   type Telemetry,
 } from "@kiwi/ports";
@@ -50,6 +51,8 @@ export interface NodeHostConfig {
   /** The blob store: the filesystem under `dataDir/blobs`, or an S3-compatible bucket. */
   readonly blobs: { readonly kind: "fs" } | ({ readonly kind: "s3" } & S3BlobStoreOptions);
   readonly engines: ShardEngineFactory;
+  /** What a read run on a shard reaches beyond it (the query embedder, the reranker). */
+  readonly plugins?: ShardPlugins | null;
   readonly jobs: readonly JobDefinition[];
   readonly consumers: readonly EventConsumer[];
   /** How the outbox retries and dead-letters (the ports' default otherwise). */
@@ -101,6 +104,7 @@ export function createNodeHost(config: NodeHostConfig): NodeHost {
     directory: join(config.dataDir, "shards"),
     blobs,
     engines: config.engines,
+    plugins: config.plugins ?? null,
   });
   const coordinator = new NodeCorpusCoordinator({
     directory: join(config.dataDir, "corpora"),

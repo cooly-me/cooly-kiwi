@@ -136,7 +136,7 @@ describe("audit notes", () => {
           },
         },
         audit: {
-          append: async (_corpus: string, appended: CallRecord[]) => {
+          record: async (_corpus: string, appended: CallRecord[]) => {
             records.push(...appended);
           },
           flush: async () => {},
