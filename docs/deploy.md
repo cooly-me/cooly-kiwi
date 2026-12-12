@@ -20,9 +20,20 @@ of your own. Every variable, secret and command named here is in
 
 - **A knowledge repository on GitHub**: Markdown documents and the governance files
   `KIWIOWNERS`, `.kiwi/kiwi.toml`, `.kiwi/policy.cedar` (with `.kiwi/policy.tests.yaml`) and
-  `.kiwi/principals.yaml`. The [`kiwi-author`](../skills/kiwi-author/SKILL.md) skill sets them
-  up, and [`fixtures/acme-kb`](../fixtures/acme-kb) is a complete example. Check the
-  repository before the first push:
+  `.kiwi/principals.yaml`. Start from the template, which has all five, a few starter
+  documents and a workflow that runs `kiwi check` on every pull request:
+
+  ```sh
+  gh repo create my-kb --private --template cooly-me/kiwi-template --clone
+  ```
+
+  Its [README](https://github.com/cooly-me/kiwi-template#start) puts you in `principals.yaml`
+  and protects `main` in two commands.
+
+  To write the files yourself instead, [configuration.md](configuration.md#files-of-a-corpus)
+  describes each one, the [`kiwi-author`](../skills/kiwi-author/SKILL.md) skill sets them up,
+  and [`fixtures/acme-kb`](../fixtures/acme-kb) is a complete example, a fictional marketplace.
+  Check the repository before the first push:
 
   ```sh
   kiwi check /path/to/kb    # it compiles, ids are unique, no lint errors, the policy tests pass
@@ -32,7 +43,8 @@ of your own. Every variable, secret and command named here is in
   errors; `kiwi check` in the repository's own CI fails on any lint error.
 
 - **People in `principals.yaml`**: each person who signs in has `sso: true` and their GitHub
-  numeric user id (`github`) or verified e-mails; list at least one person under `admins`.
+  numeric user id (`github`, which `gh api user --jq .id` prints) or verified e-mails; list
+  at least one person under `admins`.
 
 - **Branch protection on `main`** (or the branch you serve): require pull requests, so the
   only way knowledge changes is a reviewed pull request, whoever or whatever opened it.
@@ -367,6 +379,11 @@ Over stdio, the person is the one `--principal` names and the client is `--clien
 `cli`): a client listed in `principals.yaml` gets its grant, any other the `default_client`
 grant. Whoever starts the process chooses the principal, so stdio is for a person's own
 machine, never a shared service.
+
+Either way, the server answers MCP calls only once it serves a snapshot, built from the
+repository once it reaches GitHub (`kiwi connect`, or your own GitHub App); until then
+`/healthz` answers and every call fails. To query a knowledge base on your machine without a
+deployment, use the authoring CLI's `kiwi build` and `kiwi query`.
 
 Put the HTTP listener behind a reverse proxy that terminates TLS for `KIWI_ORIGIN` (Caddy,
 nginx, a load balancer) and rate-limits it. `KIWI_ORIGIN` must be https on the default port for

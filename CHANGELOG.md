@@ -5,6 +5,15 @@ before 1.0, a minor version may break compatibility, and its section says how to
 
 ## [Unreleased]
 
+### Added
+
+- **A template to start a knowledge base from.**
+  [cooly-me/kiwi-template](https://github.com/cooly-me/kiwi-template) holds the five
+  governance files, with a policy for public, internal and restricted content and its tests,
+  four starter documents and a workflow running the pinned release's `kiwi check`; its README
+  goes from a new repository to an agent answering in seven steps. CI checks, builds and
+  queries the template with each commit's CLI, so the two cannot drift.
+
 ### Fixed
 
 - **Changing the embedder of a running deployment takes effect without a commit.** The

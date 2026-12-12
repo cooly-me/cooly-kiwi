@@ -32,6 +32,31 @@ jobs:
         env:
           # The equivalence and corruption property tests run longer than locally.
           PROPTEST_CASES: "1000"
+      # The template knowledge base, cooly-me/kiwi-template, filled in as its README says,
+      # passes this CLI's check and policy tests, builds and answers a search. GitHub's 404
+      # for the repository (not yet published) skips the step; any other answer but 200 fails.
+      - name: Check the template knowledge base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=$(curl -sS -o /dev/null -w '%{http_code}' -H "authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/cooly-me/kiwi-template)
+          case "$status" in
+            200) ;;
+            404) echo "::notice::cooly-me/kiwi-template is not published yet; skipped"; exit 0 ;;
+            *) echo "::error::GitHub answered $status for cooly-me/kiwi-template"; exit 1 ;;
+          esac
+          cargo build --locked -p kiwi-cli
+          kiwi="$PWD/target/debug/kiwi"
+          git clone --depth 1 https://github.com/cooly-me/kiwi-template "$RUNNER_TEMP/template"
+          cd "$RUNNER_TEMP/template"
+          perl -pi -e 's/YOUR_GITHUB_LOGIN/octocat/g; s/YOUR_GITHUB_ID/583231/g' \
+            KIWIOWNERS .kiwi/principals.yaml .kiwi/policy.tests.yaml
+          "$kiwi" check --worktree
+          "$kiwi" policy test --worktree
+          "$kiwi" build --worktree
+          "$kiwi" query --principal octocat --tool search --request '{"queries": ["glossary"]}' \
+            | jq -e '.results | length > 0'
       # Every engine crate builds for wasm32 (no threads, file system, clock or
       # randomness), and both modules pass clippy there: the build module and the
       # query module without the compiler.
