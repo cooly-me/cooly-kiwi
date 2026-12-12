@@ -1,6 +1,6 @@
 {
   "name": "@kiwi/adapter-node",
-  "version": "0.3.0",
+  "version": "0.3.0-rc.1",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -20,6 +20,7 @@
   "dependencies": {
     "@kiwi/connect-client": "workspace:*",
     "@kiwi/engine": "workspace:*",
+    "@kiwi/engine-wasm": "workspace:*",
     "@kiwi/ports": "workspace:*",
     "@kiwi/server": "workspace:*",
     "@modelcontextprotocol/server": "2.5.0",
@@ -33,8 +34,7 @@
     "@opentelemetry/sdk-metrics": "3.1.2",
     "@opentelemetry/sdk-trace": "3.1.2",
     "aws4fetch": "^1.0.20",
-    "undici": "6.22.0",
-    "@kiwi/engine-wasm": "workspace:*"
+    "undici": "6.22.0"
   },
   "devDependencies": {
     "@types/node": "^22.19.0",
