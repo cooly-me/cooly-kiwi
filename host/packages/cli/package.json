@@ -1,6 +1,6 @@
 {
   "name": "cooly-kiwi",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Operate a Kiwi deployment: register it with Kiwi Connect, issue agents' tokens, set secrets, serve it on Node, upgrade it.",
   "license": "Apache-2.0",
   "type": "module",

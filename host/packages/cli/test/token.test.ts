@@ -88,6 +88,119 @@ describe("kiwi token", () => {
     expect(io.errors).not.toContain("kiwi_0123_secret");
   });
 
+  it("issues one token per agent in one sign-in, as `<agent> <token>` lines", async () => {
+    const io = new FakeIo();
+    io.env = { KIWI_ADMIN_TOKEN: "admin-access", KIWI_ORIGIN: ORIGIN };
+    const calls: Record<string, unknown>[] = [];
+    io.routes = [
+      mcp(calls, (args) =>
+        args.agent === "nobody"
+          ? { text: "Name an agent (kind: agent) of principals.yaml.", isError: true }
+          : {
+              text: JSON.stringify({
+                id: `${String(args.agent).length}`.padStart(24, "0"),
+                token: `kiwi_${String(args.agent)}_secret`,
+                owner: args.agent,
+                kind: "agent",
+                client: "xxcooly",
+                scopes: ["kiwi:read"],
+                expires_at: "2027-03-12T00:00:00.000Z",
+              }),
+            },
+      ),
+    ];
+    const code = await cli(io, [
+      "token",
+      "create",
+      "--agent",
+      "song-tau,ong-nhom",
+      "--agent",
+      "nobody",
+      "--agent",
+      "la-ban, song-tau",
+      "--scopes",
+      "kiwi:read",
+      "--days",
+      "90",
+    ]);
+    // One agent refused: the others are issued and printed, and the command fails.
+    expect(code).toBe(1);
+    expect(calls.map((call) => call.agent)).toEqual(["song-tau", "ong-nhom", "nobody", "la-ban"]);
+    expect(new Set(calls.map((call) => call.credential))).toEqual(new Set(["Bearer admin-access"]));
+    expect(io.stdout).toEqual([
+      "song-tau kiwi_song-tau_secret",
+      "ong-nhom kiwi_ong-nhom_secret",
+      "la-ban kiwi_la-ban_secret",
+    ]);
+    expect(io.errors).toContain("No token for nobody: Name an agent");
+    expect(io.errors).not.toContain("_secret");
+  });
+
+  it("rotates an agent's token from standard input or KIWI_TOKEN, with no sign-in", async () => {
+    const presented = `kiwi_${"a".repeat(24)}_${"b".repeat(43)}`;
+    const answer = {
+      id: "c".repeat(24),
+      token: `kiwi_${"c".repeat(24)}_${"d".repeat(43)}`,
+      owner: "song-tau",
+      kind: "agent",
+      client: "xxcooly",
+      scopes: ["kiwi:client:x", "kiwi:read"],
+      issuer: "owner",
+      expires_at: "2027-03-12T00:00:00.000Z",
+      replaces: "a".repeat(24),
+      replaced_works_until: "2026-12-13T00:00:00.000Z",
+    };
+    const calls: { name: string; args: unknown; credential: string | null }[] = [];
+    const route = on("POST", `${ORIGIN}/mcp`, async (request) => {
+      const body = (await request.json()) as {
+        params: { name: string; arguments: Record<string, unknown> };
+      };
+      calls.push({
+        name: body.params.name,
+        args: body.params.arguments,
+        credential: request.headers.get("authorization"),
+      });
+      return json({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { content: [{ type: "text", text: JSON.stringify(answer) }] },
+      });
+    });
+    const io = new FakeIo();
+    io.stdin = `${presented}\n`;
+    io.routes = [route];
+    // The token goes only to a deployment named on the command line or in KIWI_ORIGIN.
+    io.files.set("/work/wrangler.jsonc", `{ "vars": { "KIWI_ORIGIN": "${ORIGIN}" } }`);
+    expect(await cli(io, ["token", "rotate"])).toBe(2);
+    expect(io.errors).toContain("the token goes only to a deployment you name");
+    expect(io.requests).toEqual([]);
+    expect(await cli(io, ["token", "rotate", "--origin", ORIGIN])).toBe(0);
+    expect(io.stdout).toEqual([answer.token]);
+    expect(io.opened).toEqual([]);
+    expect(io.errors).toContain(`Rotated token ${"a".repeat(24)} into ${"c".repeat(24)}`);
+    expect(io.errors).not.toContain("d".repeat(43));
+    expect(io.errors).not.toContain("b".repeat(43));
+    const viaEnv = new FakeIo();
+    viaEnv.env = { KIWI_TOKEN: presented, KIWI_ORIGIN: ORIGIN };
+    viaEnv.routes = [route];
+    expect(await cli(viaEnv, ["token", "rotate"])).toBe(0);
+    expect(viaEnv.stdout).toEqual([answer.token]);
+    expect(calls).toEqual([
+      { name: "kiwi_token", args: { action: "rotate" }, credential: `Bearer ${presented}` },
+      { name: "kiwi_token", args: { action: "rotate" }, credential: `Bearer ${presented}` },
+    ]);
+  });
+
+  it("passes on a refused rotation, printing no token", async () => {
+    const io = new FakeIo();
+    io.env = { KIWI_TOKEN: `kiwi_${"a".repeat(24)}_${"b".repeat(43)}`, KIWI_ORIGIN: ORIGIN };
+    io.routes = [on("POST", `${ORIGIN}/mcp`, () => new Response(null, { status: 401 }))];
+    expect(await cli(io, ["token", "rotate"])).toBe(1);
+    expect(io.stdout).toEqual([]);
+    expect(io.errors).toContain("was rotated already");
+    expect(io.errors).not.toContain("b".repeat(43));
+  });
+
   it("lists tokens from an event-stream answer, and revokes one", async () => {
     const io = new FakeIo();
     io.env = { KIWI_ADMIN_TOKEN: "admin-access" };
@@ -189,6 +302,58 @@ describe("kiwi token", () => {
     expect(started?.searchParams.get("scope")).toBe("kiwi:admin");
     expect(started?.searchParams.get("code_challenge_method")).toBe("S256");
     expect(calls[0]?.credential).toBe("Bearer oauth-access");
+  });
+
+  it("signs in for the scopes a new token holds as well as kiwi:admin", async () => {
+    const io = new FakeIo();
+    let authorize: URL | null = null;
+    io.onBrowser = (url) => {
+      authorize = url;
+      const back = new URL(url.searchParams.get("redirect_uri") ?? "");
+      back.searchParams.set("code", "the-code");
+      back.searchParams.set("state", url.searchParams.get("state") ?? "");
+      return [back];
+    };
+    const calls: Record<string, unknown>[] = [];
+    io.routes = [
+      on("GET", `${ORIGIN}/.well-known/oauth-authorization-server`, () =>
+        json({
+          issuer: ORIGIN,
+          authorization_endpoint: `${ORIGIN}/authorize`,
+          token_endpoint: `${ORIGIN}/oauth/token`,
+        }),
+      ),
+      on("POST", `${ORIGIN}/oauth/token`, () =>
+        json({ access_token: "oauth-access", token_type: "bearer" }),
+      ),
+      mcp(calls, () => ({
+        text: JSON.stringify({
+          id: "0123456789abcdef01234567",
+          token: "kiwi_0123_secret",
+          owner: "release-bot",
+          kind: "agent",
+          client: null,
+          scopes: ["kiwi:read", "kiwi:propose"],
+          expires_at: "2027-01-11T00:00:00.000Z",
+        }),
+      })),
+    ];
+    const code = await cli(io, [
+      "token",
+      "create",
+      "--origin",
+      ORIGIN,
+      "--agent",
+      "release-bot",
+      "--scopes",
+      "kiwi:read,kiwi:propose",
+      "--days",
+      "30",
+    ]);
+    expect(code).toBe(0);
+    const started = authorize as URL | null;
+    expect(started?.searchParams.get("scope")).toBe("kiwi:admin kiwi:read kiwi:propose");
+    expect(io.stdout).toEqual(["kiwi_0123_secret"]);
   });
 
   it("refuses OAuth metadata that sends the browser to another origin", async () => {

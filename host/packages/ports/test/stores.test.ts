@@ -6,11 +6,13 @@ import {
   JobStore,
   LostClaimError,
   PortError,
+  RPC_ADDED_OPERATIONS,
   RPC_V1_OPERATIONS,
   RPC_VERSION,
   ShardCore,
   SqlJobRunner,
   SqlOutbox,
+  mintToken,
   putContentAddressed,
   utf8,
   type BlobStore,
@@ -22,7 +24,7 @@ import {
   type SqlStore,
   type SqlValue,
 } from "../src/index.js";
-import { ManualClock, ProbeEngineFactory } from "../src/testing/index.js";
+import { ManualClock, ProbeEngineFactory, SeededRandom } from "../src/testing/index.js";
 
 /** A minimal SqlStore over node:sqlite for testing the cores directly. */
 class TestSql implements SqlStore {
@@ -191,7 +193,7 @@ describe("outbox consumers", () => {
   });
 });
 
-describe("the 0.3.0 operations", () => {
+describe("the operations of 0.3.0 and those added since", () => {
   it("are every operation the actors answer, and nothing else", async () => {
     const ref = { corpus: "c", shard: 0 };
     const shard = new ShardCore(new TestSql(), new MemoryBlobs(), new ProbeEngineFactory());
@@ -205,7 +207,10 @@ describe("the 0.3.0 operations", () => {
       const result = await answered(shard.dispatch({ v: RPC_VERSION, ref, op } as ShardRequest));
       expect(unknown(result), op).toBe(false);
     }
-    for (const op of RPC_V1_OPERATIONS.coordinator) {
+    for (const op of [
+      ...RPC_V1_OPERATIONS.coordinator,
+      ...RPC_ADDED_OPERATIONS.coordinator.map((added) => added.op),
+    ]) {
       const result = await answered(
         coordinator.dispatch({ v: RPC_VERSION, corpus: "c", op } as CoordinatorRequest),
       );
@@ -225,5 +230,51 @@ describe("the 0.3.0 operations", () => {
         } as unknown as CoordinatorRequest),
       ),
     ).toBe(true);
+  });
+});
+
+describe("agent tokens stored before issuers were recorded", () => {
+  it("keep working, and rotate into the recorded scheme with the issuer the caller names", () => {
+    const DAY = 86_400_000;
+    const sql = new TestSql();
+    const clock = new ManualClock(1_000 * DAY);
+    const coordinator = new CoordinatorCore(sql, clock);
+    const legacy = mintToken(new SeededRandom(1));
+    // A row as the migration leaves one of version 6: the new columns NULL.
+    sql.exec(
+      "INSERT INTO tokens (id, secret_hash, owner, kind, scopes, created_at, expires_at) VALUES (?, ?, 'song-tau', 'agent', ?, ?, ?)",
+      legacy.id,
+      legacy.secretHash,
+      JSON.stringify(["kiwi:client:abc", "kiwi:propose", "kiwi:read"]),
+      clock.now(),
+      clock.now() + 29 * DAY,
+    );
+    expect(coordinator.verifyToken(legacy.id, legacy.secretHash)).toMatchObject({
+      owner: "song-tau",
+      issuer: null,
+      family: null,
+    });
+    clock.advance(DAY);
+    const next = mintToken(new SeededRandom(2));
+    const rotated = coordinator.rotateToken({
+      id: legacy.id,
+      successor: { id: next.id, secretHash: next.secretHash, expiresAt: clock.now() + 90 * DAY },
+      issuer: "owner",
+      overlapMs: DAY,
+      intervalMs: DAY,
+    });
+    expect(rotated).toMatchObject({
+      outcome: "rotated",
+      token: {
+        owner: "song-tau",
+        issuer: "owner",
+        family: legacy.id,
+        scopes: ["kiwi:client:abc", "kiwi:propose", "kiwi:read"],
+        expiresAt: clock.now() + 90 * DAY,
+      },
+      replaced: { family: legacy.id, successor: next.id, expiresAt: clock.now() + DAY },
+    });
+    expect(coordinator.verifyToken(legacy.id, legacy.secretHash)).not.toBeNull();
+    expect(coordinator.verifyToken(next.id, next.secretHash)).not.toBeNull();
   });
 });

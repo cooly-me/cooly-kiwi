@@ -43,6 +43,10 @@ export const tokenPropsSchema = z.object({
   scopes: z.array(z.string()),
   /** When the token expires (ms since the epoch). */
   expiresAt: z.number(),
+  /** An agent token's issuer, an admin it answers to on every use; `null` when none is recorded. */
+  issuer: z.string().nullable(),
+  /** The credential the issuer issued it through, as the audit names it, or `null`. */
+  issuedVia: z.string().nullable(),
 });
 
 export type TokenProps = z.infer<typeof tokenPropsSchema>;
@@ -70,6 +74,8 @@ export interface Caller {
   readonly admin: boolean;
   /** A Kiwi token's id, when the credential is one. */
   readonly token: string | null;
+  /** The admin an agent's token answers to, when it records one. */
+  readonly issuer: string | null;
   /**
    * The latest a credential this caller issues may live to (ms): the issuing token's
    * expiry, or the end of the OAuth grant's policy; `null` sets no limit beyond the
@@ -82,6 +88,7 @@ export type CallerRefusal =
   | "unknown_principal"
   | "not_allowed_to_sign_in"
   | "orphaned_agent"
+  | "issuer_not_admin"
   | "denied"
   | "unlisted_client"
   | "bad_credential";
@@ -176,13 +183,48 @@ export function mayAdminister(
   );
 }
 
-function deniedSubjects(caller: Omit<Caller, "admin">, grant: string | null): string[] {
+/**
+ * The deny-list subjects an agent token answers to beside its own: its issuer
+ * (`principal:<issuer>`) and the credential it was issued through, a grant
+ * (`credential:<id>`) or a token (`token:<id>` and `credential:<id>`, so revoking the
+ * admin's token that issued it stops it too). Denying any of them stops the agent token.
+ */
+export function issuingSubjects(issuer: string | null, issuedVia: string | null): string[] {
+  const match = /^(grant|token):(.+)$/.exec(issuedVia ?? "");
+  const kind = match?.[1];
+  const id = match?.[2];
   return [
-    `principal:${caller.principal.id}`,
-    `client:${caller.client}`,
-    ...(grant === null ? [] : [`credential:${grant}`]),
-    ...(caller.token === null ? [] : [`token:${caller.token}`, `credential:${caller.token}`]),
+    ...(issuer === null ? [] : [`principal:${issuer}`]),
+    ...(id === undefined ? [] : [`credential:${id}`]),
+    ...(kind === "token" && id !== undefined ? [`token:${id}`] : []),
   ];
+}
+
+function deniedSubjects(
+  caller: Omit<Caller, "admin">,
+  grant: string | null,
+  issuedVia: string | null,
+): string[] {
+  return [
+    ...new Set([
+      `principal:${caller.principal.id}`,
+      `client:${caller.client}`,
+      ...(grant === null ? [] : [`credential:${grant}`]),
+      ...(caller.token === null ? [] : [`token:${caller.token}`, `credential:${caller.token}`]),
+      ...issuingSubjects(caller.issuer, issuedVia),
+    ]),
+  ];
+}
+
+/**
+ * Whether `id` is an admin of the directory: a person it lists, named in `admins`. An agent
+ * token answers to its issuer on every use, so it stops once that person no longer is one.
+ */
+export function isAdmin(directory: Directory, id: string): boolean {
+  return (
+    directory.admins.includes(id) &&
+    directory.principals.some((entry) => entry.id === id && entry.kind === "person")
+  );
 }
 
 /** The deny-list subjects of an OAuth grant: its person, its client and the grant itself. */
@@ -210,6 +252,7 @@ export async function resolveCaller(
   const grant = grantPropsSchema.safeParse(props);
   const token = tokenPropsSchema.safeParse(props);
   let resolved: Omit<Caller, "admin">;
+  let issuedVia: string | null = null;
   if (grant.success) {
     const person = personOf(directory, grant.data);
     if (person === null) {
@@ -227,6 +270,7 @@ export async function resolveCaller(
       channel: "oauth",
       scopes: auth.scopes,
       token: null,
+      issuer: null,
       issuableUntil: auth.grantEndsAt,
     };
   } else if (token.success) {
@@ -239,6 +283,13 @@ export async function resolveCaller(
       if (owner?.kind !== "person" || token.data.tokenKind !== "agent") {
         throw new CallerRefused("orphaned_agent");
       }
+      // An agent's token answers to the admin who issued it. One that records no issuer was
+      // issued under the earlier rule, which made it independent of its issuer: it keeps
+      // that rule until it expires, and its rotation records an issuer.
+      if (token.data.issuer !== null && !isAdmin(directory, token.data.issuer)) {
+        throw new CallerRefused("issuer_not_admin");
+      }
+      issuedVia = token.data.issuedVia;
     } else if (token.data.tokenKind !== "personal") {
       throw new CallerRefused("bad_credential");
     } else if (!principal.sso) {
@@ -261,12 +312,13 @@ export async function resolveCaller(
       channel: "token",
       scopes: token.data.scopes,
       token: token.data.token,
+      issuer: token.data.tokenKind === "agent" ? token.data.issuer : null,
       issuableUntil: token.data.expiresAt,
     };
   } else {
     throw new CallerRefused("bad_credential");
   }
-  if ((await coordinator.denied(deniedSubjects(resolved, auth.grantId))).length > 0) {
+  if ((await coordinator.denied(deniedSubjects(resolved, auth.grantId, issuedVia))).length > 0) {
     throw new CallerRefused("denied");
   }
   return { ...resolved, admin: mayAdminister(directory, resolved.principal, resolved.client) };
@@ -293,6 +345,7 @@ export function stdioCaller(directory: Directory, principalId: string, client: s
     scopes: ["kiwi:read", "kiwi:propose", ...(admin ? ["kiwi:admin"] : [])],
     admin,
     token: null,
+    issuer: null,
     issuableUntil: null,
   };
 }

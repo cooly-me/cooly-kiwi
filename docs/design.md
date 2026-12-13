@@ -358,7 +358,7 @@ served governance, and resolves it again on every request.
 | --- | --- | --- |
 | A person's agent (Claude Code, claude.ai, Cursor…) | the person | an OAuth 2.1 access token: the person signs in once, the agent holds short-lived access tokens and a rotating refresh token |
 | The same, from a client without OAuth | the person | a personal Kiwi token the person issues |
-| An autonomous agent (a bot, CI, a service pushing records) | the agent, `kind: agent` with an `owner` | an agent token an admin issues |
+| An autonomous agent (a bot, CI, a service pushing records) | the agent, `kind: agent` with an `owner` | an agent token an admin issues, which the agent rotates itself |
 | A local session over stdio (Node) | whoever `--principal` names | none: asserted by whoever starts the process |
 
 **The deployment is its own authorization server.** It is both the OAuth issuer and the MCP
@@ -380,15 +380,37 @@ a client only when its entry says `admin: true`, and only through a loopback red
 **Kiwi tokens** (`kiwi_<id>_<secret>`) are shown once, stored hashed in the corpus
 coordinator, scoped, expiring, and revocable at once. A person's own token keeps the client
 that issued it, so the client's grant still narrows it, and never holds more than the
-credential that issued it nor outlives it; an agent's token is bounded the same way by the
-admin who issues it ([configuration.md](configuration.md#credentials-and-scopes) has the
-rules). Tokens from any other issuer are never accepted.
+credential that issued it nor outlives it. Tokens from any other issuer are never accepted.
+
+**An agent's token is a service credential: it answers to its issuer, and rotates itself.**
+An admin issues it within the admin's scopes, for up to `[tokens] agent_max_days`, however
+soon the admin's own sign-in ends; a person's thirty-day sign-in would otherwise force a
+person back every month for every agent. What bounds it instead is accountability checked
+on every use: the token records its issuer and the credential it was issued through, and
+stops once the issuer is no longer an admin of the served governance or that credential is
+denied. The agent then renews it with no person: `rotate` mints a successor for the same
+agent, client, scopes and issuer, and retires the token presented, which keeps working for
+a day (what holds it in flight finishes) and never rotates again. This is OAuth's
+refresh-token rotation with reuse detection (RFC 9700, section 4.14) applied to a
+credential that is both the refresh and the access token. The refresh, rotating, is the
+theft signal: a token rotated again once a later token of its chain has been used means two
+parties hold one credential, and the whole family is revoked (`kiwi.token.reused`), cutting
+off the thief and the holder alike until an admin issues a new one. It is judged even when
+the token has stopped working, so a thief who rotates first is caught the next time the
+holder rotates; a holder that only ever installs its newest token, and is told its token is
+retired, rotates it on purpose to trip this. A retired token merely used
+after its day is refused like an expired one (`token_retired`) and noted: sessions,
+connectors and gateways hold a token in memory for longer than a day, and one stale session
+must not cut an agent off. A lost answer is the one legitimate repeat, so a rotation
+repeated while the successor is still unused supersedes that successor instead; the
+superseded token never reached its holder, so presenting it is a theft too. A family rotates at most once a day, so a stolen token cannot be
+churned. ([configuration.md](configuration.md#credentials-and-scopes) has the rules.)
 
 **Refreshes are checked again.** A refresh re-checks the person and the client against the
 served governance and the deny-list. A person or client gone from governance ends the grant;
 a deny, which is temporary, refuses the refresh and keeps the grant. However often it is
 refreshed, a grant ends `[signin] grant_days` after the sign-in that made it, and nothing it
-issues outlives that end. A deny-list (a principal, a client, a token or one OAuth grant) is
+issues outlives that end but an agent's token, which answers to its issuer instead. A deny-list (a principal, a client, a token or one OAuth grant) is
 checked on every request.
 
 **Stdio** keeps an agent inside its user's view on that user's machine; it is not

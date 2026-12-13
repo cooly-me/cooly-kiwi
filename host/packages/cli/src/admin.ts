@@ -36,11 +36,27 @@ function message(contentType: string | null, body: string): unknown {
  * returns its answer. A refusal (not an admin, a missing scope, an unknown agent) is an
  * `AdminError` with the deployment's words.
  */
-export async function callAdmin(
+export function callAdmin(
   io: Io,
   origin: string,
   credential: string,
   args: Readonly<Record<string, unknown>>,
+): Promise<unknown> {
+  return callTool(io, origin, credential, "kiwi_admin", args, "sign in again");
+}
+
+/**
+ * Calls one of the deployment's tools with a bearer credential and returns its answer; a
+ * refusal is an `AdminError` with the deployment's words, and a refused credential one that
+ * ends with `refused` (what to do about it).
+ */
+export async function callTool(
+  io: Io,
+  origin: string,
+  credential: string,
+  tool: string,
+  args: Readonly<Record<string, unknown>>,
+  refused: string,
 ): Promise<unknown> {
   const response = await io.fetch(`${origin}/mcp`, {
     method: "POST",
@@ -54,11 +70,11 @@ export async function callAdmin(
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
-      params: { name: "kiwi_admin", arguments: args },
+      params: { name: tool, arguments: args },
     }),
   });
   if (response.status === 401) {
-    throw new AdminError(`${origin} refused the credential: sign in again`);
+    throw new AdminError(`${origin} refused the credential: ${refused}`);
   }
   if (!response.ok) {
     throw new AdminError(`${origin}/mcp answered ${response.status}`);
@@ -78,11 +94,11 @@ export async function callAdmin(
   }
   const text = parsed.result?.content.find((item) => item.type === "text")?.text ?? "";
   if (parsed.result?.isError === true) {
-    throw new AdminError(text || "kiwi_admin refused the call");
+    throw new AdminError(text || `${tool} refused the call`);
   }
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    throw new AdminError(`kiwi_admin answered ${text.slice(0, 200)}`);
+    throw new AdminError(`${tool} answered ${text.slice(0, 200)}`);
   }
 }

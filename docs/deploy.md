@@ -62,10 +62,10 @@ Kiwi has two command lines, both called `kiwi`, whose commands never overlap:
   `SHA256SUMS`:
 
   ```sh
-  curl -fsSLO https://github.com/cooly-me/cooly-kiwi/releases/download/v0.3.1/kiwi-0.3.1-x86_64-unknown-linux-gnu.tar.gz
-  curl -fsSLO https://github.com/cooly-me/cooly-kiwi/releases/download/v0.3.1/SHA256SUMS
+  curl -fsSLO https://github.com/cooly-me/cooly-kiwi/releases/download/v0.3.2/kiwi-0.3.2-x86_64-unknown-linux-gnu.tar.gz
+  curl -fsSLO https://github.com/cooly-me/cooly-kiwi/releases/download/v0.3.2/SHA256SUMS
   sha256sum --check --ignore-missing SHA256SUMS
-  tar -xzf kiwi-0.3.1-x86_64-unknown-linux-gnu.tar.gz   # kiwi-0.3.1-x86_64-unknown-linux-gnu/kiwi
+  tar -xzf kiwi-0.3.2-x86_64-unknown-linux-gnu.tar.gz   # kiwi-0.3.2-x86_64-unknown-linux-gnu/kiwi
   ```
 
   From a clone, `cargo install --path crates/kiwi-cli` builds it (Rust 1.95 or newer).
@@ -493,7 +493,10 @@ clients:
     admin: true   # only if admins act through it
 ```
 
-List claude.ai or any other client by its own CIMD URL. A client without one gets an id an
+Claude on the web, desktop and mobile signs in through custom connectors as
+`https://claude.ai/oauth/mcp-oauth-client-metadata` (redirect
+`https://claude.ai/api/mcp/auth_callback`); list it beside Claude Code to let people use it.
+List any other client by its own CIMD URL. A client without one gets an id an
 admin creates with `kiwi_admin` (`action: "register_client"`, with `client_name` and
 `redirect_uris`), which answers the id to list. A client listed with `admin: true` carries
 `kiwi:admin` only through a loopback redirect, as native clients such as Claude Code use; the
@@ -505,9 +508,23 @@ whose client has no OAuth issues a personal token with `kiwi_token`. From a term
 
 ```sh
 kiwi token create --agent release-bot --scopes kiwi:read,kiwi:propose --days 90
+kiwi token create --agent release-bot,docs-bot --scopes kiwi:read --days 90   # one sign-in, "<agent> <token>" lines
 kiwi token list [--owner release-bot] [--json]
 kiwi token revoke <id>
 ```
+
+An agent's token answers to the admin who issued it: it stops once that person is no longer
+an admin. It needs no person to renew: the agent, or the machine that holds its token,
+rotates it before it ends, and installs the new one in its place:
+
+```sh
+kiwi token rotate --origin https://kiwi.example.org < old-token > new-token
+```
+
+The new token lives `[tokens] agent_max_days` from then; the old one keeps working for a
+day, then is refused (`token_retired`); never present it to rotate again once the new one
+is in use (that revokes both, as a suspected theft).
+A sign-in is needed only for an agent's first token, or after a revocation.
 
 The commands sign the admin in through the browser with the CLI's own OAuth client, a
 loopback redirect and PKCE; list that client once:

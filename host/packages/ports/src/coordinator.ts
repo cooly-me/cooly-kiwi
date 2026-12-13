@@ -142,9 +142,24 @@ export interface CorpusClient {
    * the deny-list; records the use. `null` otherwise, without saying which.
    */
   verifyToken(id: string, secretHash: string): Promise<TokenRecord | null>;
-  /** Revokes at once and puts `token:<id>` on the deny-list; `false` when unknown. */
+  /**
+   * Revokes at once and puts `token:<id>` on the deny-list; `false` when unknown. An agent's
+   * token is revoked with its whole family: every token rotated from the same first one. Every
+   * agent token issued through it (`issued_via` `token:<id>`) is revoked too, with its family,
+   * in the same transaction, so the revocation outlasts the deny entry.
+   */
   revokeToken(id: string): Promise<boolean>;
   listTokens(owner: string | null): Promise<readonly TokenRecord[]>;
+  /**
+   * Rotates a live agent token into `successor`, atomically: the successor keeps the token's
+   * owner, scopes, issuer, issuing credential and family; the presented token stops
+   * `overlapMs` later and can never rotate again. A token already rotated, presented to rotate
+   * again (before or after it stopped), answers `reused` and revokes the family once a later
+   * token of its chain has been used; while none has and its overlap lasts, its answer was
+   * lost, and the unused successor is superseded by this one. A token that a rotation made
+   * rotates again `intervalMs` after it was made at the earliest (`too_soon`).
+   */
+  rotateToken(rotation: TokenRotationInput): Promise<TokenRotation>;
 
   // --- The deny-list, checked on every request. ---
 
@@ -181,6 +196,18 @@ export interface CorpusClient {
 export interface Session {
   readonly pointer: Pointer | null;
   readonly token: TokenRecord | null;
+  /**
+   * When the presented token was rotated and has stopped (its overlap over, or superseded):
+   * it is refused like an expired token, and this says so, for a notice. Absent from an actor
+   * that predates rotation.
+   */
+  readonly retired?: TokenRetired | null;
+  /**
+   * When the presented token is one a repeated rotation superseded: its holder never
+   * received it, so this is a theft, and its family was revoked now. Absent from an actor
+   * that predates rotation.
+   */
+  readonly superseded?: TokenReuse | null;
   readonly denied: readonly string[] | null;
   /**
    * The record corpora of this primary corpus known to have published a snapshot, so a
@@ -328,8 +355,16 @@ export interface TokenInput {
   readonly kind: TokenKind;
   readonly scopes: readonly string[];
   readonly expiresAt: number;
+  /** An agent token's issuer: the admin principal answerable for it. */
+  readonly issuer?: string | null;
+  /** The credential the issuer issued it through, as the audit names it (`grant:<id>`, `token:<id>`, `stdio`). */
+  readonly issuedVia?: string | null;
 }
 
+/**
+ * A stored token. The rotation fields are optional on the wire: an actor that predates them
+ * answers without them, and a reader takes their absence as `null`.
+ */
 export interface TokenRecord {
   readonly id: string;
   readonly owner: string;
@@ -339,6 +374,79 @@ export interface TokenRecord {
   readonly expiresAt: number;
   readonly lastUsedAt: number | null;
   readonly revokedAt: number | null;
+  /** The admin who issued an agent token; `null` for a personal token or one issued before issuers were recorded. */
+  readonly issuer?: string | null;
+  /** The credential it was issued through (`grant:<id>`, `token:<id>`, `stdio`), or `null`. */
+  readonly issuedVia?: string | null;
+  /** The first token of its rotation chain (its own id until rotated), `null` for a personal token. */
+  readonly family?: string | null;
+  /** When it was rotated (it then stops at `expiresAt`), or `null`. */
+  readonly rotatedAt?: number | null;
+  /** The token it was rotated into, or `null`. */
+  readonly successor?: string | null;
+  /**
+   * When a repeated rotation (a lost answer) replaced it before anyone used it, or `null`.
+   * Its holder never received it, so presenting it at all is a reuse.
+   */
+  readonly supersededAt?: number | null;
+}
+
+/** See {@link CorpusClient.rotateToken}. */
+export interface TokenRotationInput {
+  /** The presented token, verified by the request. */
+  readonly id: string;
+  readonly successor: {
+    readonly id: string;
+    readonly secretHash: string;
+    readonly expiresAt: number;
+  };
+  /**
+   * The issuer to record on the successor when the presented token records none (a token
+   * issued before issuers were recorded); `null` refuses such a token (`no_issuer`).
+   */
+  readonly issuer: string | null;
+  /** How long the presented token keeps working once rotated. */
+  readonly overlapMs: number;
+  /** How long after a rotation made it a token may rotate again. */
+  readonly intervalMs: number;
+}
+
+export type TokenRotation =
+  | {
+      readonly outcome: "rotated";
+      readonly token: TokenRecord;
+      /** The presented token, as it stands now: it stops at its `expiresAt`. */
+      readonly replaced: TokenRecord;
+      /** The unused successor this rotation superseded (a lost answer repeated), or `null`. */
+      readonly superseded: string | null;
+    }
+  | { readonly outcome: "reused"; readonly reuse: TokenReuse }
+  | { readonly outcome: "too_soon"; readonly rotatesAt: number }
+  | { readonly outcome: "refused"; readonly reason: "not_rotatable" | "no_issuer" };
+
+/** A rotated token presented after it stopped: refused, and worth a notice (a stale holder). */
+export interface TokenRetired {
+  readonly token: string;
+  readonly owner: string;
+  readonly family: string;
+  readonly rotatedAt: number;
+  /** The token that replaced it. */
+  readonly successor: string | null;
+  /**
+   * Whether a later token of its chain has been used: then whoever presents this one is not
+   * the holder the chain went on with.
+   */
+  readonly successorUsed: boolean;
+}
+
+/** A rotated token presented to rotate again once its successor was used: its family, revoked as a suspected theft. */
+export interface TokenReuse {
+  /** The presented token. */
+  readonly token: string;
+  readonly owner: string;
+  readonly family: string;
+  /** The family's tokens this revoked (those still live). */
+  readonly revoked: readonly string[];
 }
 
 export type AnchorResult =
@@ -384,6 +492,7 @@ export interface CoordinatorOps {
   notePublished: { args: { names: readonly string[]; complete: boolean }; result: null };
   revokeToken: { args: { id: string }; result: boolean };
   listTokens: { args: { owner: string | null }; result: readonly TokenRecord[] };
+  rotateToken: { args: { rotation: TokenRotationInput }; result: TokenRotation };
   deny: { args: { subject: string; until: number; reason: string }; result: null };
   allow: { args: { subject: string }; result: boolean };
   denied: { args: { subjects: readonly string[] }; result: readonly string[] };
@@ -497,6 +606,9 @@ export class RpcCorpusClient implements CorpusClient {
   listTokens(owner: string | null): Promise<readonly TokenRecord[]> {
     return this.#call("listTokens", { owner });
   }
+  rotateToken(rotation: TokenRotationInput): Promise<TokenRotation> {
+    return this.#call("rotateToken", { rotation });
+  }
   async deny(subject: string, until: number, reason: string): Promise<void> {
     await this.#call("deny", { subject, until, reason });
   }
@@ -572,7 +684,31 @@ const COORDINATOR_SCHEMA: readonly Migration[] = Object.freeze([
       "CREATE TABLE published_records_known (id INTEGER PRIMARY KEY CHECK (id = 1))",
     ]),
   }),
+  Object.freeze({
+    version: 7,
+    statements: Object.freeze([
+      "ALTER TABLE tokens ADD COLUMN issuer TEXT",
+      "ALTER TABLE tokens ADD COLUMN issued_via TEXT",
+      "ALTER TABLE tokens ADD COLUMN family TEXT",
+      "ALTER TABLE tokens ADD COLUMN rotated_at INTEGER",
+      "ALTER TABLE tokens ADD COLUMN successor TEXT",
+      "ALTER TABLE tokens ADD COLUMN superseded_at INTEGER",
+      "CREATE INDEX tokens_family ON tokens (family)",
+    ]),
+  }),
 ]);
+
+/** What an actor answers an operation it does not know: an older actor, called by a newer caller. */
+export const UNKNOWN_COORDINATOR_OPERATION = "unknown coordinator operation";
+
+/** Whether `error` is a coordinator actor's refusal of an operation it does not know yet. */
+export function isUnknownCoordinatorOperation(error: unknown): boolean {
+  return (
+    error instanceof PortError &&
+    error.code === "invalid_argument" &&
+    error.message === UNKNOWN_COORDINATOR_OPERATION
+  );
+}
 
 const SECRET_NAMES: readonly SecretName[] = Object.freeze(["cursor"]);
 const MAX_SECRET_KEEP_MS = 30 * 86_400_000;
@@ -584,6 +720,15 @@ const SUBJECT_PATTERN = /^(token|principal|client|credential|destination):[^\s]{
 const CLAIMS_SWEPT_PER_CLAIM = 16;
 const HEX64 = /^[0-9a-f]{64}$/;
 const SCOPE_PATTERN = /^kiwi:[a-z]+(:[A-Za-z0-9._-]+)?$/;
+const TOKEN_ID = /^[0-9a-f]{24}$/;
+const ISSUED_VIA = /^((grant|token):[^\s]{1,256}|stdio)$/;
+const TOKEN_COLUMNS =
+  "id, owner, kind, scopes, created_at, expires_at, last_used_at, revoked_at, issuer, issued_via, family, rotated_at, successor, superseded_at";
+/** The most tokens a rotation chain is followed through (a family rotates at most daily). */
+const CHAIN_MAX = 4096;
+const TOKEN_MAX_MS = 365 * 86_400_000;
+const ROTATION_OVERLAP_MAX_MS = 7 * 86_400_000;
+const ROTATION_INTERVAL_MAX_MS = 30 * 86_400_000;
 
 /**
  * All corpus coordination over one SQLite. Every method runs synchronously, so each is
@@ -656,6 +801,8 @@ export class CoordinatorCore {
           return this.revokeToken(request.id);
         case "listTokens":
           return this.listTokens(request.owner);
+        case "rotateToken":
+          return this.rotateToken(request.rotation);
         case "deny":
           this.deny(request.subject, request.until, request.reason);
           return null;
@@ -670,7 +817,7 @@ export class CoordinatorCore {
         case "anchors":
           return this.anchors(request.shard, request.afterSeq, request.limit);
         default:
-          throw new PortError("invalid_argument", "unknown coordinator operation");
+          throw new PortError("invalid_argument", UNKNOWN_COORDINATOR_OPERATION);
       }
     });
   }
@@ -1114,13 +1261,23 @@ export class CoordinatorCore {
   // --- Tokens. ---
 
   putToken(token: TokenInput): boolean {
-    check(/^[0-9a-f]{24}$/.test(token.id), "a token id is 24 hex characters");
+    check(TOKEN_ID.test(token.id), "a token id is 24 hex characters");
     check(HEX64.test(token.secretHash), "a token secret hash is SHA-256 hex");
     check(token.owner.length > 0 && token.owner.length <= 256, "a token has an owner");
     check(token.kind === "personal" || token.kind === "agent", "a token is personal or agent");
     check(
       token.scopes.length > 0 && token.scopes.every((s) => SCOPE_PATTERN.test(s)),
       "invalid token scopes",
+    );
+    const issuer = token.issuer ?? null;
+    const issuedVia = token.issuedVia ?? null;
+    check(
+      issuer === null || (token.kind === "agent" && issuer.length > 0 && issuer.length <= 256),
+      "only an agent's token has an issuer",
+    );
+    check(
+      issuedVia === null || (issuer !== null && ISSUED_VIA.test(issuedVia)),
+      "a token is issued through grant:<id>, token:<id> or stdio",
     );
     const now = this.#clock.now();
     check(
@@ -1132,8 +1289,8 @@ export class CoordinatorCore {
     }
     return (
       this.#sql.exec(
-        "INSERT INTO tokens (id, secret_hash, owner, kind, scopes, created_at, expires_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING RETURNING id",
+        "INSERT INTO tokens (id, secret_hash, owner, kind, scopes, created_at, expires_at, issuer, issued_via, family) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING RETURNING id",
         token.id,
         token.secretHash,
         token.owner,
@@ -1141,27 +1298,106 @@ export class CoordinatorCore {
         JSON.stringify(token.scopes),
         now,
         token.expiresAt,
+        issuer,
+        issuedVia,
+        token.kind === "agent" ? token.id : null,
       ).length > 0
     );
   }
 
   verifyToken(id: string, secretHash: string): TokenRecord | null {
+    return this.#verify(id, secretHash).record;
+  }
+
+  /**
+   * Verifies a presented token. A rotated token presented after it stopped (its overlap
+   * over) is refused like an expired one and answered as `retired`: a session or a process
+   * that held it longer than the overlap is a stale holder, not a theft, so its family stays;
+   * only rotating it again is a reuse ({@link rotateToken}). A superseded token is another
+   * matter: its holder never received it, so presenting it revokes the family.
+   */
+  #verify(
+    id: string,
+    secretHash: string,
+  ): {
+    readonly record: TokenRecord | null;
+    readonly retired: TokenRetired | null;
+    readonly superseded: TokenReuse | null;
+  } {
+    const none = { record: null, retired: null, superseded: null };
     const row = this.#sql.exec(
-      "SELECT id, secret_hash, owner, kind, scopes, created_at, expires_at, last_used_at, revoked_at FROM tokens WHERE id = ?",
+      `SELECT secret_hash, ${TOKEN_COLUMNS} FROM tokens WHERE id = ?`,
       id,
     )[0];
     const now = this.#clock.now();
-    if (
-      row === undefined ||
-      !timingSafeEqual(asString(row.secret_hash), secretHash) ||
-      row.revoked_at !== null ||
-      asNumber(row.expires_at) <= now ||
-      this.denied([`token:${id}`]).length > 0
-    ) {
-      return null;
+    if (row === undefined || !timingSafeEqual(asString(row.secret_hash), secretHash)) {
+      return none;
+    }
+    const family = asOptionalString(row.family) ?? id;
+    if (row.superseded_at !== null) {
+      const revoked = this.#revokeFamily(family, `superseded token ${id} presented`);
+      return {
+        ...none,
+        superseded:
+          revoked.length === 0 ? null : { token: id, owner: asString(row.owner), family, revoked },
+      };
+    }
+    const stopped = row.revoked_at !== null || asNumber(row.expires_at) <= now;
+    if (stopped && row.rotated_at !== null) {
+      return {
+        ...none,
+        retired: {
+          token: id,
+          owner: asString(row.owner),
+          family,
+          rotatedAt: asNumber(row.rotated_at),
+          successor: asOptionalString(row.successor),
+          successorUsed: this.#chainUsed(asOptionalString(row.successor)),
+        },
+      };
+    }
+    if (stopped || this.denied([`token:${id}`]).length > 0) {
+      return none;
     }
     this.#sql.exec("UPDATE tokens SET last_used_at = ? WHERE id = ?", now, id);
-    return { ...tokenRecord(row), lastUsedAt: now };
+    return { ...none, record: { ...tokenRecord(row), lastUsedAt: now } };
+  }
+
+  /** Whether `first` or any token its chain was rotated into has been used. */
+  #chainUsed(first: string | null): boolean {
+    let next = first;
+    for (let step = 0; next !== null && step < CHAIN_MAX; step += 1) {
+      const row = this.#sql.exec(
+        "SELECT last_used_at, successor FROM tokens WHERE id = ?",
+        next,
+      )[0];
+      if (row === undefined) {
+        return false;
+      }
+      if (row.last_used_at !== null) {
+        return true;
+      }
+      next = asOptionalString(row.successor);
+    }
+    return false;
+  }
+
+  /** Revokes every live token of a family; resolves the ids it revoked. */
+  #revokeFamily(family: string, reason: string): string[] {
+    return this.#sql.transaction(() => {
+      const now = this.#clock.now();
+      const rows = this.#sql.exec(
+        "UPDATE tokens SET revoked_at = ? WHERE (family = ? OR id = ?) AND revoked_at IS NULL AND expires_at > ? RETURNING id, expires_at",
+        now,
+        family,
+        family,
+        now,
+      );
+      for (const row of rows) {
+        this.deny(`token:${asString(row.id)}`, asNumber(row.expires_at), reason);
+      }
+      return rows.map((row) => asString(row.id)).sort();
+    });
   }
 
   session(token: { readonly id: string; readonly secretHash: string } | null): Session {
@@ -1172,7 +1408,10 @@ export class CoordinatorCore {
       );
     }
     const pointer = this.head();
-    const record = token === null ? null : this.verifyToken(token.id, token.secretHash);
+    const verified =
+      token === null
+        ? { record: null, retired: null, superseded: null }
+        : this.#verify(token.id, token.secretHash);
     const rows = this.#sql.exec(
       `SELECT subject FROM deny_list WHERE until > ? AND (${CALLER_SUBJECT_PREFIXES.map(
         () => "substr(subject, 1, ?) = ?",
@@ -1184,7 +1423,9 @@ export class CoordinatorCore {
     const known = this.#sql.exec("SELECT 1 AS known FROM published_records_known").length > 0;
     return {
       pointer,
-      token: record,
+      token: verified.record,
+      retired: verified.retired,
+      superseded: verified.superseded,
       denied: rows.length > SESSION_DENIED_LIMIT ? null : rows.map((row) => asString(row.subject)),
       published: known
         ? this.#sql
@@ -1219,7 +1460,7 @@ export class CoordinatorCore {
     return this.#sql.transaction(() => {
       const now = this.#clock.now();
       const row = this.#sql.exec(
-        "UPDATE tokens SET revoked_at = coalesce(revoked_at, ?) WHERE id = ? RETURNING expires_at",
+        "UPDATE tokens SET revoked_at = coalesce(revoked_at, ?) WHERE id = ? RETURNING expires_at, family",
         now,
         id,
       )[0];
@@ -1227,6 +1468,19 @@ export class CoordinatorCore {
         return false;
       }
       this.deny(`token:${id}`, asNumber(row.expires_at), "revoked");
+      const family = asOptionalString(row.family);
+      if (family !== null) {
+        this.#revokeFamily(family, `revoked with ${id}`);
+      }
+      // What this token issued goes with it, for good: the deny entry above ends with the
+      // token's own expiry, and an agent token it issued may live longer.
+      const issued = this.#sql.exec(
+        "SELECT DISTINCT coalesce(family, id) AS family FROM tokens WHERE issued_via = ? AND revoked_at IS NULL",
+        `token:${id}`,
+      );
+      for (const entry of issued) {
+        this.#revokeFamily(asString(entry.family), `issued through revoked token ${id}`);
+      }
       return true;
     });
   }
@@ -1234,14 +1488,148 @@ export class CoordinatorCore {
   listTokens(owner: string | null): TokenRecord[] {
     const rows =
       owner === null
-        ? this.#sql.exec(
-            "SELECT id, owner, kind, scopes, created_at, expires_at, last_used_at, revoked_at FROM tokens ORDER BY created_at, id",
-          )
+        ? this.#sql.exec(`SELECT ${TOKEN_COLUMNS} FROM tokens ORDER BY created_at, id`)
         : this.#sql.exec(
-            "SELECT id, owner, kind, scopes, created_at, expires_at, last_used_at, revoked_at FROM tokens WHERE owner = ? ORDER BY created_at, id",
+            `SELECT ${TOKEN_COLUMNS} FROM tokens WHERE owner = ? ORDER BY created_at, id`,
             owner,
           );
     return rows.map(tokenRecord);
+  }
+
+  rotateToken(rotation: TokenRotationInput): TokenRotation {
+    const { successor } = rotation;
+    check(TOKEN_ID.test(rotation.id), "a token id is 24 hex characters");
+    check(
+      typeof successor === "object" &&
+        successor !== null &&
+        TOKEN_ID.test(successor.id) &&
+        successor.id !== rotation.id &&
+        HEX64.test(successor.secretHash),
+      "a successor is a new token id and its secret hash",
+    );
+    check(
+      rotation.issuer === null ||
+        (typeof rotation.issuer === "string" &&
+          rotation.issuer.length > 0 &&
+          rotation.issuer.length <= 256),
+      "an issuer is a principal id",
+    );
+    check(
+      Number.isSafeInteger(rotation.overlapMs) &&
+        rotation.overlapMs >= 0 &&
+        rotation.overlapMs <= ROTATION_OVERLAP_MAX_MS,
+      "a rotation's overlap is 0 to 7 days",
+    );
+    check(
+      Number.isSafeInteger(rotation.intervalMs) &&
+        rotation.intervalMs >= 0 &&
+        rotation.intervalMs <= ROTATION_INTERVAL_MAX_MS,
+      "a rotation's interval is 0 to 30 days",
+    );
+    const now = this.#clock.now();
+    check(
+      Number.isSafeInteger(successor.expiresAt) &&
+        successor.expiresAt > now &&
+        successor.expiresAt - now <= TOKEN_MAX_MS,
+      "a successor expires within a year",
+    );
+    return this.#sql.transaction((): TokenRotation => {
+      const row = this.#sql.exec(
+        `SELECT ${TOKEN_COLUMNS} FROM tokens WHERE id = ?`,
+        rotation.id,
+      )[0];
+      if (row === undefined || asString(row.kind) !== "agent" || row.superseded_at !== null) {
+        return { outcome: "refused", reason: "not_rotatable" };
+      }
+      const presented = tokenRecord(row);
+      const family = presented.family ?? presented.id;
+      const live = presented.revokedAt === null && presented.expiresAt > now;
+      const issuer = presented.issuer ?? rotation.issuer;
+      let superseded: string | null = null;
+      if (presented.rotatedAt !== null && presented.rotatedAt !== undefined) {
+        // Rotated already, and presented to rotate again. Once a later token of its chain has
+        // been used, a second party holds this one: the family goes, whether or not this one
+        // still works. Otherwise, while it still works, the answer that carried its successor
+        // was lost: that successor, never used, is superseded below (presenting it later, to
+        // anything, revokes the family). After its overlap it is merely retired.
+        if (this.#chainUsed(presented.successor ?? null)) {
+          return {
+            outcome: "reused",
+            reuse: {
+              token: presented.id,
+              owner: presented.owner,
+              family,
+              revoked: this.#revokeFamily(family, `reuse of rotated token ${presented.id}`),
+            },
+          };
+        }
+        const next =
+          presented.successor === null || presented.successor === undefined
+            ? undefined
+            : this.#sql.exec(
+                "SELECT revoked_at, rotated_at FROM tokens WHERE id = ?",
+                presented.successor,
+              )[0];
+        if (!live || next === undefined || next.revoked_at !== null || next.rotated_at !== null) {
+          return { outcome: "refused", reason: "not_rotatable" };
+        }
+        // Every refusal comes before the first write, so a refusal changes nothing.
+        if (issuer === null) {
+          return { outcome: "refused", reason: "no_issuer" };
+        }
+        superseded = presented.successor ?? null;
+        this.#sql.exec(
+          "UPDATE tokens SET revoked_at = ?, superseded_at = ? WHERE id = ?",
+          now,
+          now,
+          superseded,
+        );
+      } else if (!live) {
+        return { outcome: "refused", reason: "not_rotatable" };
+      } else if (family !== presented.id && now - presented.createdAt < rotation.intervalMs) {
+        return { outcome: "too_soon", rotatesAt: presented.createdAt + rotation.intervalMs };
+      } else if (issuer === null) {
+        return { outcome: "refused", reason: "no_issuer" };
+      }
+      const inserted = this.#sql.exec(
+        "INSERT INTO tokens (id, secret_hash, owner, kind, scopes, created_at, expires_at, issuer, issued_via, family) " +
+          "VALUES (?, ?, ?, 'agent', ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING RETURNING id",
+        successor.id,
+        successor.secretHash,
+        presented.owner,
+        JSON.stringify(presented.scopes),
+        now,
+        successor.expiresAt,
+        issuer,
+        presented.issuedVia ?? null,
+        family,
+      );
+      check(inserted.length > 0, "the successor's id exists");
+      // The overlap runs from the first rotation: a superseded answer does not extend it.
+      const stops =
+        presented.rotatedAt === null || presented.rotatedAt === undefined
+          ? Math.min(presented.expiresAt, now + rotation.overlapMs)
+          : presented.expiresAt;
+      this.#sql.exec(
+        "UPDATE tokens SET family = ?, rotated_at = coalesce(rotated_at, ?), successor = ?, expires_at = ? WHERE id = ?",
+        family,
+        now,
+        successor.id,
+        stops,
+        presented.id,
+      );
+      const read = (id: string): TokenRecord => {
+        const found = this.#sql.exec(`SELECT ${TOKEN_COLUMNS} FROM tokens WHERE id = ?`, id)[0];
+        check(found !== undefined, "a rotated token is stored");
+        return tokenRecord(found);
+      };
+      return {
+        outcome: "rotated",
+        token: read(successor.id),
+        replaced: read(presented.id),
+        superseded,
+      };
+    });
   }
 
   // --- Deny-list. ---
@@ -1397,6 +1785,12 @@ function tokenRecord(row: SqlRow): TokenRecord {
     expiresAt: asNumber(row.expires_at),
     lastUsedAt: asOptionalNumber(row.last_used_at),
     revokedAt: asOptionalNumber(row.revoked_at),
+    issuer: asOptionalString(row.issuer),
+    issuedVia: asOptionalString(row.issued_via),
+    family: asOptionalString(row.family),
+    rotatedAt: asOptionalNumber(row.rotated_at),
+    successor: asOptionalString(row.successor),
+    supersededAt: asOptionalNumber(row.superseded_at),
   };
 }
 

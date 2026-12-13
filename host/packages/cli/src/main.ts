@@ -11,7 +11,7 @@ Run it as npx ${RELEASE_TARBALL} <command>
 (pnpm kiwi <command> in a clone); kiwi below means that command.
 
   kiwi connect             register the deployment with Kiwi Connect (GitHub device flow)
-  kiwi token create|list|revoke   agents' Kiwi tokens, as an admin
+  kiwi token create|rotate|list|revoke   agents' Kiwi tokens
   kiwi secret set <NAME>   set a secret .kiwi/kiwi.toml names (KIWI_USER_…)
   kiwi serve               run the deployment on Node (HTTP, or --stdio)
   kiwi upgrade             merge a newer release into your copy of the repository

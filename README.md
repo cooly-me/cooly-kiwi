@@ -166,15 +166,18 @@ provider the deployment names) and the agent holds short-lived tokens.
 - **claude.ai:** add a custom connector with the same URL.
 
 Only clients listed in `.kiwi/principals.yaml` may sign anyone in, and only people listed
-there with `sso: true`. Claude Code is listed by the URL of its client metadata document:
+there with `sso: true`. Claude Code and Claude on the web, desktop and mobile are listed by the
+URLs of their client metadata documents:
 
 ```yaml
 clients:
-  - id: https://claude.ai/oauth/claude-code-client-metadata
+  - id: https://claude.ai/oauth/claude-code-client-metadata   # Claude Code
+  - id: https://claude.ai/oauth/mcp-oauth-client-metadata     # Claude's custom connectors
 ```
 
-Autonomous agents (a bot, CI, a scheduled job) use Kiwi tokens an admin issues, and a person
-can issue a token of their own for a client without OAuth
+Autonomous agents (a bot, CI, a scheduled job) use Kiwi tokens an admin issues and the agent
+rotates itself, with no person, before they end; a person can issue a token of their own for a
+client without OAuth
 ([docs/deploy.md](docs/deploy.md#connect-agents)).
 
 ## The tools
@@ -187,7 +190,7 @@ can issue a token of their own for a client without OAuth
 | `kiwi_trace`    | `id`, `relation`, `direction`, `depth`                                          | A walk of the typed graph, for example PRD → ADR → code                                                    |
 | `kiwi_propose`  | `changes[]`, `rationale`, `title`                                               | The branch and pull request, whether review is needed, lint findings                                       |
 | `kiwi_feedback` | `query`, `ids`, `verdict`, `note`                                               | Records an answer as useful, wrong or missing                                                              |
-| `kiwi_token`    | `action`, `scopes`, `expires_in_days`, `client`, `id`                           | Your own Kiwi tokens                                                                                       |
+| `kiwi_token`    | `action`, `scopes`, `expires_in_days`, `client`, `id`                           | Your own Kiwi tokens; an agent's token rotated                                                             |
 | `kiwi_admin`    | `action` and its arguments                                                      | For admins: status, agent tokens, deny and allow, telemetry, clients, Connect's audit, knowledge gaps      |
 
 When a request names no budget, a map gets 4,000 tokens, a search 1,000 tokens and 10
