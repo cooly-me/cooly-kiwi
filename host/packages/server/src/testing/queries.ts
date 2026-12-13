@@ -162,8 +162,10 @@ async function audit(
 ): Promise<Record<string, unknown>[]> {
   // The shard first, then the archive: a flush archives a batch before it trims it, so a
   // batch a background flush moves between the two reads is still read from the archive.
+  // The archive's lines come first in the answer, which keeps the chain's order.
   const batches = await harness.shards.shard({ corpus, shard: AUDIT_SHARD }).auditBatches(0, 100);
-  const lines: string[] = batches.flatMap((batch) => batch.records.map(fromUtf8));
+  const kept = batches.flatMap((batch) => batch.records.map(fromUtf8));
+  const lines: string[] = [];
   const prefix = BLOB_LAYOUT.archivePrefix(corpus, AUDIT_SHARD);
   let cursor: string | undefined;
   do {
@@ -178,6 +180,7 @@ async function audit(
     }
     cursor = page.cursor;
   } while (cursor !== undefined);
+  lines.push(...kept);
   return [...new Set(lines)].map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
